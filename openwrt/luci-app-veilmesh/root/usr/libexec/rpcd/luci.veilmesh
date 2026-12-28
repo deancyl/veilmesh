@@ -94,15 +94,16 @@ emit_status() {
     tun="$(get_uci tun_name vm0)"
     so_mark="$(get_uci so_mark 0x564D)"
     exit_mode="$(get_uci exit_mode openwrt_passthrough)"
+    mesh_cidr_v4="$(get_uci mesh_cidr_v4 10.196.0.0/16)"
     enabled="$(get_uci enabled 0)"
 
     raw="$(http_get "http://127.0.0.1:${port}/api/status" || true)"
     if [ -n "$raw" ]; then
-        printf '{"running":true,"api_port":%s,"uci_enabled":%s,"daemon":%s}\n' \
-            "$port" "$enabled" "$raw"
+        printf '{"running":true,"api_port":%s,"uci_enabled":%s,"mesh_cidr_v4":"%s","daemon":%s}\n' \
+            "$port" "$enabled" "$(json_escape "$mesh_cidr_v4")" "$raw"
     else
-        printf '{"running":false,"api_port":%s,"uci_enabled":%s,"tun_name":"%s","so_mark":"%s","exit_mode":"%s","error":"daemon_unreachable","daemon":null}\n' \
-            "$port" "$enabled" "$(json_escape "$tun")" "$(json_escape "$so_mark")" "$(json_escape "$exit_mode")"
+        printf '{"running":false,"api_port":%s,"uci_enabled":%s,"tun_name":"%s","so_mark":"%s","exit_mode":"%s","mesh_cidr_v4":"%s","error":"daemon_unreachable","daemon":null}\n' \
+            "$port" "$enabled" "$(json_escape "$tun")" "$(json_escape "$so_mark")" "$(json_escape "$exit_mode")" "$(json_escape "$mesh_cidr_v4")"
     fi
 }
 

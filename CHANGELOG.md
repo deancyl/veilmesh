@@ -4,6 +4,42 @@
 
 ---
 
+## v0.1.2（2026-12-28）—— 真机 iStoreOS 静态包部署、避开 Tailscale 撞段与 Windows 跨机加密握手打通
+
+这一版把代码真正推上了**物理 OpenWrt/iStoreOS 路由器（`24.10.8`）和 Windows 真实 Wintun 驱动**，不再只停留在虚拟机和单元测试里。
+
+### 做了什么 & 修了什么
+
+1. **虚拟网段改成可配置，避开真机 Tailscale 撞段**
+   - 在真机路由器只读核查时发现，原有 `100.64.0.0/10` 大段里有节点直接占用 `100.120.0.0/14` 子段。
+   - 新增 `--mesh-cidr-v4` 参数（推荐并默认于 OpenWrt 脚本中使用 **`10.196.0.0/16`**），彻底避开 Tailscale 与 EasyTier，且直接被 OpenClash 局域网分流表放行。
+2. **打通 WSL2 Debian `x86_64-unknown-linux-musl` 静态编译与 `.ipk` 一键打包**
+   - 修复了 Linux `musl` 下编译 `SO_MARK` 的缺陷（改用 `libc::setsockopt`），并将 `libloading` 限定为仅 Windows 依赖。
+   - 成功产出零动态依赖的静态二进制（`veilmesh-daemon` 2.2 MB、`veilmesh-rendezvous` 1.7 MB）和可直接 `opkg install` 的 `.ipk` 安装包。
+3. **补齐直连 `--peer` 实时握手、动态换网同步与真实网卡配置**
+   - `node-daemon` 新增 `--peer`、`--exit-peer` 和持久化 `x25519_pubkey_hex`，实装 `ObfUDP v2` Noise_IK 双向实时握手、3s 自动发起、15s 定时保活以及双端路由表自动登记。
+   - 修复 `POST /api/client/join` 切换网络后会话加密配置未同步的问题（`SessionTable::set_config`）。
+   - 修复 Windows Wintun 旁路路由自环与 Linux 无网关非法路由，并在 `--tun-mode auto` 中真正执行网卡 IP/MTU/UP 配置。
+4. **真机 `iStoreOS 24.10.8` 无损部署与 OpenClash 重载持久化**
+   - 部署前完整备份原配置与防火墙规则；使用独立 `veilmesh` 网络接口与独立防火墙区域（已绑定 `device='vm0'`）。
+   - 实测执行 `fw4 reload` 后，OpenClash 自动重建链且 `# BEGIN VEILMESH BYPASS` 钩子自动把 `meta mark 0x564d return` 重新置顶；原有的 OpenClash、Tailscale、EasyTier、`br-lan` **零回归、零中断**。
+
+### 实测验证结果
+
+- **Rust 全仓测试（默认并发多线程）**：`93/93` 通过（含双节点直连握手 E2E 与 `join` 会话刷新回归）
+- **前端与隐私门禁**：管理面板 `11/11`、客户端面板 `5/5`、`scripts/privacy-scan.ps1` `PRIVACY_HITS=0`
+- **WSL2 Linux 6.6 内核沙箱**：`test-nftables-openclash.sh` `PASS=22 FAIL=0`、`test-nat-netem-topology.sh` `PASS=9 FAIL=0`
+- **真机 `iStoreOS 24.10.8`**：`vm0` 正常分配 `10.196.x.y/16`、`tun_active=true`、`ubus call luci.veilmesh status` 返回 `running: true`，OpenClash 重载后旁路规则自动恢复
+- **Windows 真实 Wintun `0.14` ↔ OpenWrt**：**17–21 ms** 建立 `ObfUDP v2` 加密会话，`ping -n 4` 双向发包 **4/4 通包 0% 丢包**
+
+### 仍然待真机验证（诚实标注，绝不虚标）
+
+- 补上 OpenWrt `firewall.veilmesh_zone` 的 `device='vm0'` 后，待管理员权限重开 Windows 客户端复测 `ICMP Echo Reply` 与走 OpenWrt 出口访问外网；
+- `veilmesh-fw4.sh` 在路由器开机自动执行时有一条非阻塞失败日志（手动 `--dry-run | nft -c -f -` 校验通过），待下轮排查返回码；
+- 境外 VPS `rendezvous-server` 实网联调、跨运营商打洞、以及 Android/iOS 真机仍待实测。
+
+---
+
 ## v0.1.1（2026-12-28）—— 修好 OpenWrt 共存安全坑与“改了策略不生效”的问题
 
 这一版主要解决在对真实 OpenWrt/iStoreOS 环境做只读体检时抓出来的 **7 个关键隐患（N1–N7）**，核心目标是：**装到已经跑着 OpenClash 和 Tailscale 的路由器上，不破坏原有网络、不静默失效、改完策略立刻生效。**

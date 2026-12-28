@@ -10,6 +10,7 @@ USE_PROCD=1
 PROG=/usr/bin/veilmesh-daemon
 FW4_HELPER=/usr/libexec/veilmesh/veilmesh-fw4.sh
 OC_HOOK=/usr/libexec/veilmesh/openclash-bypass-hook.sh
+OC_CUSTOM_RULES=/etc/openclash/custom/openclash_custom_firewall_rules.sh
 PANEL_DIR=/usr/share/veilmesh/panel-web
 CLIENT_DIR=/usr/share/veilmesh/client-web
 CONFIG_DATA_DIR=/etc/veilmesh
@@ -28,6 +29,13 @@ normalize_exit_mode() {
     esac
 }
 
+append_peer_param() {
+    peer_spec="$1"
+    if [ -n "$peer_spec" ]; then
+        procd_append_param command --peer "$peer_spec"
+    fi
+}
+
 load_veilmesh_config() {
     CONFIG_ENABLED="0"
     CONFIG_LISTEN_UDP="0.0.0.0:45821"
@@ -36,15 +44,19 @@ load_veilmesh_config() {
     CONFIG_EXIT_MODE="openwrt-passthrough"
     CONFIG_SO_MARK="0x564D"
     CONFIG_TUN_IFACE="vm0"
+    CONFIG_MESH_CIDR_V4="10.196.0.0/16"
+    CONFIG_ROOT_PUBKEY_HEX=""
     CONFIG_OPENCLASH_COMPAT="1"
 
     config_load veilmesh
     config_get CONFIG_ENABLED main enabled "0"
     config_get CONFIG_LISTEN_UDP main listen_udp "0.0.0.0:45821"
     config_get CONFIG_API_PORT main api_port "18920"
-    config_get CONFIG_EXIT_MODE main exit_mode "openwrt_passthrough"
+    config_get CONFIG_EXIT_MODE main exit_mode "openwrt-passthrough"
     config_get CONFIG_SO_MARK main so_mark "0x564D"
     config_get CONFIG_TUN_IFACE main tun_name "vm0"
+    config_get CONFIG_MESH_CIDR_V4 main mesh_cidr_v4 "10.196.0.0/16"
+    config_get CONFIG_ROOT_PUBKEY_HEX main root_pubkey_hex ""
     config_get CONFIG_OPENCLASH_COMPAT main openclash_compat "1"
 
     case "$CONFIG_API_PORT" in
@@ -52,6 +64,41 @@ load_veilmesh_config() {
     esac
     CONFIG_API_LISTEN="127.0.0.1:${CONFIG_API_PORT}"
     CONFIG_EXIT_MODE="$(normalize_exit_mode "$CONFIG_EXIT_MODE")"
+}
+
+apply_post_start_firewall() {
+    tun="$1"
+    mark="$2"
+    mode="$3"
+    cidr_v4="$4"
+    oc_compat="$5"
+
+    # Wait briefly (up to 5s) for the TUN device to appear without blocking procd start.
+    i=0
+    while [ "$i" -lt 10 ]; do
+        if [ -e "/sys/class/net/${tun}" ]; then
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+
+    if [ -x "$FW4_HELPER" ]; then
+        MESH_CIDR_V4="$cidr_v4" "$FW4_HELPER" up "$tun" "$mark" "$mode" || {
+            logger -t veilmesh "Failed to apply fw4 ruleset (mesh_cidr_v4=${cidr_v4})"
+        }
+    fi
+
+    if [ "$oc_compat" = "1" ] && [ -x "$OC_HOOK" ]; then
+        if [ -f "$OC_CUSTOM_RULES" ]; then
+            "$OC_HOOK" --install-hook "$OC_CUSTOM_RULES" "$mark" "$tun" || {
+                logger -t veilmesh "OpenClash custom hook install returned non-zero (continuing)"
+            }
+        fi
+        "$OC_HOOK" "$mark" "$tun" || {
+            logger -t veilmesh "OpenClash bypass hook returned non-zero (continuing)"
+        }
+    fi
 }
 
 start_service() {
@@ -69,19 +116,7 @@ start_service() {
 
     mkdir -p "$CONFIG_DATA_DIR"
 
-    if [ -x "$FW4_HELPER" ]; then
-        "$FW4_HELPER" up "$CONFIG_TUN_IFACE" "$CONFIG_SO_MARK" "$CONFIG_EXIT_MODE" || {
-            logger -t veilmesh "Failed to apply fw4 ruleset"
-            return 1
-        }
-    fi
-
-    if [ "$CONFIG_OPENCLASH_COMPAT" = "1" ] && [ -x "$OC_HOOK" ]; then
-        "$OC_HOOK" "$CONFIG_SO_MARK" "$CONFIG_TUN_IFACE" || {
-            logger -t veilmesh "OpenClash bypass hook returned non-zero (continuing)"
-        }
-    fi
-
+    # Start veilmesh-daemon via procd FIRST so TUN interface creation happens before fw4/hook setup.
     procd_open_instance
     procd_set_param command "$PROG" \
         --listen-udp "$CONFIG_LISTEN_UDP" \
@@ -89,7 +124,12 @@ start_service() {
         --exit-mode "$CONFIG_EXIT_MODE" \
         --so-mark "$CONFIG_SO_MARK" \
         --tun-mode auto \
-        --tun-name "$CONFIG_TUN_IFACE"
+        --tun-name "$CONFIG_TUN_IFACE" \
+        --mesh-cidr-v4 "$CONFIG_MESH_CIDR_V4"
+    if [ -n "$CONFIG_ROOT_PUBKEY_HEX" ]; then
+        procd_append_param command --root-pubkey-hex "$CONFIG_ROOT_PUBKEY_HEX"
+    fi
+    config_list_foreach main peer append_peer_param
     if "$PROG" --help 2>&1 | grep -q -- '--data-dir'; then
         procd_append_param command --data-dir "$CONFIG_DATA_DIR"
     fi
@@ -99,6 +139,9 @@ start_service() {
     procd_set_param stdout 1
     procd_set_param stderr 1
     procd_close_instance
+
+    # Non-blocking background wait (up to 5s for /sys/class/net/$tun) before applying fw4 & OpenClash hook.
+    apply_post_start_firewall "$CONFIG_TUN_IFACE" "$CONFIG_SO_MARK" "$CONFIG_EXIT_MODE" "$CONFIG_MESH_CIDR_V4" "$CONFIG_OPENCLASH_COMPAT" >/dev/null 2>&1 &
 }
 
 stop_service() {

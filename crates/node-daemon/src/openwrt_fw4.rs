@@ -164,6 +164,13 @@ table inet {table} {{
     )
 }
 
+/// Generate an atomic `nftables` ruleset for `table inet veilmesh`, overriding `mesh_cidr_v4`.
+pub fn generate_fw4_ruleset_with_cidr(cfg: &Fw4Config, mesh_cidr_v4: &str) -> String {
+    let mut overridden = cfg.clone();
+    overridden.mesh_cidr_v4 = mesh_cidr_v4.to_string();
+    generate_fw4_ruleset(&overridden)
+}
+
 /// Generate the atomic teardown command/ruleset snippet for `table inet veilmesh`.
 pub fn generate_fw4_teardown(cfg: &Fw4Config) -> String {
     format!("delete table inet {}\n", cfg.table_name)
@@ -569,7 +576,7 @@ fn run_linux_doctor(
                 status,
                 detail: format!("dhcp.@dnsmasq[0].localservice={val}"),
                 remediation: (status != DoctorStatus::Ok).then(|| {
-                    "dnsmasq localservice=1 may drop DNS queries from 100.64.0.0/10; consider uci set dhcp.@dnsmasq[0].localservice='0' && uci commit dhcp && /etc/init.d/dnsmasq reload".to_string()
+                    "dnsmasq localservice=1 may drop DNS queries from mesh subnets (e.g. 10.196.0.0/16); consider uci set dhcp.@dnsmasq[0].localservice='0' && uci commit dhcp && /etc/init.d/dnsmasq reload".to_string()
                 }),
             });
         }
@@ -621,6 +628,14 @@ mod tests {
             mss_pos < accept_pos,
             "TCP MSS clamp must appear BEFORE accept rule so SYN packets are rewritten"
         );
+    }
+
+    #[test]
+    fn ruleset_supports_custom_mesh_cidr_v4() {
+        let cfg = Fw4Config::openwrt_default(0x564D, ExitMode::OpenwrtPassthrough);
+        let rules = generate_fw4_ruleset_with_cidr(&cfg, "10.196.0.0/16");
+        assert!(rules.contains("iifname \"vm0\" ip saddr 10.196.0.0/16 oifname != \"vm0\" masquerade"));
+        assert!(!rules.contains("100.64.0.0/10"));
     }
 
     #[test]

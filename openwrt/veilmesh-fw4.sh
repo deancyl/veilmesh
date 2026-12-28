@@ -8,9 +8,9 @@
 # `routing_mark`.
 #
 # Usage:
-#   veilmesh-fw4.sh {up|setup} [tun_iface] [so_mark] [exit_mode] [--dry-run]
+#   veilmesh-fw4.sh {up|setup} [tun_iface] [so_mark] [exit_mode] [--mesh-cidr-v4 <cidr>] [--dry-run]
 #   veilmesh-fw4.sh {down|teardown} [--dry-run]
-#   veilmesh-fw4.sh doctor [tun_iface] [so_mark] [--dry-run]
+#   veilmesh-fw4.sh doctor [tun_iface] [so_mark] [--mesh-cidr-v4 <cidr>] [--dry-run]
 
 set -eu
 
@@ -18,35 +18,51 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ACTION="${1:-}"
 DRY_RUN=0
 TABLE="veilmesh"
+MESH_CIDR_V4="${MESH_CIDR_V4:-10.196.0.0/16}"
 POS1=""
 POS2=""
 POS3=""
 IDX=0
 
-for arg in "$@"; do
-    if [ "$arg" = "--dry-run" ]; then
-        DRY_RUN=1
-        continue
-    fi
-    IDX=$((IDX + 1))
-    if [ "$IDX" -eq 2 ]; then
-        POS1="$arg"
-    elif [ "$IDX" -eq 3 ]; then
-        POS2="$arg"
-    elif [ "$IDX" -eq 4 ]; then
-        POS3="$arg"
-    fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --dry-run)
+            DRY_RUN=1
+            shift
+            ;;
+        --mesh-cidr-v4)
+            MESH_CIDR_V4="${2:-$MESH_CIDR_V4}"
+            shift 2
+            ;;
+        --mesh-cidr-v4=*)
+            MESH_CIDR_V4="${1#--mesh-cidr-v4=}"
+            shift
+            ;;
+        *)
+            IDX=$((IDX + 1))
+            if [ "$IDX" -eq 2 ]; then
+                POS1="$1"
+            elif [ "$IDX" -eq 3 ]; then
+                POS2="$1"
+            elif [ "$IDX" -eq 4 ]; then
+                POS3="$1"
+            fi
+            shift
+            ;;
+    esac
 done
 
 generate_ruleset() {
     tun="$1"
     mark="$2"
     mode="$3"
+    cidr_v4="${4:-$MESH_CIDR_V4}"
     cat <<EOF
 #!/usr/sbin/nft -f
 # VeilMesh OpenWrt fw4 (nftables) coexistence ruleset
-# exit_mode: ${mode}
-# so_mark:   ${mark}
+# exit_mode:    ${mode}
+# so_mark:      ${mark}
+# mesh_cidr_v4: ${cidr_v4}
 #
 # Cross-table note: install openclash-bypass-hook.sh into
 # /etc/openclash/custom/openclash_custom_firewall_rules.sh or align so_mark with
@@ -78,7 +94,7 @@ table inet ${TABLE} {
         type nat hook postrouting priority srcnat - 5; policy accept;
         meta pkttype { host, broadcast, multicast } return
         meta mark ${mark} return
-        iifname "${tun}" ip saddr 100.64.0.0/10 oifname != "${tun}" masquerade
+        iifname "${tun}" ip saddr ${cidr_v4} oifname != "${tun}" masquerade
         iifname "${tun}" ip6 saddr fd00::/8 oifname != "${tun}" masquerade
     }
 }
@@ -163,7 +179,7 @@ run_doctor() {
         fi
         ls_val="$(uci -q get dhcp.@dnsmasq[0].localservice || true)"
         if [ "$ls_val" = "1" ]; then
-            echo "[warn] dhcp.@dnsmasq[0].localservice=1 may drop DNS queries from 100.64.0.0/10"
+            echo "[warn] dhcp.@dnsmasq[0].localservice=1 may drop DNS queries from ${MESH_CIDR_V4}"
         elif [ "$ls_val" = "0" ]; then
             echo "[ok] dhcp.@dnsmasq[0].localservice=0"
         else
@@ -236,7 +252,7 @@ case "$ACTION" in
         run_doctor "$TUN_IFACE" "$SO_MARK"
         ;;
     *)
-        echo "Usage: $0 {up|setup [tun_iface] [so_mark] [exit_mode] | down|teardown | doctor [tun_iface] [so_mark]} [--dry-run]" >&2
+        echo "Usage: $0 {up|setup [tun_iface] [so_mark] [exit_mode] | down|teardown | doctor [tun_iface] [so_mark]} [--mesh-cidr-v4 <cidr>] [--dry-run]" >&2
         exit 2
         ;;
 esac

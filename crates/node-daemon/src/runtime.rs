@@ -5,22 +5,44 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use core_identity::{ExitPolicy, NetworkId, NodeId, VirtualAddrs};
-use core_mesh::{ExitResolver, MeshRouter};
-use core_obfudp::{FrameType, ObfConfig, RelayPacket, SessionTable};
+use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, VirtualAddrs};
+use core_mesh::{ExitResolver, LinkMetrics, MeshRouter};
+use core_obfudp::{
+    respond_handshake, FrameType, InitiatorHandshake, ObfConfig, RelayPacket, SessionTable,
+};
 use core_tun::TunDevice;
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
-use tracing::{debug, trace, warn};
+use tracing::{debug, info, trace, warn};
+
+use crate::config::StaticPeerSpec;
 
 /// Default hop limit for domestic `FrameType::RelayForward` packets.
 pub const DEFAULT_RELAY_TTL: u8 = 8;
 
 /// Interval for pruning expired draining rekey slots from `SessionTable`.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Interval for initiating Noise_IK handshakes toward disconnected static peers.
+const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Interval for emitting keepalive frames on active sessions to maintain NAT mappings.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// TTL for pending outbound handshake state awaiting a matching `H2` response.
+const PENDING_HANDSHAKE_TTL: Duration = Duration::from_secs(15);
+
+/// In-flight Noise_IK initiator handshake awaiting responder `H2`.
+pub struct PendingHandshake {
+    pub peer_node_id: NodeId,
+    pub peer_x25519_pub: [u8; 32],
+    pub peer_addr: SocketAddr,
+    pub handshake: InitiatorHandshake,
+    pub created_at: Instant,
+}
 
 /// Snapshot of live data-plane counters exposed by `GET /api/status`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -95,11 +117,33 @@ pub struct SharedDataPlane {
     pub ip_to_node: Arc<RwLock<HashMap<IpAddr, NodeId>>>,
     pub revoked_nodes: Arc<RwLock<BTreeSet<String>>>,
     pub metrics: Arc<RuntimeMetrics>,
+    pub static_peers: Arc<RwLock<HashMap<[u8; 32], StaticPeerSpec>>>,
+    pub pending_handshakes: Arc<Mutex<Vec<PendingHandshake>>>,
+    pub local_x25519_secret: Arc<RwLock<[u8; 32]>>,
+    pub network_psk: Arc<RwLock<[u8; 32]>>,
+    pub mesh_cidr_v4: Arc<RwLock<Ipv4Cidr>>,
 }
 
 impl SharedDataPlane {
     pub fn new(local_node_id: NodeId, network_id: NetworkId, virtual_addrs: VirtualAddrs) -> Self {
-        let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
+        Self::new_with_config(
+            local_node_id,
+            network_id,
+            virtual_addrs,
+            [0u8; 32],
+            Ipv4Cidr::CGNAT,
+        )
+    }
+
+    pub fn new_with_config(
+        local_node_id: NodeId,
+        network_id: NetworkId,
+        virtual_addrs: VirtualAddrs,
+        local_x25519_secret: [u8; 32],
+        mesh_cidr_v4: Ipv4Cidr,
+    ) -> Self {
+        let psk = *network_id.as_bytes();
+        let obf_cfg = ObfConfig::derive_from_psk(&psk);
         let mut ip_map = HashMap::new();
         ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
         ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
@@ -111,6 +155,11 @@ impl SharedDataPlane {
             ip_to_node: Arc::new(RwLock::new(ip_map)),
             revoked_nodes: Arc::new(RwLock::new(BTreeSet::new())),
             metrics: Arc::new(RuntimeMetrics::new()),
+            static_peers: Arc::new(RwLock::new(HashMap::new())),
+            pending_handshakes: Arc::new(Mutex::new(Vec::new())),
+            local_x25519_secret: Arc::new(RwLock::new(local_x25519_secret)),
+            network_psk: Arc::new(RwLock::new(psk)),
+            mesh_cidr_v4: Arc::new(RwLock::new(mesh_cidr_v4)),
         }
     }
 }
@@ -221,6 +270,15 @@ async fn run_pump_loop<T: TunDevice + 'static>(
     let mut prune_tick = tokio::time::interval(PRUNE_INTERVAL);
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut handshake_tick = tokio::time::interval(HANDSHAKE_INTERVAL);
+    handshake_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut keepalive_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + KEEPALIVE_INTERVAL,
+        KEEPALIVE_INTERVAL,
+    );
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     {
         let table = plane.sessions.lock().await;
         plane
@@ -246,6 +304,17 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                     .metrics
                     .active_sessions
                     .store(table.active_session_count(), Ordering::Relaxed);
+                drop(table);
+
+                let now = Instant::now();
+                let mut pending = plane.pending_handshakes.lock().await;
+                pending.retain(|p| now.duration_since(p.created_at) < PENDING_HANDSHAKE_TTL);
+            }
+            _ = handshake_tick.tick() => {
+                initiate_missing_peer_handshakes(local_node_id, &udp_sock, &plane).await;
+            }
+            _ = keepalive_tick.tick() => {
+                send_active_keepalives(&udp_sock, &plane).await;
             }
             tun_res = tun.read_packet(&mut tun_buf) => {
                 match tun_res {
@@ -274,9 +343,7 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                             local_node_id,
                             &mut tun,
                             &udp_sock,
-                            &plane.sessions,
-                            &plane.router,
-                            &plane.metrics,
+                            &plane,
                         ).await;
                     }
                     Ok(_) => {}
@@ -289,6 +356,132 @@ async fn run_pump_loop<T: TunDevice + 'static>(
     }
 
     let _ = tun.shutdown().await;
+}
+
+async fn initiate_missing_peer_handshakes(
+    _local_node_id: NodeId,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+) {
+    let peers: Vec<StaticPeerSpec> = {
+        let map = plane.static_peers.read().await;
+        map.values().cloned().collect()
+    };
+    if peers.is_empty() {
+        return;
+    }
+
+    let psk = *plane.network_psk.read().await;
+    let s_i_secret = *plane.local_x25519_secret.read().await;
+
+    for peer in peers {
+        let (needs_hs, obf_cfg, sender_idx) = {
+            let mut table = plane.sessions.lock().await;
+            let active = table.active_receiver_index(peer.node_id.as_bytes()).is_some();
+            if active {
+                (false, table.config().clone(), 0)
+            } else {
+                let idx = table.allocate_index();
+                (true, table.config().clone(), idx)
+            }
+        };
+        if !needs_hs {
+            continue;
+        }
+
+        let (handshake, msg1) = match InitiatorHandshake::initiate(
+            obf_cfg,
+            psk,
+            s_i_secret,
+            peer.x25519_pub,
+            sender_idx,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                trace!(error = %e, peer = %peer.node_id, "Failed to initiate Noise_IK handshake");
+                continue;
+            }
+        };
+
+        {
+            let mut pending = plane.pending_handshakes.lock().await;
+            pending.retain(|p| p.peer_x25519_pub != peer.x25519_pub);
+            pending.push(PendingHandshake {
+                peer_node_id: peer.node_id,
+                peer_x25519_pub: peer.x25519_pub,
+                peer_addr: peer.addr,
+                handshake,
+                created_at: Instant::now(),
+            });
+        }
+
+        if let Err(e) = udp_sock.send_to(&msg1, peer.addr).await {
+            trace!(error = %e, peer_addr = %peer.addr, "Failed to send ObfUDP H1 handshake");
+        } else {
+            debug!(peer = %peer.node_id, peer_addr = %peer.addr, "Sent ObfUDP Noise_IK H1 handshake");
+        }
+    }
+}
+
+async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
+    let peer_ids: Vec<[u8; 32]> = {
+        let map = plane.static_peers.read().await;
+        map.values().map(|p| *p.node_id.as_bytes()).collect()
+    };
+    if peer_ids.is_empty() {
+        return;
+    }
+
+    for peer_id in peer_ids {
+        let frame_res = {
+            let mut table = plane.sessions.lock().await;
+            if table.active_receiver_index(&peer_id).is_none() {
+                continue;
+            }
+            table.encrypt_for_peer(&peer_id, FrameType::Keepalive, &[])
+        };
+        if let Ok((addr, frame)) = frame_res {
+            let _ = udp_sock.send_to(&frame, addr).await;
+        }
+    }
+}
+
+async fn register_established_peer(
+    plane: &SharedDataPlane,
+    local_node_id: NodeId,
+    peer_node_id: NodeId,
+    peer_addr: SocketAddr,
+    session: core_obfudp::TransportSession,
+) {
+    let psk = *plane.network_psk.read().await;
+    let net_id = NetworkId(psk);
+    let cidr = *plane.mesh_cidr_v4.read().await;
+    let peer_addrs = VirtualAddrs::derive_in_cidr(&net_id, &peer_node_id, cidr);
+
+    {
+        let mut table = plane.sessions.lock().await;
+        table.insert_session(*peer_node_id.as_bytes(), peer_addr, session);
+        plane
+            .metrics
+            .active_sessions
+            .store(table.active_session_count(), Ordering::Relaxed);
+    }
+    {
+        let mut ip_map = plane.ip_to_node.write().await;
+        ip_map.insert(IpAddr::V4(peer_addrs.ipv4), peer_node_id);
+        ip_map.insert(IpAddr::V6(peer_addrs.ipv6), peer_node_id);
+    }
+    {
+        let mut r = plane.router.write().await;
+        r.upsert_bidirectional_link(local_node_id, peer_node_id, LinkMetrics::direct(0));
+        r.record_link_received(peer_node_id, local_node_id, true, None);
+    }
+    info!(
+        peer = %peer_node_id,
+        peer_addr = %peer_addr,
+        peer_ipv4 = %peer_addrs.ipv4,
+        "ObfUDP Noise_IK session established and registered"
+    );
 }
 
 async fn handle_tun_outbound(
@@ -382,17 +575,103 @@ async fn handle_tun_outbound(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn handle_udp_inbound<T: TunDevice>(
     raw: &[u8],
     src_addr: SocketAddr,
     local_node_id: NodeId,
     tun: &mut T,
     udp_sock: &UdpSocket,
-    sessions: &Arc<Mutex<SessionTable>>,
-    router: &Arc<RwLock<MeshRouter>>,
-    metrics: &RuntimeMetrics,
+    plane: &SharedDataPlane,
 ) {
+    let sessions = &plane.sessions;
+    let router = &plane.router;
+    let metrics = &plane.metrics;
+
+    // Dispatch Noise_IK handshake frames (H1 init / H2 resp) before transport decryption.
+    if raw.len() >= 4 {
+        let (h1, h2) = {
+            let table = sessions.lock().await;
+            let cfg = table.config();
+            (cfg.h1, cfg.h2)
+        };
+        if raw[0..4] == h1 {
+            let psk = *plane.network_psk.read().await;
+            let s_r_secret = *plane.local_x25519_secret.read().await;
+            let (obf_cfg, sender_idx) = {
+                let mut table = sessions.lock().await;
+                let idx = table.allocate_index();
+                (table.config().clone(), idx)
+            };
+            match respond_handshake(obf_cfg, psk, s_r_secret, sender_idx, raw) {
+                Ok((msg2, session, initiator_x25519_pub)) => {
+                    let known_peer = {
+                        let map = plane.static_peers.read().await;
+                        map.get(&initiator_x25519_pub).cloned()
+                    };
+                    let Some(peer) = known_peer else {
+                        trace!(%src_addr, "Dropped H1 handshake from unknown peer pubkey");
+                        return;
+                    };
+                    if let Err(e) = udp_sock.send_to(&msg2, src_addr).await {
+                        trace!(error = %e, %src_addr, "Failed to send ObfUDP H2 response");
+                        return;
+                    }
+                    register_established_peer(plane, local_node_id, peer.node_id, src_addr, session)
+                        .await;
+                }
+                Err(e) => {
+                    trace!(error = %e, %src_addr, "Dropped invalid ObfUDP H1 handshake");
+                }
+            }
+            return;
+        } else if raw[0..4] == h2 {
+            let candidates: Vec<PendingHandshake> = {
+                let mut pending = plane.pending_handshakes.lock().await;
+                std::mem::take(&mut *pending)
+            };
+            let mut matched = None;
+            let mut remaining = Vec::with_capacity(candidates.len());
+            // Prefer exact source address match first, then fallback to remaining entries.
+            let mut ordered: Vec<PendingHandshake> = Vec::with_capacity(candidates.len());
+            let mut others = Vec::new();
+            for item in candidates {
+                if item.peer_addr == src_addr {
+                    ordered.push(item);
+                } else {
+                    others.push(item);
+                }
+            }
+            ordered.extend(others);
+
+            let mut iter = ordered.into_iter();
+            while let Some(cand) = iter.next() {
+                match cand.handshake.finish(raw) {
+                    Ok(session) => {
+                        matched = Some((cand.peer_node_id, session));
+                        remaining.extend(iter);
+                        break;
+                    }
+                    Err(_) => {
+                        // Consume candidate only if we can't retry it; we need it back if another matches.
+                        // `finish(self)` consumes `InitiatorHandshake`, so we only drop non-matching ones
+                        // after checking exact addr first above.
+                    }
+                }
+            }
+            if !remaining.is_empty() {
+                let mut pending = plane.pending_handshakes.lock().await;
+                pending.extend(remaining);
+            }
+            if let Some((peer_node_id, session)) = matched {
+                register_established_peer(plane, local_node_id, peer_node_id, src_addr, session)
+                    .await;
+            } else {
+                trace!(%src_addr, "Dropped unmatched ObfUDP H2 response");
+            }
+            return;
+        }
+    }
+
     let decrypted = {
         let mut table = sessions.lock().await;
         let res = table.decrypt_from_addr(raw, src_addr);

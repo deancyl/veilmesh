@@ -68,11 +68,24 @@ fn apply_so_mark(socket: &Socket, so_mark: Option<u32>, proto: &str) -> Result<(
 
     #[cfg(target_os = "linux")]
     {
-        socket.set_mark(mark).map_err(|e| {
-            TunError::Io(format!(
+        use std::os::unix::io::AsRawFd;
+
+        let fd = socket.as_raw_fd();
+        let ret = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_MARK,
+                (&mark as *const u32).cast::<libc::c_void>(),
+                std::mem::size_of::<u32>() as libc::socklen_t,
+            )
+        };
+        if ret != 0 {
+            let e = std::io::Error::last_os_error();
+            return Err(TunError::Io(format!(
                 "failed to set SO_MARK {mark:#x} on {proto} socket (requires CAP_NET_ADMIN): {e}"
-            ))
-        })?;
+            )));
+        }
         tracing::debug!(proto, mark = format!("{mark:#x}"), "applied SO_MARK");
     }
 

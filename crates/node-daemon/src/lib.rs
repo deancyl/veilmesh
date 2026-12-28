@@ -6,7 +6,8 @@ pub mod state;
 
 pub use api::serve_http;
 pub use config::{
-    parse_so_mark, CliExitMode, CliTunMode, DaemonConfig, DEFAULT_API_LISTEN, DEFAULT_SO_MARK,
+    parse_so_mark, CliExitMode, CliTunMode, DaemonConfig, StaticPeerSpec, DEFAULT_API_LISTEN,
+    DEFAULT_MESH_CIDR_V4, DEFAULT_SO_MARK,
 };
 pub use openwrt_fw4::{
     generate_fw4_ruleset, generate_fw4_teardown, run_openwrt_doctor, DoctorCheck, DoctorStatus,

@@ -4,7 +4,7 @@ pub mod keys;
 pub mod policy;
 
 pub use invite::{sign_invite, InviteUri};
-pub use ip::VirtualAddrs;
+pub use ip::{Ipv4Cidr, VirtualAddrs};
 pub use keys::{verify_ed25519, NetworkId, NodeId, NodeKeyPair, RootKeyPair};
 pub use policy::{
     DnsPolicy, ExitMode, ExitPolicy, NodeEntry, NodeRole, PolicyDocument, SignedPolicyDocument,
@@ -60,6 +60,33 @@ mod tests {
         let b = VirtualAddrs::derive(&net_id, &other.node_id());
         assert_ne!(a1.ipv4, b.ipv4);
         assert_ne!(a1.ipv6, b.ipv6);
+    }
+
+    #[test]
+    fn deterministic_dual_stack_ip_in_custom_cidr() {
+        let cidr = Ipv4Cidr::parse_cidr("10.196.42.9/16").expect("parse cidr");
+        assert_eq!(cidr, Ipv4Cidr::VEILMESH_DEFAULT);
+        assert_eq!(cidr.to_string_repr(), "10.196.0.0/16");
+        assert_eq!(cidr.to_string(), "10.196.0.0/16");
+
+        assert!(Ipv4Cidr::parse_cidr("10.0.0.0/7").is_err());
+        assert!(Ipv4Cidr::parse_cidr("10.0.0.0/25").is_err());
+        assert!(Ipv4Cidr::parse_cidr("10.196.0.0").is_err());
+
+        let root = RootKeyPair::generate();
+        let net_id = root.network_id();
+        for _ in 0..32 {
+            let node = NodeKeyPair::generate();
+            let a1 = VirtualAddrs::derive_in_cidr(&net_id, &node.node_id(), cidr);
+            let a2 = VirtualAddrs::derive_in_cidr(&net_id, &node.node_id(), cidr);
+            assert_eq!(a1, a2);
+            assert!(cidr.contains(a1.ipv4));
+            assert!(!Ipv4Cidr::CGNAT.contains(a1.ipv4));
+            let octets = a1.ipv4.octets();
+            assert_eq!(octets[0], 10);
+            assert_eq!(octets[1], 196);
+            assert!((1..=254).contains(&octets[3]));
+        }
     }
 
     #[test]

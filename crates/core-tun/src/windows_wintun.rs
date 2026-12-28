@@ -1,12 +1,24 @@
 use std::net::{IpAddr, Ipv4Addr};
 
-use crate::TunConfig;
+use crate::{TunConfig, TunError};
 
 /// Builds safe, argument-array `netsh` commands to configure a Wintun adapter's IPv4/IPv6
-/// addresses, MTU, and host bypass routes (anti-loop). Never invokes a shell.
+/// addresses, MTU, and optional host bypass routes (anti-loop). Never invokes a shell.
 pub fn configure_windows_adapter_plan(
     config: &TunConfig,
     bypass_ips: &[IpAddr],
+) -> Vec<Vec<String>> {
+    configure_windows_adapter_plan_with_gw(config, bypass_ips, None)
+}
+
+/// Like [`configure_windows_adapter_plan`], with an optional physical default gateway `(gw, iface)`.
+///
+/// Bypass routes are only emitted when `default_gw` is `Some((gw, iface))` and always point to
+/// the physical interface and gateway — never back into the Wintun adapter itself.
+pub fn configure_windows_adapter_plan_with_gw(
+    config: &TunConfig,
+    bypass_ips: &[IpAddr],
+    default_gw: Option<(Ipv4Addr, &str)>,
 ) -> Vec<Vec<String>> {
     let mut cmds = Vec::new();
     let name = config.name.as_str();
@@ -60,34 +72,99 @@ pub fn configure_windows_adapter_plan(
         ]);
     }
 
-    for ip in bypass_ips {
-        match ip {
-            IpAddr::V4(v4) => cmds.push(vec![
-                "netsh".into(),
-                "interface".into(),
-                "ipv4".into(),
-                "add".into(),
-                "route".into(),
-                format!("{v4}/32"),
-                name.into(),
-                "metric=1".into(),
-                "store=active".into(),
-            ]),
-            IpAddr::V6(v6) => cmds.push(vec![
-                "netsh".into(),
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                format!("{v6}/128"),
-                name.into(),
-                "metric=1".into(),
-                "store=active".into(),
-            ]),
+    if let Some((gw, iface)) = default_gw {
+        for ip in bypass_ips {
+            if let IpAddr::V4(v4) = ip {
+                cmds.push(vec![
+                    "netsh".into(),
+                    "interface".into(),
+                    "ipv4".into(),
+                    "add".into(),
+                    "route".into(),
+                    format!("{v4}/32"),
+                    iface.into(),
+                    gw.to_string(),
+                    "metric=1".into(),
+                    "store=active".into(),
+                ]);
+            }
         }
     }
 
     cmds
+}
+
+/// Apply Windows Wintun adapter IP/MTU settings using `netsh` directly (no `cmd /c`).
+pub fn apply_windows_adapter_config(cfg: &TunConfig) -> Result<(), TunError> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::process::Command;
+
+        let cmds = configure_windows_adapter_plan(cfg, &[]);
+        for cmd in cmds {
+            let output = Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .output()
+                .map_err(|e| TunError::Io(format!("failed to execute '{}': {e}", cmd.join(" "))))?;
+            if !output.status.success() {
+                let stderr = decode_windows_console(&output.stderr);
+                let stdout = decode_windows_console(&output.stdout);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    stdout.trim().to_string()
+                };
+                return Err(TunError::Io(format!(
+                    "'{}' failed ({}): {detail}",
+                    cmd.join(" "),
+                    output.status
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cfg;
+        Err(TunError::UnsupportedPlatform { adapter: "wintun" })
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn decode_windows_console(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
+    }
+    const CP_ACP: u32 = 0;
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let Ok(len) = i32::try_from(bytes.len()) else {
+        return String::from_utf8_lossy(bytes).into_owned();
+    };
+    unsafe {
+        let needed = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, std::ptr::null_mut(), 0);
+        if needed <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut wide = vec![0u16; needed as usize];
+        let written = MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), needed);
+        if written <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        String::from_utf16_lossy(&wide[..written as usize])
+    }
 }
 
 fn ipv4_prefix_to_mask(prefix: u8) -> Ipv4Addr {
@@ -486,8 +563,8 @@ mod tests {
     fn configure_windows_adapter_plan_builds_safe_netsh_args() {
         let cfg = TunConfig::with_dual_stack(
             "veilmesh0",
-            Ipv4Addr::new(100, 64, 0, 1),
-            10,
+            Ipv4Addr::new(10, 196, 0, 1),
+            16,
             "fd00:564d::1".parse().unwrap(),
             64,
         );
@@ -495,18 +572,41 @@ mod tests {
             "203.0.113.10".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
-        let plan = configure_windows_adapter_plan(&cfg, &bypass);
-        assert_eq!(plan.len(), 6);
-        assert_eq!(plan[0][0], "netsh");
-        assert!(plan[0].contains(&"mask=255.192.0.0".to_string()));
-        assert!(plan[1].contains(&format!("mtu={}", cfg.mtu)));
-        assert!(plan[2].contains(&"address=fd00:564d::1/64".to_string()));
-        assert!(plan[4].contains(&"203.0.113.10/32".to_string()));
-        assert!(plan[5].contains(&"2001:db8::1/128".to_string()));
-        // Never wrap in cmd.exe /c.
-        for cmd in &plan {
+
+        // Without physical default_gw, never emit self-referencing Wintun bypass routes.
+        let plan_no_gw = configure_windows_adapter_plan(&cfg, &bypass);
+        assert_eq!(plan_no_gw.len(), 4);
+        assert_eq!(plan_no_gw[0][0], "netsh");
+        assert!(plan_no_gw[0].contains(&"mask=255.255.0.0".to_string()));
+        assert!(plan_no_gw[1].contains(&format!("mtu={}", cfg.mtu)));
+        assert!(plan_no_gw[2].contains(&"address=fd00:564d::1/64".to_string()));
+        for cmd in &plan_no_gw {
             assert_ne!(cmd[0].to_ascii_lowercase(), "cmd.exe");
             assert_ne!(cmd[0].to_ascii_lowercase(), "cmd");
+            assert!(!cmd.contains(&"route".to_string()));
         }
+
+        // With physical default_gw, bypass route targets the physical iface + gw, not Wintun.
+        let plan_gw = configure_windows_adapter_plan_with_gw(
+            &cfg,
+            &bypass,
+            Some((Ipv4Addr::new(192, 168, 2, 1), "Ethernet")),
+        );
+        assert_eq!(plan_gw.len(), 5);
+        assert_eq!(
+            plan_gw[4],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                "203.0.113.10/32",
+                "Ethernet",
+                "192.168.2.1",
+                "metric=1",
+                "store=active"
+            ]
+        );
     }
 }

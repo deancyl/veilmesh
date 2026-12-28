@@ -1,13 +1,25 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
-use crate::TunConfig;
+use crate::{TunConfig, TunError};
 
 /// Builds safe, argument-array `ip` commands to configure a Linux TUN interface's IPv4/IPv6
-/// addresses, MTU/link-up state, `SO_MARK` policy route exemption, and host bypass routes.
+/// addresses, MTU/link-up state, `SO_MARK` policy route exemption, and optional host bypass routes.
 /// Never invokes a shell.
 pub fn configure_linux_adapter_plan(
     config: &TunConfig,
     bypass_ips: &[IpAddr],
+) -> Vec<Vec<String>> {
+    configure_linux_adapter_plan_with_gw(config, bypass_ips, None)
+}
+
+/// Like [`configure_linux_adapter_plan`], with an optional physical default gateway `(gw, iface)`.
+///
+/// Address assignment uses idempotent `addr replace`. Bypass routes are only emitted when
+/// `default_gw` is `Some((gw, iface))` so illegal gateway-less host routes are never generated.
+pub fn configure_linux_adapter_plan_with_gw(
+    config: &TunConfig,
+    bypass_ips: &[IpAddr],
+    default_gw: Option<(Ipv4Addr, &str)>,
 ) -> Vec<Vec<String>> {
     let mut cmds = Vec::new();
     let name = config.name.as_str();
@@ -17,7 +29,7 @@ pub fn configure_linux_adapter_plan(
             "ip".into(),
             "-4".into(),
             "addr".into(),
-            "add".into(),
+            "replace".into(),
             format!("{ipv4}/{}", config.ipv4_prefix),
             "dev".into(),
             name.into(),
@@ -29,7 +41,7 @@ pub fn configure_linux_adapter_plan(
             "ip".into(),
             "-6".into(),
             "addr".into(),
-            "add".into(),
+            "replace".into(),
             format!("{ipv6}/{}", config.ipv6_prefix),
             "dev".into(),
             name.into(),
@@ -61,30 +73,99 @@ pub fn configure_linux_adapter_plan(
         ]);
     }
 
-    for ip in bypass_ips {
-        match ip {
-            IpAddr::V4(v4) => cmds.push(vec![
-                "ip".into(),
-                "-4".into(),
-                "route".into(),
-                "replace".into(),
-                format!("{v4}/32"),
-                "table".into(),
-                "main".into(),
-            ]),
-            IpAddr::V6(v6) => cmds.push(vec![
-                "ip".into(),
-                "-6".into(),
-                "route".into(),
-                "replace".into(),
-                format!("{v6}/128"),
-                "table".into(),
-                "main".into(),
-            ]),
+    if let Some((gw, iface)) = default_gw {
+        for ip in bypass_ips {
+            if let IpAddr::V4(v4) = ip {
+                cmds.push(vec![
+                    "ip".into(),
+                    "-4".into(),
+                    "route".into(),
+                    "replace".into(),
+                    format!("{v4}/32"),
+                    "via".into(),
+                    gw.to_string(),
+                    "dev".into(),
+                    iface.into(),
+                    "table".into(),
+                    "main".into(),
+                ]);
+            }
         }
     }
 
     cmds
+}
+
+/// Apply Linux TUN interface link/address settings using `ip` directly (no shell).
+pub fn apply_linux_adapter_config(cfg: &TunConfig) -> Result<(), TunError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::process::Command;
+
+        let mut cmds = Vec::new();
+        let name = cfg.name.as_str();
+        cmds.push(vec![
+            "ip".to_string(),
+            "link".to_string(),
+            "set".to_string(),
+            "dev".to_string(),
+            name.to_string(),
+            "mtu".to_string(),
+            cfg.mtu.to_string(),
+            "up".to_string(),
+        ]);
+        if let Some(ipv4) = cfg.ipv4 {
+            cmds.push(vec![
+                "ip".to_string(),
+                "-4".to_string(),
+                "addr".to_string(),
+                "replace".to_string(),
+                format!("{ipv4}/{}", cfg.ipv4_prefix),
+                "dev".to_string(),
+                name.to_string(),
+            ]);
+        }
+        if let Some(ipv6) = cfg.ipv6 {
+            cmds.push(vec![
+                "ip".to_string(),
+                "-6".to_string(),
+                "addr".to_string(),
+                "replace".to_string(),
+                format!("{ipv6}/{}", cfg.ipv6_prefix),
+                "dev".to_string(),
+                name.to_string(),
+            ]);
+        }
+
+        for cmd in cmds {
+            let output = Command::new(&cmd[0])
+                .args(&cmd[1..])
+                .output()
+                .map_err(|e| TunError::Io(format!("failed to execute '{}': {e}", cmd.join(" "))))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim()
+                } else {
+                    stdout.trim()
+                };
+                return Err(TunError::Io(format!(
+                    "'{}' failed ({}): {detail}",
+                    cmd.join(" "),
+                    output.status
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+        Err(TunError::UnsupportedPlatform {
+            adapter: "linux-tun",
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -284,8 +365,8 @@ mod tests {
     fn configure_linux_adapter_plan_builds_safe_ip_args() {
         let cfg = TunConfig::with_dual_stack(
             "vm0",
-            Ipv4Addr::new(100, 64, 0, 1),
-            10,
+            Ipv4Addr::new(10, 196, 0, 1),
+            16,
             "fd00:564d::1".parse().unwrap(),
             64,
         );
@@ -293,19 +374,49 @@ mod tests {
             "203.0.113.10".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
         ];
-        let plan = configure_linux_adapter_plan(&cfg, &bypass);
-        assert_eq!(plan.len(), 6);
-        assert_eq!(plan[0], vec!["ip", "-4", "addr", "add", "100.64.0.1/10", "dev", "vm0"]);
-        assert_eq!(plan[1], vec!["ip", "-6", "addr", "add", "fd00:564d::1/64", "dev", "vm0"]);
+
+        // Without default_gw, illegal gateway-less bypass routes must be omitted.
+        let plan_no_gw = configure_linux_adapter_plan(&cfg, &bypass);
+        assert_eq!(plan_no_gw.len(), 4);
         assert_eq!(
-            plan[2],
+            plan_no_gw[0],
+            vec!["ip", "-4", "addr", "replace", "10.196.0.1/16", "dev", "vm0"]
+        );
+        assert_eq!(
+            plan_no_gw[1],
+            vec!["ip", "-6", "addr", "replace", "fd00:564d::1/64", "dev", "vm0"]
+        );
+        assert_eq!(
+            plan_no_gw[2],
             vec!["ip", "link", "set", "dev", "vm0", "mtu", "1420", "up"]
         );
         assert_eq!(
-            plan[3],
+            plan_no_gw[3],
             vec!["ip", "rule", "add", "fwmark", "0x564d", "table", "main", "priority", "100"]
         );
-        assert_eq!(plan[4], vec!["ip", "-4", "route", "replace", "203.0.113.10/32", "table", "main"]);
-        assert_eq!(plan[5], vec!["ip", "-6", "route", "replace", "2001:db8::1/128", "table", "main"]);
+
+        // With default_gw, IPv4 bypass route includes `via <gw> dev <iface>`.
+        let plan_gw = configure_linux_adapter_plan_with_gw(
+            &cfg,
+            &bypass,
+            Some((Ipv4Addr::new(192, 168, 2, 1), "eth0")),
+        );
+        assert_eq!(plan_gw.len(), 5);
+        assert_eq!(
+            plan_gw[4],
+            vec![
+                "ip",
+                "-4",
+                "route",
+                "replace",
+                "203.0.113.10/32",
+                "via",
+                "192.168.2.1",
+                "dev",
+                "eth0",
+                "table",
+                "main"
+            ]
+        );
     }
 }

@@ -976,6 +976,11 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
         ip_to_node: Arc::new(RwLock::new(ip_to_node)),
         revoked_nodes: Arc::new(RwLock::new(std::collections::BTreeSet::new())),
         metrics,
+        static_peers: Arc::new(RwLock::new(HashMap::new())),
+        pending_handshakes: Arc::new(Mutex::new(Vec::new())),
+        local_x25519_secret: Arc::new(RwLock::new([0u8; 32])),
+        network_psk: Arc::new(RwLock::new([0u8; 32])),
+        mesh_cidr_v4: Arc::new(RwLock::new(core_identity::Ipv4Cidr::CGNAT)),
     };
 
     let mut rt_a = DaemonRuntime::start(
@@ -1673,4 +1678,178 @@ async fn n7_status_reports_real_online_rtt_and_hops() {
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
+}
+
+// ============================================================================
+// Real dual-node live ObfUDP Noise_IK handshake + bidirectional MockTun IPv4
+// configured ONLY via `--peer` & `--mesh-cidr-v4 10.196.0.0/16`
+// ============================================================================
+#[tokio::test]
+async fn live_dual_node_static_peer_handshake_and_bidirectional_ipv4() {
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let root_hex = hex::encode(root.public_key());
+
+    let sock_a = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp A"),
+    );
+    let sock_b = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp B"),
+    );
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let cfg_a = DaemonConfig {
+        root_pubkey_hex: Some(root_hex.clone()),
+        mesh_cidr_v4: "10.196.0.0/16".to_string(),
+        ..DaemonConfig::default()
+    };
+    let cfg_b = DaemonConfig {
+        root_pubkey_hex: Some(root_hex),
+        mesh_cidr_v4: "10.196.0.0/16".to_string(),
+        ..DaemonConfig::default()
+    };
+
+    let state_a = DaemonState::new_with_root(&cfg_a, root.public_key());
+    let state_b = DaemonState::new_with_root(&cfg_b, root.public_key());
+    let status_a = state_a.status().await;
+    let status_b = state_b.status().await;
+
+    assert_eq!(status_a.mesh_cidr_v4, "10.196.0.0/16");
+    assert_eq!(status_b.mesh_cidr_v4, "10.196.0.0/16");
+    let ip_a: Ipv4Addr = status_a.virtual_ipv4.parse().unwrap();
+    let ip_b: Ipv4Addr = status_b.virtual_ipv4.parse().unwrap();
+    assert_eq!(&ip_a.octets()[0..2], &[10, 196]);
+    assert_eq!(&ip_b.octets()[0..2], &[10, 196]);
+
+    let (id_a, _, addrs_a) = state_a.runtime_bootstrap_info().await;
+    let (id_b, _, addrs_b) = state_b.runtime_bootstrap_info().await;
+    let plane_a = state_a.data_plane().await;
+    let plane_b = state_b.data_plane().await;
+
+    // Register each other strictly via StaticPeerSpec (--peer format).
+    let spec_b = node_daemon::StaticPeerSpec::parse(&format!(
+        "{}@{}@{}",
+        status_b.node_id, status_b.x25519_pubkey_hex, addr_b
+    ))
+    .expect("parse peer B spec");
+    let spec_a = node_daemon::StaticPeerSpec::parse(&format!(
+        "{}@{}@{}",
+        status_a.node_id, status_a.x25519_pubkey_hex, addr_a
+    ))
+    .expect("parse peer A spec");
+    plane_a
+        .static_peers
+        .write()
+        .await
+        .insert(spec_b.x25519_pub, spec_b);
+    plane_b
+        .static_peers
+        .write()
+        .await
+        .insert(spec_a.x25519_pub, spec_a);
+
+    let (mut app_a, tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-hs-a", addrs_a.ipv4, 16, addrs_a.ipv6, 64),
+        TunConfig::with_dual_stack("rt-hs-a", addrs_a.ipv4, 16, addrs_a.ipv6, 64),
+        16,
+    )
+    .unwrap();
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-hs-b", addrs_b.ipv4, 16, addrs_b.ipv6, 64),
+        TunConfig::with_dual_stack("rt-hs-b", addrs_b.ipv4, 16, addrs_b.ipv6, 64),
+        16,
+    )
+    .unwrap();
+
+    let mut rt_a = DaemonRuntime::start(tun_a, sock_a, id_a, plane_a.clone());
+    let mut rt_b = DaemonRuntime::start(tun_b, sock_b, id_b, plane_b.clone());
+
+    // Wait for automatic Noise_IK handshake to complete and populate sessions/ip_to_node/router.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let a_ok = plane_a.sessions.lock().await.active_session_count() == 1
+            && plane_a
+                .ip_to_node
+                .read()
+                .await
+                .contains_key(&IpAddr::V4(ip_b));
+        let b_ok = plane_b.sessions.lock().await.active_session_count() == 1
+            && plane_b
+                .ip_to_node
+                .read()
+                .await
+                .contains_key(&IpAddr::V4(ip_a));
+        if a_ok && b_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for automatic Noise_IK handshake between A and B"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Verify bidirectional IPv4 delivery through the live encrypted ObfUDP tunnel.
+    let pkt_a2b = make_ipv4_packet(ip_a, ip_b, b"live-hs-a-to-b");
+    app_a.write_packet(&pkt_a2b).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for A->B packet")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], pkt_a2b.as_slice());
+
+    let pkt_b2a = make_ipv4_packet(ip_b, ip_a, b"live-hs-b-to-a");
+    app_b.write_packet(&pkt_b2a).await.unwrap();
+    let n2 = tokio::time::timeout(Duration::from_secs(2), app_a.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for B->A packet")
+        .unwrap();
+    assert_eq!(&rx_buf[..n2], pkt_b2a.as_slice());
+
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+}
+
+// ============================================================================
+// Regression: POST /api/client/join refreshes plane.sessions ObfConfig
+// ============================================================================
+#[tokio::test]
+async fn client_join_refreshes_session_table_obf_config() {
+    let cfg = DaemonConfig::default();
+    let state = DaemonState::from_config(&cfg).expect("init state");
+    let plane = state.data_plane().await;
+
+    let initial_obf = plane.sessions.lock().await.config().clone();
+    let admin_root = RootKeyPair::generate();
+    let expected_new_obf = ObfConfig::derive_from_psk(admin_root.network_id().as_bytes());
+    assert_ne!(initial_obf, expected_new_obf);
+
+    let invite = sign_invite(
+        &admin_root,
+        "rdv.join-refresh.example:8443",
+        [0x42; 8],
+        current_unix_sec() + 3600,
+        Some("Refresh Mesh".into()),
+    )
+    .unwrap();
+    let body = serde_json::json!({ "join_uri": invite.to_uri() }).to_string();
+    state
+        .join_client_json(body.as_bytes())
+        .await
+        .expect("join should succeed");
+
+    let updated_obf = plane.sessions.lock().await.config().clone();
+    assert_eq!(
+        updated_obf, expected_new_obf,
+        "POST /api/client/join must refresh plane.sessions ObfConfig to new network_id"
+    );
+    assert_eq!(
+        *plane.network_psk.read().await,
+        *admin_root.network_id().as_bytes()
+    );
 }

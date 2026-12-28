@@ -44,6 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let (local_node_id, _network_id, virtual_addrs) = state.runtime_bootstrap_info().await;
+    let mesh_cidr_v4 = state.mesh_cidr_v4().await;
     let plane = state.data_plane().await;
     let mut mock_app_tun: Option<MockTun> = None;
     let mut runtime: Option<DaemonRuntime> = None;
@@ -57,14 +58,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tun_cfg_app = TunConfig::with_dual_stack(
                 format!("{}-app", cfg.tun_name),
                 virtual_addrs.ipv4,
-                10,
+                mesh_cidr_v4.prefix_len,
                 virtual_addrs.ipv6,
                 64,
             );
             let tun_cfg_rt = TunConfig::with_dual_stack(
                 cfg.tun_name.clone(),
                 virtual_addrs.ipv4,
-                10,
+                mesh_cidr_v4.prefix_len,
                 virtual_addrs.ipv6,
                 64,
             );
@@ -85,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut tun_cfg = TunConfig::with_dual_stack(
                 cfg.tun_name.clone(),
                 virtual_addrs.ipv4,
-                10,
+                mesh_cidr_v4.prefix_len,
                 virtual_addrs.ipv6,
                 64,
             );
@@ -101,15 +102,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match real_tun_res {
                 Ok(real_tun) => {
-                    let rt = DaemonRuntime::start(
-                        real_tun,
-                        Arc::clone(&udp_sock),
-                        local_node_id,
-                        plane.clone(),
-                    );
-                    runtime = Some(rt);
-                    state.set_tun_status("auto".into(), true).await;
-                    info!(tun_mode = "auto", tun_name = %cfg.tun_name, "DaemonRuntime started with OS TUN");
+                    #[cfg(target_os = "windows")]
+                    let cfg_res = core_tun::apply_windows_adapter_config(&tun_cfg);
+                    #[cfg(target_os = "linux")]
+                    let cfg_res = core_tun::apply_linux_adapter_config(&tun_cfg);
+                    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+                    let cfg_res: Result<(), core_tun::TunError> = Ok(());
+
+                    match cfg_res {
+                        Ok(()) => {
+                            let rt = DaemonRuntime::start(
+                                real_tun,
+                                Arc::clone(&udp_sock),
+                                local_node_id,
+                                plane.clone(),
+                            );
+                            runtime = Some(rt);
+                            state.set_tun_status("auto".into(), true).await;
+                            info!(
+                                tun_mode = "auto",
+                                tun_name = %cfg.tun_name,
+                                ipv4 = %virtual_addrs.ipv4,
+                                prefix_len = mesh_cidr_v4.prefix_len,
+                                "DaemonRuntime started with OS TUN"
+                            );
+                        }
+                        Err(err) => {
+                            state.set_tun_status("api-only".into(), false).await;
+                            warn!(
+                                error = %err,
+                                tun_name = %cfg.tun_name,
+                                "OS TUN opened but adapter IP/MTU configuration failed; falling back honestly to api-only"
+                            );
+                        }
+                    }
                 }
                 Err(err) => {
                     state.set_tun_status("api-only".into(), false).await;

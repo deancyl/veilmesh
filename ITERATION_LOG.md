@@ -104,3 +104,19 @@
 - Added LuCI writable `set_exit_mode` / `set_routes` RPC controls via `ubus/rpcd`, and eliminated parallel loopback port-spray flake in `core-nat/tests/nat_tests.rs`.
 - Added plain-Chinese `CHANGELOG.md`, bumped version to `0.1.1`, and verified `cargo test --workspace` (88/88 default parallel), WSL2 `test-nftables-openclash.sh` (`PASS=22 FAIL=0`), `panel-web` (11/11), `client-web` (5/5), and `privacy-scan.ps1` (`PRIVACY_HITS=0`).
 - Synced `main` and annotated tag `v0.1.1` only (no GitHub Release).
+
+## 2026-12-28 — Live iStoreOS 24.10.8 Deployment & Cross-Host ObfUDP Handshake
+
+- **Core crates & live peer data plane**:
+  - Added `Ipv4Cidr` (`CGNAT`, `VEILMESH_DEFAULT = 10.196.0.0/16`) & `VirtualAddrs::derive_in_cidr` in `core-identity` to avoid colliding with `tailscale0` `table 52` (`100.123.203.63`).
+  - Added `SessionTable::set_config` in `core-obfudp` and fixed dynamic `POST /api/client/join` config refresh in `node-daemon`.
+  - Moved `libloading` to Windows target deps in `core-tun/Cargo.toml`, fixed Linux musl `SO_MARK` compile error via `libc::setsockopt` in `core-tun/src/socket.rs`, fixed Win/Linux adapter route plans (no Wintun self-loop, no gateway-less Linux routes), and added `apply_{windows,linux}_adapter_config`.
+  - Wired live `--peer`, `--mesh-cidr-v4`, `--exit-peer`, persistent `x25519_pubkey_hex`, `ObfUDP v2` Noise_IK `H1`/`H2` handshake + 3s initiate / 15s keepalive ticks, and synchronous `sessions`/`ip_to_node`/`router` registration on both sides.
+  - Parameterized `openwrt/veilmesh-fw4.sh`, `openwrt_fw4.rs`, `openwrt/veilmesh.init` (launches daemon first, polls `/sys/class/net/$tun` up to 5s, then applies fw4 & `--install-hook`), and `luci.veilmesh` for `10.196.0.0/16`.
+- **WSL2 Debian 13 musl static build & `.ipk` packaging**:
+  - Built static `veilmesh-daemon` (`2.2M`), `veilmesh-rendezvous` (`1.7M`), `veilmesh_0.1.1_x86_64.ipk` (`1.1M`), and `luci-app-veilmesh_0.1.1_all.ipk` (`12K`).
+  - Verified `cargo test --workspace` **93/93 passed** (default parallel), `panel-web` **11/11**, `client-web` **5/5**, WSL2 `test-nftables-openclash.sh` **PASS=22 FAIL=0**, `test-nat-netem-topology.sh` **PASS=9 FAIL=0**.
+- **Live `iStoreOS 24.10.8` deployment & cross-host handshake**:
+  - Backed up router configs/rules before deployment, installed both `.ipk` packages with independent `network.veilmesh` & `firewall.veilmesh_zone`, verified `vm0` (`10.196.216.98/16`), `tun_active=true`, `ubus call luci.veilmesh status`, `all.rp_filter=0`, `vm0.rp_filter=2`, `meta mark 0x564d return` atop `openclash_output` & `openclash_mangle_output`, and zero regression to OpenClash/Tailscale/EasyTier/`br-lan`.
+  - Verified live cross-host Windows (`--tun-mode mock`, non-admin) ↔ `iStoreOS 24.10.8` (`--tun-mode auto`) `ObfUDP v2` Noise_IK handshake in **21ms** (`active_sessions=1` on both ends).
+- **Remaining unverified**: elevated Windows Wintun `ping 10.196.216.98` & OpenWrt exit traffic, `veilmesh-fw4.sh` startup exit warning on router (`nft -c -f -` passes on dry-run), overseas VPS live testing, and real Android/iOS devices.

@@ -2,11 +2,47 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
-use core_identity::ExitMode;
+use core_identity::{ExitMode, NodeId};
 
 pub const DEFAULT_API_LISTEN: &str = "127.0.0.1:18920";
 pub const DEFAULT_UDP_LISTEN: &str = "0.0.0.0:0";
 pub const DEFAULT_SO_MARK: u32 = 0x564D;
+pub const DEFAULT_MESH_CIDR_V4: &str = "100.64.0.0/10";
+
+/// Parsed `--peer <node_id_hex>@<x25519_pub_hex>@<ip:port>` specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticPeerSpec {
+    pub node_id: NodeId,
+    pub x25519_pub: [u8; 32],
+    pub addr: SocketAddr,
+}
+
+impl StaticPeerSpec {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = raw.trim().split('@').collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "invalid --peer '{raw}': expected <node_id_hex>@<x25519_pub_hex>@<ip:port>"
+            ));
+        }
+        let node_id = NodeId::from_hex(parts[0].trim())
+            .map_err(|e| format!("invalid node_id_hex in --peer '{raw}': {e}"))?;
+        let x_bytes = hex::decode(parts[1].trim())
+            .map_err(|e| format!("invalid x25519_pub_hex in --peer '{raw}': {e}"))?;
+        let x25519_pub: [u8; 32] = x_bytes
+            .try_into()
+            .map_err(|_| format!("x25519_pub_hex in --peer '{raw}' must decode to 32 bytes"))?;
+        let addr: SocketAddr = parts[2]
+            .trim()
+            .parse()
+            .map_err(|e| format!("invalid socket addr in --peer '{raw}': {e}"))?;
+        Ok(Self {
+            node_id,
+            x25519_pub,
+            addr,
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliTunMode {
@@ -114,6 +150,18 @@ pub struct DaemonConfig {
     /// Optional hex-encoded 32-byte Ed25519 network root public key for policy verification.
     #[arg(long)]
     pub root_pubkey_hex: Option<String>,
+
+    /// IPv4 CIDR block for deterministic virtual mesh address derivation (e.g. 10.196.0.0/16).
+    #[arg(long, default_value = DEFAULT_MESH_CIDR_V4)]
+    pub mesh_cidr_v4: String,
+
+    /// Repeatable static direct peer spec: <node_id_hex>@<x25519_pub_hex>@<ip:port>.
+    #[arg(long = "peer")]
+    pub peers: Vec<String>,
+
+    /// Optional initial default exit node ID (64-char hex) for Tier-3 outbound routing.
+    #[arg(long)]
+    pub exit_peer: Option<String>,
 }
 
 impl Default for DaemonConfig {
@@ -132,6 +180,9 @@ impl Default for DaemonConfig {
             doctor_openwrt: false,
             api_token: None,
             root_pubkey_hex: None,
+            mesh_cidr_v4: DEFAULT_MESH_CIDR_V4.to_string(),
+            peers: Vec::new(),
+            exit_peer: None,
         }
     }
 }

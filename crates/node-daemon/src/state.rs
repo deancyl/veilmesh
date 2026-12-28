@@ -5,18 +5,19 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_identity::{
-    DnsPolicy, ExitMode, IdentityError, InviteUri, NetworkId, NodeId, NodeKeyPair, NodeRole,
-    PolicyDocument, RootKeyPair, SignedPolicyDocument, SplitRouteRule, SubnetRouteRule,
-    VirtualAddrs,
+    DnsPolicy, ExitMode, ExitPolicy, IdentityError, InviteUri, Ipv4Cidr, NetworkId, NodeId,
+    NodeKeyPair, NodeRole, PolicyDocument, RootKeyPair, SignedPolicyDocument, SplitRouteRule,
+    SubnetRouteRule, VirtualAddrs,
 };
 use core_mesh::{ExitResolver, NodeClass, PolicySyncState, SubnetPrefix};
 use core_netstack::{FakeIpPool, RouteAction, SplitRuleSet, DEFAULT_FAKEIP_CAPACITY};
+use core_obfudp::ObfConfig;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, StaticPeerSpec, DEFAULT_MESH_CIDR_V4};
 use crate::openwrt_fw4::{generate_fw4_ruleset, generate_fw4_teardown, Fw4Config};
 use crate::runtime::{RuntimeMetrics, SharedDataPlane};
 
@@ -28,7 +29,13 @@ const POLICY_FILE: &str = "policy.json";
 struct PersistedIdentity {
     ed25519_secret_hex: String,
     x25519_secret_hex: String,
+    #[serde(default)]
+    x25519_pubkey_hex: Option<String>,
     root_pubkey_hex: String,
+}
+
+fn default_mesh_cidr_v4() -> String {
+    DEFAULT_MESH_CIDR_V4.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +44,8 @@ struct PersistedConfig {
     so_mark: u32,
     listen_udp: String,
     tun_name: String,
+    #[serde(default = "default_mesh_cidr_v4")]
+    mesh_cidr_v4: String,
     #[serde(default)]
     join_network_id: Option<String>,
     #[serde(default)]
@@ -161,6 +170,8 @@ pub struct StatusResponse {
     pub version: &'static str,
     pub network_id: String,
     pub node_id: String,
+    pub x25519_pubkey_hex: String,
+    pub mesh_cidr_v4: String,
     pub virtual_ipv4: String,
     pub virtual_ipv6: String,
     pub epoch: u64,
@@ -238,6 +249,7 @@ pub struct DaemonInner {
     pub root_pubkey: [u8; 32],
     pub has_cli_root_override: bool,
     pub network_id: NetworkId,
+    pub mesh_cidr_v4: Ipv4Cidr,
     pub virtual_addrs: VirtualAddrs,
     pub policy_sync: PolicySyncState,
     pub plane: SharedDataPlane,
@@ -275,6 +287,7 @@ fn build_exit_resolver(doc: &PolicyDocument) -> ExitResolver {
 fn sync_policy_to_plane_sync(
     plane: &SharedDataPlane,
     network_id: &NetworkId,
+    mesh_cidr_v4: Ipv4Cidr,
     local_node_id: NodeId,
     local_addrs: VirtualAddrs,
     doc: &PolicyDocument,
@@ -303,7 +316,7 @@ fn sync_policy_to_plane_sync(
         ip_map.insert(IpAddr::V6(local_addrs.ipv6), local_node_id);
         for n in &doc.nodes {
             if !doc.is_node_revoked(&n.node_id) {
-                let addrs = VirtualAddrs::derive(network_id, &n.node_id);
+                let addrs = VirtualAddrs::derive_in_cidr(network_id, &n.node_id, mesh_cidr_v4);
                 ip_map.insert(IpAddr::V4(addrs.ipv4), n.node_id);
                 ip_map.insert(IpAddr::V6(addrs.ipv6), n.node_id);
             }
@@ -314,6 +327,7 @@ fn sync_policy_to_plane_sync(
 async fn sync_policy_to_plane(
     plane: &SharedDataPlane,
     network_id: &NetworkId,
+    mesh_cidr_v4: Ipv4Cidr,
     local_node_id: NodeId,
     local_addrs: VirtualAddrs,
     doc: &PolicyDocument,
@@ -346,9 +360,35 @@ async fn sync_policy_to_plane(
         ip_map.insert(IpAddr::V6(local_addrs.ipv6), local_node_id);
         for n in &doc.nodes {
             if !doc.is_node_revoked(&n.node_id) {
-                let addrs = VirtualAddrs::derive(network_id, &n.node_id);
+                let addrs = VirtualAddrs::derive_in_cidr(network_id, &n.node_id, mesh_cidr_v4);
                 ip_map.insert(IpAddr::V4(addrs.ipv4), n.node_id);
                 ip_map.insert(IpAddr::V6(addrs.ipv6), n.node_id);
+            }
+        }
+    }
+}
+
+fn apply_static_peers_and_exit_sync(
+    plane: &SharedDataPlane,
+    peers: &[StaticPeerSpec],
+    exit_peer: Option<NodeId>,
+    exit_mode: ExitMode,
+    has_persisted_policy: bool,
+) {
+    if !peers.is_empty() {
+        if let Ok(mut map) = plane.static_peers.try_write() {
+            for p in peers {
+                map.insert(p.x25519_pub, p.clone());
+            }
+        }
+    }
+    if !has_persisted_policy {
+        if let Some(exit_id) = exit_peer {
+            if let Ok(mut resolver) = plane.exit_resolver.try_write() {
+                let mut pol = ExitPolicy::default();
+                pol.default_exit_node = Some(exit_id);
+                pol.exit_mode = exit_mode;
+                *resolver = ExitResolver::new(pol);
             }
         }
     }
@@ -366,6 +406,20 @@ impl DaemonState {
             None => None,
         };
         let has_cli_root_override = cli_root_pubkey.is_some();
+        let mesh_cidr_v4 = Ipv4Cidr::parse_cidr(&cfg.mesh_cidr_v4)
+            .map_err(|e| format!("invalid --mesh-cidr-v4 '{}': {e}", cfg.mesh_cidr_v4))?;
+        let parsed_peers: Vec<StaticPeerSpec> = cfg
+            .peers
+            .iter()
+            .map(|raw| StaticPeerSpec::parse(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cli_exit_peer = match &cfg.exit_peer {
+            Some(raw) => Some(
+                NodeId::from_hex(raw.trim())
+                    .map_err(|e| format!("invalid --exit-peer '{raw}': {e}"))?,
+            ),
+            None => None,
+        };
 
         if let Some(dir) = &cfg.data_dir {
             std::fs::create_dir_all(dir)
@@ -395,12 +449,22 @@ impl DaemonState {
                 let root = cli_root_pubkey
                     .or(joined_root_pubkey)
                     .unwrap_or(persisted_root);
+                let keys = NodeKeyPair::from_secrets(ed_sk, x_sk);
+                if id.x25519_pubkey_hex.is_none() {
+                    let updated = PersistedIdentity {
+                        ed25519_secret_hex: id.ed25519_secret_hex,
+                        x25519_secret_hex: id.x25519_secret_hex,
+                        x25519_pubkey_hex: Some(hex::encode(keys.x25519_public())),
+                        root_pubkey_hex: id.root_pubkey_hex,
+                    };
+                    atomic_write_json(&identity_path, &updated)?;
+                }
                 info!(
-                    node_id = %NodeKeyPair::from_secrets(ed_sk, x_sk).node_id(),
+                    node_id = %keys.node_id(),
                     path = %identity_path.display(),
                     "Loaded persisted node identity"
                 );
-                (NodeKeyPair::from_secrets(ed_sk, x_sk), root)
+                (keys, root)
             } else {
                 let keys = NodeKeyPair::generate();
                 let root = cli_root_pubkey
@@ -409,6 +473,7 @@ impl DaemonState {
                 let persisted = PersistedIdentity {
                     ed25519_secret_hex: hex::encode(keys.ed25519_secret_bytes()),
                     x25519_secret_hex: hex::encode(keys.x25519_secret_bytes()),
+                    x25519_pubkey_hex: Some(hex::encode(keys.x25519_public())),
                     root_pubkey_hex: hex::encode(root),
                 };
                 atomic_write_json(&identity_path, &persisted)?;
@@ -420,6 +485,7 @@ impl DaemonState {
                 so_mark: cfg.so_mark,
                 listen_udp: cfg.listen_udp.to_string(),
                 tun_name: cfg.tun_name.clone(),
+                mesh_cidr_v4: cfg.mesh_cidr_v4.clone(),
                 join_network_id: existing_cfg.as_ref().and_then(|c| c.join_network_id.clone()),
                 join_rendezvous_addr: existing_cfg
                     .as_ref()
@@ -437,21 +503,29 @@ impl DaemonState {
             let loaded_policy: Option<SignedPolicyDocument> =
                 read_json_or_quarantine(&policy_path)?;
 
-            let mut inner =
-                Self::build_inner_struct(cfg, node_keys, root_pubkey, has_cli_root_override);
+            let mut inner = Self::build_inner_struct(
+                cfg,
+                node_keys,
+                root_pubkey,
+                has_cli_root_override,
+                mesh_cidr_v4,
+            );
             inner.join_network_id = persisted_cfg.join_network_id;
             inner.join_rendezvous_addr = persisted_cfg.join_rendezvous_addr;
             inner.join_expiry_sec = persisted_cfg.join_expiry_sec;
             inner.join_network_name = persisted_cfg.join_network_name;
             inner.join_root_pubkey_hex = persisted_cfg.join_root_pubkey_hex;
+            let mut has_persisted_policy = false;
             if let Some(signed) = loaded_policy {
                 match inner.policy_sync.apply_signed(signed.clone()) {
                     Ok(_) => {
+                        has_persisted_policy = true;
                         inner.exit_mode = signed.document.exit_policy.exit_mode;
                         let revoked = inner.policy_sync.revoked_node_ids();
                         sync_policy_to_plane_sync(
                             &inner.plane,
                             &inner.network_id,
+                            inner.mesh_cidr_v4,
                             inner.node_keys.node_id(),
                             inner.virtual_addrs,
                             &signed.document,
@@ -472,30 +546,66 @@ impl DaemonState {
                     }
                 }
             }
+            apply_static_peers_and_exit_sync(
+                &inner.plane,
+                &parsed_peers,
+                cli_exit_peer,
+                inner.exit_mode,
+                has_persisted_policy,
+            );
             return Ok(Self {
                 inner: Arc::new(RwLock::new(inner)),
             });
         }
 
         let root_pubkey = cli_root_pubkey.unwrap_or_else(|| RootKeyPair::generate().public_key());
+        let inner = Self::build_inner_struct(
+            cfg,
+            NodeKeyPair::generate(),
+            root_pubkey,
+            has_cli_root_override,
+            mesh_cidr_v4,
+        );
+        apply_static_peers_and_exit_sync(
+            &inner.plane,
+            &parsed_peers,
+            cli_exit_peer,
+            inner.exit_mode,
+            false,
+        );
         Ok(Self {
-            inner: Arc::new(RwLock::new(Self::build_inner_struct(
-                cfg,
-                NodeKeyPair::generate(),
-                root_pubkey,
-                has_cli_root_override,
-            ))),
+            inner: Arc::new(RwLock::new(inner)),
         })
     }
 
     pub fn new_with_root(cfg: &DaemonConfig, root_pubkey: [u8; 32]) -> Self {
+        let mesh_cidr_v4 =
+            Ipv4Cidr::parse_cidr(&cfg.mesh_cidr_v4).unwrap_or(Ipv4Cidr::CGNAT);
+        let inner = Self::build_inner_struct(
+            cfg,
+            NodeKeyPair::generate(),
+            root_pubkey,
+            cfg.root_pubkey_hex.is_some(),
+            mesh_cidr_v4,
+        );
+        let parsed_peers: Vec<StaticPeerSpec> = cfg
+            .peers
+            .iter()
+            .filter_map(|raw| StaticPeerSpec::parse(raw).ok())
+            .collect();
+        let cli_exit_peer = cfg
+            .exit_peer
+            .as_deref()
+            .and_then(|raw| NodeId::from_hex(raw.trim()).ok());
+        apply_static_peers_and_exit_sync(
+            &inner.plane,
+            &parsed_peers,
+            cli_exit_peer,
+            inner.exit_mode,
+            false,
+        );
         Self {
-            inner: Arc::new(RwLock::new(Self::build_inner_struct(
-                cfg,
-                NodeKeyPair::generate(),
-                root_pubkey,
-                cfg.root_pubkey_hex.is_some(),
-            ))),
+            inner: Arc::new(RwLock::new(inner)),
         }
     }
 
@@ -504,11 +614,19 @@ impl DaemonState {
         node_keys: NodeKeyPair,
         root_pubkey: [u8; 32],
         has_cli_root_override: bool,
+        mesh_cidr_v4: Ipv4Cidr,
     ) -> DaemonInner {
         let network_id = NetworkId::from_root_public_key(&root_pubkey);
-        let virtual_addrs = VirtualAddrs::derive(&network_id, &node_keys.node_id());
+        let virtual_addrs =
+            VirtualAddrs::derive_in_cidr(&network_id, &node_keys.node_id(), mesh_cidr_v4);
         let policy_sync = PolicySyncState::new(root_pubkey);
-        let plane = SharedDataPlane::new(node_keys.node_id(), network_id, virtual_addrs);
+        let plane = SharedDataPlane::new_with_config(
+            node_keys.node_id(),
+            network_id,
+            virtual_addrs,
+            *node_keys.x25519_secret_bytes(),
+            mesh_cidr_v4,
+        );
         let fakeip_pool = FakeIpPool::new(DEFAULT_FAKEIP_CAPACITY).expect("valid default fakeip");
         let split_rules = SplitRuleSet::new(RouteAction::Direct);
 
@@ -517,6 +635,7 @@ impl DaemonState {
             root_pubkey,
             has_cli_root_override,
             network_id,
+            mesh_cidr_v4,
             virtual_addrs,
             policy_sync,
             plane,
@@ -539,6 +658,10 @@ impl DaemonState {
             join_network_name: None,
             join_root_pubkey_hex: None,
         }
+    }
+
+    pub async fn mesh_cidr_v4(&self) -> Ipv4Cidr {
+        self.inner.read().await.mesh_cidr_v4
     }
 
     pub async fn data_plane(&self) -> SharedDataPlane {
@@ -596,7 +719,9 @@ impl DaemonState {
         let (
             plane,
             network_id,
+            mesh_cidr_v4,
             local_node_id,
+            x25519_pubkey_hex,
             virtual_addrs,
             epoch,
             exit_mode,
@@ -611,7 +736,9 @@ impl DaemonState {
             (
                 inner.plane.clone(),
                 inner.network_id,
+                inner.mesh_cidr_v4,
                 inner.node_keys.node_id(),
+                hex::encode(inner.node_keys.x25519_public()),
                 inner.virtual_addrs,
                 inner.policy_sync.local_epoch(),
                 inner.exit_mode,
@@ -635,7 +762,7 @@ impl DaemonState {
                     .nodes
                     .iter()
                     .map(|n| {
-                        let addrs = VirtualAddrs::derive(&network_id, &n.node_id);
+                        let addrs = VirtualAddrs::derive_in_cidr(&network_id, &n.node_id, mesh_cidr_v4);
                         let revoked = doc.is_node_revoked(&n.node_id);
                         let online = !revoked
                             && sessions.active_receiver_index(n.node_id.as_bytes()).is_some();
@@ -699,6 +826,8 @@ impl DaemonState {
             version: env!("CARGO_PKG_VERSION"),
             network_id: network_id.to_hex(),
             node_id: local_node_id.to_hex(),
+            x25519_pubkey_hex,
+            mesh_cidr_v4: format!("{}/{}", mesh_cidr_v4.network, mesh_cidr_v4.prefix_len),
             virtual_ipv4: virtual_addrs.ipv4.to_string(),
             virtual_ipv6: virtual_addrs.ipv6.to_string(),
             epoch,
@@ -729,7 +858,7 @@ impl DaemonState {
         let signed: SignedPolicyDocument = serde_json::from_slice(body)
             .map_err(|e| ApplyPolicyError::InvalidJson(format!("invalid policy JSON: {e}")))?;
 
-        let (plane, network_id, local_node_id, local_addrs, revoked, response) = {
+        let (plane, network_id, mesh_cidr_v4, local_node_id, local_addrs, revoked, response) = {
             let mut inner = self.inner.write().await;
             match inner.policy_sync.apply_signed(signed.clone()) {
                 Ok(_applied) => {
@@ -744,6 +873,10 @@ impl DaemonState {
                             so_mark: inner.so_mark,
                             listen_udp: inner.listen_udp.to_string(),
                             tun_name: inner.tun_name.clone(),
+                            mesh_cidr_v4: format!(
+                                "{}/{}",
+                                inner.mesh_cidr_v4.network, inner.mesh_cidr_v4.prefix_len
+                            ),
                             join_network_id: inner.join_network_id.clone(),
                             join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
                             join_expiry_sec: inner.join_expiry_sec,
@@ -769,6 +902,7 @@ impl DaemonState {
                     (
                         inner.plane.clone(),
                         inner.network_id,
+                        inner.mesh_cidr_v4,
                         inner.node_keys.node_id(),
                         inner.virtual_addrs,
                         revoked,
@@ -785,6 +919,7 @@ impl DaemonState {
         sync_policy_to_plane(
             &plane,
             &network_id,
+            mesh_cidr_v4,
             local_node_id,
             local_addrs,
             &signed.document,
@@ -856,7 +991,8 @@ impl DaemonState {
 
             let reip = if !inner.has_cli_root_override {
                 let local_node_id = inner.node_keys.node_id();
-                let new_addrs = VirtualAddrs::derive(&invite.network_id, &local_node_id);
+                let new_addrs =
+                    VirtualAddrs::derive_in_cidr(&invite.network_id, &local_node_id, inner.mesh_cidr_v4);
                 inner.root_pubkey = invite.root_pubkey;
                 inner.network_id = invite.network_id;
                 inner.virtual_addrs = new_addrs;
@@ -872,6 +1008,10 @@ impl DaemonState {
                     so_mark: inner.so_mark,
                     listen_udp: inner.listen_udp.to_string(),
                     tun_name: inner.tun_name.clone(),
+                    mesh_cidr_v4: format!(
+                        "{}/{}",
+                        inner.mesh_cidr_v4.network, inner.mesh_cidr_v4.prefix_len
+                    ),
                     join_network_id: inner.join_network_id.clone(),
                     join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
                     join_expiry_sec: inner.join_expiry_sec,
@@ -885,9 +1025,28 @@ impl DaemonState {
         };
 
         if let Some(plane) = plane_to_reip {
-            let mut ip_map = plane.ip_to_node.write().await;
-            ip_map.insert(IpAddr::V4(new_addrs.ipv4), local_node_id);
-            ip_map.insert(IpAddr::V6(new_addrs.ipv6), local_node_id);
+            let new_psk = *invite.network_id.as_bytes();
+            {
+                let mut psk_guard = plane.network_psk.write().await;
+                *psk_guard = new_psk;
+            }
+            {
+                let mut sessions = plane.sessions.lock().await;
+                sessions.set_config(ObfConfig::derive_from_psk(&new_psk));
+                plane
+                    .metrics
+                    .active_sessions
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
+            }
+            {
+                let mut pending = plane.pending_handshakes.lock().await;
+                pending.clear();
+            }
+            {
+                let mut ip_map = plane.ip_to_node.write().await;
+                ip_map.insert(IpAddr::V4(new_addrs.ipv4), local_node_id);
+                ip_map.insert(IpAddr::V6(new_addrs.ipv6), local_node_id);
+            }
         }
 
         Ok(ClientJoinResponse {

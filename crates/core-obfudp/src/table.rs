@@ -72,6 +72,15 @@ impl SessionTable {
         &self.config
     }
 
+    /// Replace the wire obfuscation configuration and clear existing sessions
+    /// from the previous network so stale H1/H2/H3 sessions cannot linger after dynamic join.
+    pub fn set_config(&mut self, config: ObfConfig) {
+        self.config = config;
+        self.entries.clear();
+        self.active_by_peer.clear();
+        self.next_index = 1;
+    }
+
     pub fn grace_window(&self) -> Duration {
         self.grace_window
     }
@@ -281,5 +290,46 @@ impl SessionTable {
         let before = self.entries.len();
         self.entries.retain(|_, e| !e.is_expired(now));
         before - self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handshake::{respond_handshake, InitiatorHandshake};
+    use rand::rngs::OsRng;
+    use x25519_dalek::{PublicKey, StaticSecret};
+
+    #[test]
+    fn set_config_replaces_config_and_clears_stale_sessions() {
+        let psk_old = [0x11u8; 32];
+        let psk_new = [0x22u8; 32];
+        let cfg_old = ObfConfig::derive_from_psk(&psk_old);
+        let cfg_new = ObfConfig::derive_from_psk(&psk_new);
+        assert_ne!(cfg_old.h3, cfg_new.h3);
+
+        let sk_i = StaticSecret::random_from_rng(OsRng);
+        let pk_i = PublicKey::from(&sk_i).to_bytes();
+        let sk_r = StaticSecret::random_from_rng(OsRng);
+        let pk_r = PublicKey::from(&sk_r).to_bytes();
+
+        let (init, msg1) =
+            InitiatorHandshake::initiate(cfg_old.clone(), psk_old, sk_i.to_bytes(), pk_r, 1)
+                .unwrap();
+        let (msg2, _resp, _) =
+            respond_handshake(cfg_old.clone(), psk_old, sk_r.to_bytes(), 2, &msg1).unwrap();
+        let init_sess = init.finish(&msg2).unwrap();
+
+        let mut table = SessionTable::new(cfg_old);
+        let addr: SocketAddr = "127.0.0.1:45821".parse().unwrap();
+        table.insert_session(pk_i, addr, init_sess);
+        assert_eq!(table.active_session_count(), 1);
+        assert_eq!(table.total_slot_count(), 1);
+
+        table.set_config(cfg_new.clone());
+        assert_eq!(table.config(), &cfg_new);
+        assert_eq!(table.active_session_count(), 0);
+        assert_eq!(table.total_slot_count(), 0);
+        assert!(table.active_receiver_index(&pk_i).is_none());
     }
 }

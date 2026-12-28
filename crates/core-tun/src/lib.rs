@@ -8,10 +8,16 @@ pub mod windows_wintun;
 
 pub use config::{TunConfig, DEFAULT_SO_MARK, DEFAULT_TUN_MTU, MAX_TUN_MTU, MIN_TUN_MTU};
 pub use device::TunDevice;
-pub use linux_tun::{configure_linux_adapter_plan, open_linux_tun, LinuxTunAdapter};
+pub use linux_tun::{
+    apply_linux_adapter_config, configure_linux_adapter_plan,
+    configure_linux_adapter_plan_with_gw, open_linux_tun, LinuxTunAdapter,
+};
 pub use mock::{mock_tun_pair, MockTun, DEFAULT_MOCK_QUEUE_CAPACITY};
 pub use socket::{create_marked_tcp_socket, create_marked_udp_socket};
-pub use windows_wintun::{configure_windows_adapter_plan, open_wintun, WintunAdapter};
+pub use windows_wintun::{
+    apply_windows_adapter_config, configure_windows_adapter_plan,
+    configure_windows_adapter_plan_with_gw, open_wintun, WintunAdapter,
+};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum TunError {
