@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, RwLock};
 
-use crate::protocol::ServerMessage;
+use crate::protocol::{PeerEndpointEntry, ServerMessage};
 
 #[derive(Clone)]
 struct EndpointRecord {
     e2ee_blob: String,
     expires_at: Instant,
+    network_bucket: Option<String>,
 }
 
 #[derive(Clone)]
@@ -42,6 +43,7 @@ impl RendezvousState {
         node_id: String,
         e2ee_blob: String,
         ttl_sec: u64,
+        network_bucket: Option<String>,
         peer_tx: mpsc::Sender<ServerMessage>,
     ) {
         let clamped_ttl = ttl_sec.clamp(10, 3600);
@@ -51,6 +53,7 @@ impl RendezvousState {
             EndpointRecord {
                 e2ee_blob,
                 expires_at: Instant::now() + Duration::from_secs(clamped_ttl),
+                network_bucket,
             },
         );
         g.online_peers.insert(node_id, peer_tx);
@@ -74,6 +77,32 @@ impl RendezvousState {
             g.endpoints.remove(target_node_id);
         }
         None
+    }
+
+    /// Returns all non-expired peer endpoint entries registered in `network_bucket`,
+    /// excluding `caller_node_id`.
+    pub async fn list_network_peers(
+        &self,
+        network_bucket: &str,
+        caller_node_id: &str,
+    ) -> Vec<PeerEndpointEntry> {
+        let now = Instant::now();
+        let mut g = self.inner.write().await;
+        g.endpoints.retain(|_, rec| now <= rec.expires_at);
+        let mut peers: Vec<PeerEndpointEntry> = g
+            .endpoints
+            .iter()
+            .filter(|(node_id, rec)| {
+                node_id.as_str() != caller_node_id
+                    && rec.network_bucket.as_deref() == Some(network_bucket)
+            })
+            .map(|(node_id, rec)| PeerEndpointEntry {
+                node_id: node_id.clone(),
+                e2ee_endpoints_blob: rec.e2ee_blob.clone(),
+            })
+            .collect();
+        peers.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        peers
     }
 
     pub async fn deliver_punch_sync(

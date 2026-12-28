@@ -16,6 +16,7 @@ path = "src/main.rs"
 blake3.workspace = true
 clap.workspace = true
 core-identity = { path = "../core-identity" }
+core-nat = { path = "../core-nat" }
 core-stealthtls = { path = "../core-stealthtls" }
 hex.workspace = true
 serde.workspace = true

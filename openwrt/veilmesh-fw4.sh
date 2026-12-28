@@ -229,11 +229,8 @@ case "$ACTION" in
         apply_sysctls "$TUN_IFACE"
         check_lan_zone_reminder "$TUN_IFACE"
         check_openclash_alignment "$SO_MARK"
-        TMP_FILE="$(mktemp /tmp/veilmesh-fw4.XXXXXX.nft)"
-        trap 'rm -f "$TMP_FILE"' EXIT
-        printf '%s\n' "$RULES" > "$TMP_FILE"
         nft delete table inet "$TABLE" >/dev/null 2>&1 || true
-        nft -f "$TMP_FILE"
+        printf '%s\n' "$RULES" | nft -f -
         ;;
     down|teardown)
         if [ "$DRY_RUN" -eq 1 ]; then

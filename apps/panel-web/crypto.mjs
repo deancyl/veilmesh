@@ -1029,6 +1029,13 @@ export function rfc3986Decode(input) {
   return textDecoder.decode(new Uint8Array(out));
 }
 
+function validateSni(value, fieldName = "sni") {
+  if (typeof value !== "string" || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    throw new Error(`${fieldName} 必须是非空且不含空白/控制字符的域名`);
+  }
+  return value;
+}
+
 function normalizeInviteFields(invite) {
   if (!invite || typeof invite !== "object") {
     throw new Error("InviteUri 必须是对象");
@@ -1044,6 +1051,18 @@ function normalizeInviteFields(invite) {
     invite.network_name === null || invite.network_name === undefined || String(invite.network_name).length === 0
       ? null
       : String(invite.network_name);
+  const server_pubkey =
+    invite.server_pubkey === null || invite.server_pubkey === undefined || invite.server_pubkey === ""
+      ? null
+      : normalizeHex32(invite.server_pubkey, "server_pubkey");
+  const sni =
+    invite.sni === null || invite.sni === undefined || invite.sni === ""
+      ? null
+      : validateSni(String(invite.sni), "sni");
+  const network_key =
+    invite.network_key === null || invite.network_key === undefined || invite.network_key === ""
+      ? null
+      : normalizeHex32(invite.network_key, "network_key");
   return {
     network_id,
     root_pubkey,
@@ -1051,12 +1070,15 @@ function normalizeInviteFields(invite) {
     short_id,
     expiry_sec: invite.expiry_sec,
     network_name,
+    server_pubkey,
+    sni,
+    network_key,
   };
 }
 
 export function computeInviteSigningDigest(invite) {
   const f = normalizeInviteFields(invite);
-  const canonical = [
+  let canonical = [
     f.network_id,
     f.root_pubkey,
     rfc3986Encode(f.rendezvous_addr),
@@ -1064,6 +1086,17 @@ export function computeInviteSigningDigest(invite) {
     String(f.expiry_sec),
     f.network_name ? rfc3986Encode(f.network_name) : "",
   ].join("\n");
+  if (f.server_pubkey !== null || f.sni !== null || f.network_key !== null) {
+    if (f.server_pubkey !== null) {
+      canonical += `\nspk=${f.server_pubkey}`;
+    }
+    if (f.sni !== null) {
+      canonical += `\nsni=${rfc3986Encode(f.sni)}`;
+    }
+    if (f.network_key !== null) {
+      canonical += `\nnk=${f.network_key}`;
+    }
+  }
   const domainBytes = textEncoder.encode(INVITE_DOMAIN);
   const bodyBytes = textEncoder.encode(canonical);
   const input = new Uint8Array(domainBytes.length + bodyBytes.length);
@@ -1074,7 +1107,15 @@ export function computeInviteSigningDigest(invite) {
 
 export async function signInvite(
   rootKeyPair,
-  { rendezvous_addr, short_id = null, expiry_sec = 0, network_name = null } = {}
+  {
+    rendezvous_addr,
+    short_id = null,
+    expiry_sec = 0,
+    network_name = null,
+    server_pubkey = null,
+    sni = null,
+    network_key = null,
+  } = {}
 ) {
   if (!rootKeyPair?.privateKey || !rootKeyPair?.publicKeyHex) {
     throw new Error("请先在浏览器内存中生成或导入 Ed25519 Root 密钥");
@@ -1092,6 +1133,9 @@ export async function signInvite(
     short_id: resolvedShortId,
     expiry_sec,
     network_name,
+    server_pubkey,
+    sni,
+    network_key,
   });
   const digest = computeInviteSigningDigest(fields);
   const sigBytes = await signBytes(rootKeyPair.privateKey, digest);
@@ -1113,6 +1157,15 @@ export function encodeInviteUri(invite) {
   if (f.network_name) {
     uri += `&name=${rfc3986Encode(f.network_name)}`;
   }
+  if (f.server_pubkey) {
+    uri += `&spk=${f.server_pubkey}`;
+  }
+  if (f.sni) {
+    uri += `&sni=${rfc3986Encode(f.sni)}`;
+  }
+  if (f.network_key) {
+    uri += `&nk=${f.network_key}`;
+  }
   uri += `&sig=${signature}`;
   return uri;
 }
@@ -1129,7 +1182,7 @@ export function parseInviteUri(uriString) {
   if (!query) {
     throw new Error("邀请链接缺少查询参数");
   }
-  const allowed = new Set(["net", "rk", "rdv", "sid", "exp", "name", "sig"]);
+  const allowed = new Set(["net", "rk", "rdv", "sid", "exp", "name", "spk", "sni", "nk", "sig"]);
   const params = {};
   for (const pair of query.split("&")) {
     if (!pair) {
@@ -1167,6 +1220,9 @@ export function parseInviteUri(uriString) {
   }
   const rawName = params.name !== undefined ? rfc3986Decode(params.name) : "";
   const network_name = rawName.length > 0 ? rawName : null;
+  const server_pubkey = params.spk !== undefined ? normalizeHex32(params.spk, "spk") : null;
+  const sni = params.sni !== undefined ? validateSni(rfc3986Decode(params.sni), "sni") : null;
+  const network_key = params.nk !== undefined ? normalizeHex32(params.nk, "nk") : null;
 
   return {
     network_id: normalizeHex32(params.net, "net"),
@@ -1175,6 +1231,9 @@ export function parseInviteUri(uriString) {
     short_id: normalizeHex8(params.sid, "sid"),
     expiry_sec,
     network_name,
+    server_pubkey,
+    sni,
+    network_key,
     signature: normalizeHex64(params.sig, "sig"),
   };
 }

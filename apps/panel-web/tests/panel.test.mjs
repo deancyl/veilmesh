@@ -452,6 +452,81 @@ test("invite URI encode/decode round-trip, expiry, tamper, and Ed25519 verificat
   assert.equal(computeInviteSigningDigest(parsed).length, 32);
 });
 
+test("invite URI spk/sni/nk round-trip, v1 digest compat, and tamper rejection", async (t) => {
+  const supported = await isEd25519Supported();
+  if (!supported) {
+    t.skip("Current Node.js WebCrypto runtime does not support Ed25519");
+    return;
+  }
+
+  const root = await generateRootKeyPair({ extractable: true });
+  const nowSec = 1700000000;
+  const spk = "42".repeat(32);
+  const nk = "99".repeat(32);
+
+  // v1 invite without spk/sni/nk keeps exact 6-line canonical digest
+  const v1 = await signInvite(root, {
+    rendezvous_addr: "rdv.example.com:8443",
+    short_id: "0102030405060708",
+    expiry_sec: nowSec + 3600,
+    network_name: "lab",
+  });
+  const v1Canonical = `${v1.network_id}\n${v1.root_pubkey}\nrdv.example.com%3A8443\n0102030405060708\n${nowSec + 3600}\nlab`;
+  const v1Expected = blake3(new TextEncoder().encode(`${INVITE_DOMAIN}${v1Canonical}`));
+  assert.equal(bytesToHex(computeInviteSigningDigest(v1)), bytesToHex(v1Expected));
+  const v1Uri = encodeInviteUri(v1);
+  assert.ok(!v1Uri.includes("&spk="));
+  assert.ok(!v1Uri.includes("&sni="));
+  assert.ok(!v1Uri.includes("&nk="));
+
+  // Stealth + E2EE invite round-trip
+  const stealth = await signInvite(root, {
+    rendezvous_addr: "rdv.example.com:443",
+    short_id: "deadbeef00112233",
+    expiry_sec: nowSec + 3600,
+    network_name: "stealth-net",
+    server_pubkey: spk.toUpperCase(),
+    sni: "www.microsoft.com",
+    network_key: nk.toUpperCase(),
+  });
+  const uri = encodeInviteUri(stealth);
+  assert.ok(uri.includes(`&spk=${spk}`));
+  assert.ok(uri.includes("&sni=www.microsoft.com"));
+  assert.ok(uri.includes(`&nk=${nk}`));
+
+  const parsed = parseInviteUri(uri);
+  assert.deepEqual(parsed, stealth);
+  assert.equal(parsed.server_pubkey, spk);
+  assert.equal(parsed.sni, "www.microsoft.com");
+  assert.equal(parsed.network_key, nk);
+  assert.equal(await verifyInvite(parsed, nowSec + 10), true);
+
+  // Tampering spk/sni/nk breaks signature verification
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, server_pubkey: "43".repeat(32) }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, sni: "evil.example.com" }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, network_key: "98".repeat(32) }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, server_pubkey: null }, nowSec),
+    /InvalidSignature/
+  );
+
+  // Malformed spk/nk/sni rejected on parse
+  assert.throws(() => parseInviteUri(`${v1Uri}&spk=deadbeef`), /spk/);
+  assert.throws(() => parseInviteUri(`${v1Uri}&nk=deadbeef`), /nk/);
+  assert.throws(() => parseInviteUri(`${v1Uri}&sni=`), /sni/);
+  assert.throws(() => parseInviteUri(`${v1Uri}&sni=bad%20host`), /sni/);
+  assert.throws(() => parseInviteUri(`${v1Uri}&sni=bad%0Ahost`), /sni/);
+});
+
 test("subnet_routes and split_rules CRUD, validation, backwards-compatibility, and signing", async (t) => {
   // Backwards compatibility: legacy JSON omitting subnet_routes and split_rules still parses cleanly
   const legacyJson = {
@@ -566,13 +641,39 @@ test("static panel assets exist and expose expected API hooks and UI controls", 
   assert.ok(html.includes("路由表与分流规则管控"));
   assert.ok(html.includes("刷新自检"));
   assert.ok(html.includes("同步 /api/routes"));
-  assert.ok(html.includes("实验性 / 待真机验证"));
+  assert.ok(html.includes("OpenWrt x86 &amp; VPS 已实网验证 · 移动端待实测"));
+  assert.ok(html.includes("3 步快速建网向导"));
+  assert.ok(html.includes("10.196.0.0/16"));
+  assert.ok(html.includes("家里路由器出口设置（让外面的设备走家里上网）"));
+  assert.ok(html.includes("路由器透明接管"));
+  assert.ok(html.includes("跟随出口 DNS（防运营商 DNS 泄露"));
+  assert.ok(html.includes("192.168.2.0/24"));
+  assert.ok(html.includes("<details"));
+  assert.ok(html.includes("高级密码学与备份工具（日常使用无需展开）"));
+  for (const id of [
+    "btnGenRootKey",
+    "btnSignPolicy",
+    "btnClearRootKey",
+    "inputPkcs8",
+    "txtCanonicalPreview",
+    "txtSnapshotEnvelope",
+    "btnGenerateInvite",
+    "btnApplyExitPolicy",
+    "selectDefaultExit",
+    "toggleFollowDns",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Missing preserved DOM id: ${id}`);
+  }
   assert.ok(css.includes(".log-box"));
+  assert.ok(css.includes(".wizard-card"));
+  assert.ok(css.includes(".advanced-details"));
   assert.ok(app.includes("/api/health"));
   assert.ok(app.includes("/api/status"));
   assert.ok(app.includes("/api/policy"));
   assert.ok(app.includes("/api/routes"));
   assert.ok(app.includes("/api/doctor"));
+  assert.ok(app.includes("window.confirm"), "Destructive actions must prompt confirmation");
+  assert.ok(app.includes("network_key:"), "Invite generation must auto-attach 32-byte zero-knowledge nk");
   for (const checkName of [
     "fw4_nft",
     "openclash",

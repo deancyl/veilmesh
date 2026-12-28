@@ -2,6 +2,7 @@ package dev.veilmesh.app
 
 import android.app.Activity
 import android.content.Intent
+import android.graphics.Color
 import android.net.VpnService
 import android.os.Bundle
 import android.widget.Button
@@ -28,8 +29,17 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        val bannerText = TextView(this).apply {
+            text = "移动端实验版（底层数据面引擎接入中）"
+            textSize = 14f
+            setTextColor(Color.parseColor("#8A4B00"))
+            setBackgroundColor(Color.parseColor("#FFF4E0"))
+            setPadding(24, 18, 24, 18)
+        }
+
         statusText = TextView(this).apply {
             textSize = 16f
+            setPadding(0, 20, 0, 0)
         }
 
         memoryText = TextView(this).apply {
@@ -37,45 +47,68 @@ class MainActivity : Activity() {
             setPadding(0, 12, 0, 24)
         }
 
-        joinUriInput = EditText(this).apply {
-            hint = "veilmesh://join?..."
-            setSingleLine(true)
+        val joinUriLabel = TextView(this).apply {
+            text = "入网邀请码（从管理面板复制粘贴 veilmesh://join?...）"
+            textSize = 14f
+            setPadding(0, 8, 0, 4)
         }
 
-        exitNodeInput = EditText(this).apply {
-            hint = "Optional Exit Node ID (64-char hex)"
+        joinUriInput = EditText(this).apply {
+            hint = "入网邀请码（从管理面板复制粘贴 veilmesh://join?...）"
             setSingleLine(true)
         }
 
         fullExitSwitch = Switch(this).apply {
-            text = "Route all traffic via exit node (0.0.0.0/0 & ::/0)"
+            text = "所有上网流量走家里路由器（出口模式）"
             isChecked = false
-            setPadding(0, 16, 0, 16)
+            setPadding(0, 20, 0, 4)
+        }
+
+        val fullExitSubtitle = TextView(this).apply {
+            text = "开启后，手机全部上网流量将经家里的 OpenWrt 路由器转发出去；关闭后立即恢复正常本地上网，仅访问家里内网设备。"
+            textSize = 12f
+            setTextColor(Color.parseColor("#666666"))
+            setPadding(0, 0, 0, 16)
+        }
+
+        val exitNodeLabel = TextView(this).apply {
+            text = "高级可选：手动指定出口节点 ID（留空则自动跟随管理员设置）"
+            textSize = 13f
+            setPadding(0, 8, 0, 4)
+        }
+
+        exitNodeInput = EditText(this).apply {
+            hint = "高级可选：手动指定出口节点 ID（留空则自动跟随管理员设置）"
+            setSingleLine(true)
         }
 
         val startBtn = Button(this).apply {
-            text = "Connect"
+            text = "一键连接"
             setOnClickListener { requestStartVpn() }
         }
 
         val stopBtn = Button(this).apply {
-            text = "Disconnect"
+            text = "断开连接"
             setOnClickListener { stopVpn() }
         }
 
         val refreshBtn = Button(this).apply {
-            text = "Refresh Status"
+            text = "刷新状态"
             setOnClickListener { refreshReadout() }
         }
 
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 64, 48, 48)
+            addView(bannerText)
             addView(statusText)
             addView(memoryText)
+            addView(joinUriLabel)
             addView(joinUriInput)
-            addView(exitNodeInput)
             addView(fullExitSwitch)
+            addView(fullExitSubtitle)
+            addView(exitNodeLabel)
+            addView(exitNodeInput)
             addView(startBtn)
             addView(stopBtn)
             addView(refreshBtn)
@@ -91,15 +124,15 @@ class MainActivity : Activity() {
 
     private fun refreshReadout() {
         val loadedLabel = if (VeilMeshNative.isLoaded) {
-            "Core Ready (libveilmesh_ffi.so loaded)"
+            "底层引擎已就绪（libveilmesh_ffi.so 已加载）"
         } else {
-            "Core Not Loaded: ${VeilMeshNative.loadError ?: "unknown"}"
+            "底层引擎未加载：${VeilMeshNative.loadError ?: "未知原因"}"
         }
 
         val stateLabel = when {
-            VeilMeshVpnService.isRunning -> "Connected"
-            !VeilMeshVpnService.lastError.isNullOrBlank() -> "Error: ${VeilMeshVpnService.lastError}"
-            else -> "Disconnected"
+            VeilMeshVpnService.isRunning -> "已连接"
+            !VeilMeshVpnService.lastError.isNullOrBlank() -> "连接异常：${VeilMeshVpnService.lastError}"
+            else -> "未连接"
         }
 
         val statusSummary = VeilMeshVpnService.lastStatusJson
@@ -107,10 +140,10 @@ class MainActivity : Activity() {
             ?.let { obj ->
                 val v4 = obj.optString("virtual_ipv4", "")
                 val v6 = obj.optString("virtual_ipv6", "")
-                if (v4.isNotBlank() || v6.isNotBlank()) " | IP: $v4, $v6" else ""
+                if (v4.isNotBlank() || v6.isNotBlank()) " | 虚拟 IP：$v4, $v6" else ""
             } ?: ""
 
-        statusText.text = "$loadedLabel\nStatus: $stateLabel$statusSummary"
+        statusText.text = "$loadedLabel\n当前状态：$stateLabel$statusSummary"
 
         val memRaw = VeilMeshVpnService.lastMemoryStatsJson
         memoryText.text = if (!memRaw.isNullOrBlank()) {
@@ -122,16 +155,16 @@ class MainActivity : Activity() {
             val allocKb = allocBytes / 1024L
             val budgetKb = budgetBytes / 1024L
             val limitMb = limitBytes / (1024L * 1024L)
-            "Memory Pool: ${allocKb} KiB / ${budgetKb} KiB (Target RSS: <${limitMb} MiB)"
+            "内存池占用：${allocKb} KiB / ${budgetKb} KiB（目标常驻内存：<${limitMb} MiB）"
         } else {
-            "Memory Target: <20 MiB RSS"
+            "内存预算目标：<20 MiB 常驻内存"
         }
     }
 
     private fun requestStartVpn() {
         val joinUri = joinUriInput.text.toString().trim()
         if (joinUri.isNotEmpty() && !joinUri.startsWith("veilmesh://join?")) {
-            statusText.text = "Invalid join URI: expected prefix veilmesh://join?"
+            statusText.text = "邀请码格式无效：请粘贴以 veilmesh://join? 开头的完整邀请码"
             return
         }
 
@@ -167,7 +200,7 @@ class MainActivity : Activity() {
             putExtra(VeilMeshVpnService.EXTRA_FULL_EXIT_ENABLED, fullExit)
         }
         startService(intent)
-        statusText.text = "VeilMesh VPN starting..."
+        statusText.text = "正在启动 VeilMesh 加密隧道..."
     }
 
     private fun stopVpn() {
@@ -175,6 +208,6 @@ class MainActivity : Activity() {
             action = VeilMeshVpnService.ACTION_STOP
         }
         startService(intent)
-        statusText.text = "Status: Disconnected"
+        statusText.text = "当前状态：已断开连接"
     }
 }

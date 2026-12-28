@@ -3,6 +3,7 @@ import {
   addSubnetRoute,
   buildPolicyDocument,
   bumpEpoch,
+  bytesToHex,
   canonicalPolicyJson,
   canonicalizePolicyDocument,
   decryptPolicySnapshot,
@@ -25,14 +26,14 @@ import {
 } from "./crypto.mjs";
 
 const ROLE_LABELS = {
-  client: "客户端",
+  client: "普通设备",
   exit_node: "出口节点",
-  relay: "中继",
+  relay: "中继节点",
   panel: "控制台",
 };
 
 const EXIT_MODE_LABELS = {
-  openwrt_passthrough: "OpenWrt 透明直通",
+  openwrt_passthrough: "路由器透明接管",
   builtin_split: "VeilMesh 内置分流",
 };
 
@@ -45,14 +46,14 @@ const MATCH_TYPE_LABELS = {
   exact_domain: "精确域名",
   domain_suffix: "域名后缀",
   keyword: "关键词",
-  cidr: "CIDR 网段",
+  cidr: "IP 网段",
 };
 
 const SPLIT_ACTION_LABELS = {
-  direct: { text: "直连", variant: "ok" },
-  openwrt_exit: { text: "OpenWrt 出口", variant: "info" },
-  stealth_outbound: { text: "Stealth 出站", variant: "warn" },
-  block: { text: "阻断", variant: "danger" },
+  direct: { text: "本地直连", variant: "ok" },
+  openwrt_exit: { text: "走家里路由器出口", variant: "info" },
+  stealth_outbound: { text: "隐蔽通道出站", variant: "warn" },
+  block: { text: "拦截阻断", variant: "danger" },
 };
 
 function createDemoState() {
@@ -99,14 +100,14 @@ function createDemoState() {
       exit_mode: "openwrt_passthrough",
     },
     dns_policy: {
-      upstream_dns: "100.64.0.1:53",
+      upstream_dns: "10.196.0.1:53",
       follow_exit_dns: true,
     },
     subnet_routes: [
       {
-        cidr: "192.168.10.0/24",
+        cidr: "192.168.2.0/24",
         via_node_id: openwrtId,
-        comment: "家庭局域网（演示）",
+        comment: "家里局域网：NAS 与路由器后台（演示）",
       },
     ],
     split_rules: [
@@ -126,10 +127,10 @@ function createDemoState() {
   });
 
   const peerMeta = {
-    [openwrtId]: { ipv4: "100.64.0.1", ipv6: "fd01:2345:6789::1", nat: "Cone (Public v6)", rttMs: 6, hops: 0, online: true },
-    [winId]: { ipv4: "100.64.0.12", ipv6: "fd01:2345:6789::c", nat: "Full Cone", rttMs: 8, hops: 0, online: true },
-    [macId]: { ipv4: "100.64.0.27", ipv6: "fd01:2345:6789::1b", nat: "Port Restricted", rttMs: 24, hops: 0, online: true },
-    [phoneId]: { ipv4: "100.64.0.41", ipv6: "fd01:2345:6789::29", nat: "Symmetric (CGNAT)", rttMs: 62, hops: 1, online: true },
+    [openwrtId]: { ipv4: "10.196.0.1", ipv6: "fd01:2345:6789::1", nat: "Cone (Public v6)", rttMs: 6, hops: 0, online: true },
+    [winId]: { ipv4: "10.196.0.12", ipv6: "fd01:2345:6789::c", nat: "Full Cone", rttMs: 8, hops: 0, online: true },
+    [macId]: { ipv4: "10.196.0.27", ipv6: "fd01:2345:6789::1b", nat: "Port Restricted", rttMs: 24, hops: 0, online: true },
+    [phoneId]: { ipv4: "10.196.0.41", ipv6: "fd01:2345:6789::29", nat: "Symmetric (CGNAT)", rttMs: 62, hops: 1, online: true },
   };
 
   return { policy, peerMeta };
@@ -184,7 +185,7 @@ function createDemoDoctorReport() {
       {
         name: "dnsmasq_localservice",
         status: "warn",
-        detail: "localservice=1 可能拒绝来自 100.64.0.0/10 的 DNS 查询",
+        detail: "localservice=1 可能拒绝来自虚拟内网（如 10.196.0.0/16）的 DNS 查询",
         remediation: "在 /etc/config/dhcp 中设置 option localservice '0'",
       },
     ],
@@ -208,11 +209,23 @@ const state = {
   doctorIsDemo: true,
   routesSource: "policy", // "live" | "policy" | "demo"
   rootKeyPair: null, // Strictly in-memory only
+  networkKeyHex: null, // Auto-generated 32-byte zero-knowledge key (nk), in-memory only
   ed25519Ok: null,
   autoScroll: true,
   manualPauseScroll: false,
   logLines: [],
 };
+
+function generateRandomNetworkKeyHex() {
+  return bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(32)));
+}
+
+function confirmAction(message) {
+  if (typeof window !== "undefined" && typeof window.confirm === "function") {
+    return window.confirm(message);
+  }
+  return true;
+}
 
 const el = (id) => document.getElementById(id);
 
@@ -556,7 +569,7 @@ function renderNodesTable() {
   for (const node of policy.nodes) {
     const isRevoked = revokedSet.has(node.node_id);
     const meta = state.peerMeta[node.node_id] || {
-      ipv4: "100.64.x.x",
+      ipv4: "10.196.x.x",
       ipv6: "fd..",
       nat: "待探测",
       rttMs: null,
@@ -661,6 +674,12 @@ function renderNodesTable() {
         const next = authorizeNode(state.policy, node);
         persistPolicy(next, `恢复授权节点 ${node.name}`);
       } else {
+        const ok = confirmAction(
+          `确定要吊销设备「${node.name}」的入网权限吗？\n\n` +
+            `影响：该设备将立即被移出虚拟内网，无法访问家里资源，也不能再作为出口节点。\n` +
+            `如何撤回：随时可在本表格点击该设备的「恢复授权」按钮重新放行。`
+        );
+        if (!ok) return;
         const next = revokeNode(state.policy, node.node_id);
         persistPolicy(next, `吊销节点 ${node.name}`);
       }
@@ -1001,6 +1020,18 @@ function wireEvents() {
     const followDns = el("toggleFollowDns").checked;
     const upstreamDns = el("inputUpstreamDns").value.trim() || null;
 
+    const targetName = defaultExit ? getNodeName(defaultExit) : "不启用全局出口（仅内网互通）";
+    const modeName = EXIT_MODE_LABELS[exitMode] || exitMode;
+    const ok = confirmAction(
+      `确定要发布新的全网出口设置（版本号将自动 +1）吗？\n\n` +
+        `• 全局默认出口：${targetName}\n` +
+        `• 出口工作方式：${modeName}\n` +
+        `• 跟随出口 DNS：${followDns ? "开启（防 DNS 泄露）" : "关闭"}\n\n` +
+        `影响：全网未单独指定出口的设备都会同步切换到该设置。\n` +
+        `如何撤回：随时可将默认出口改回「不启用全局出口」后重新发布即可恢复。`
+    );
+    if (!ok) return;
+
     let next = setDefaultExit(state.policy, defaultExit, exitMode);
     next = setDnsPolicy(next, { upstream_dns: upstreamDns, follow_exit_dns: followDns });
     persistPolicy(
@@ -1011,6 +1042,12 @@ function wireEvents() {
 
   el("btnClearExitOverrides").addEventListener("click", () => {
     if (!state.policy) return;
+    const ok = confirmAction(
+      "确定要清除所有设备的单独出口设置吗？\n\n" +
+        "影响：全部设备都将改为跟随上方的「全网默认出口设备」。\n" +
+        "如何撤回：可在设备列表的「单台设备出口设置」下拉框中重新单独指定。"
+    );
+    if (!ok) return;
     const next = canonicalizePolicyDocument({
       ...state.policy,
       exit_policy: {
@@ -1025,8 +1062,12 @@ function wireEvents() {
     try {
       const pair = await generateRootKeyPair({ extractable: true });
       state.rootKeyPair = pair;
+      state.networkKeyHex = generateRandomNetworkKeyHex();
       state.ed25519Ok = true;
-      appendLog("ok", `已生成内存 Ed25519 Root 密钥（公钥：${shortHex(pair.publicKeyHex, 10, 6)}，未落盘）`);
+      appendLog(
+        "ok",
+        `已生成内存网络总钥匙（公钥：${shortHex(pair.publicKeyHex, 10, 6)}，同时生成 32 字节零知识密钥 nk，均未落盘）`
+      );
       renderCryptoPreview();
     } catch (err) {
       state.ed25519Ok = false;
@@ -1044,6 +1085,9 @@ function wireEvents() {
     try {
       const pair = await importRootKeyPairFromPkcs8(raw, { extractable: true });
       state.rootKeyPair = pair;
+      if (!state.networkKeyHex) {
+        state.networkKeyHex = generateRandomNetworkKeyHex();
+      }
       state.ed25519Ok = true;
       el("inputPkcs8").value = "";
       appendLog("ok", `已导入内存 Ed25519 Root 密钥（公钥：${shortHex(pair.publicKeyHex, 10, 6)}）`);
@@ -1054,9 +1098,20 @@ function wireEvents() {
   });
 
   el("btnClearRootKey").addEventListener("click", () => {
+    if (!state.rootKeyPair && !state.networkKeyHex) {
+      appendLog("info", "当前浏览器内存中没有已加载的总钥匙");
+      return;
+    }
+    const ok = confirmAction(
+      "确定要清除浏览器内存中的网络总钥匙（Ed25519 私钥）和临时零知识密钥吗？\n\n" +
+        "影响：清除后无法继续签名策略或生成同网邀请码（已经入网的设备仍可正常互通）。\n" +
+        "如何撤回：如果此前未导出 PKCS#8 私钥备份，清除后将无法找回原钥匙；需备份请先点「取消」。"
+    );
+    if (!ok) return;
     state.rootKeyPair = null;
+    state.networkKeyHex = null;
     state.signedPolicy = null;
-    appendLog("info", "已清除浏览器内存中的 Ed25519 Root 密钥引用");
+    appendLog("info", "已清除浏览器内存中的 Ed25519 Root 密钥与零知识密钥引用");
     renderCryptoPreview();
   });
 
@@ -1127,16 +1182,21 @@ function wireEvents() {
   el("btnGenerateInvite").addEventListener("click", async () => {
     const badge = el("inviteStatusBadge");
     if (!state.rootKeyPair) {
-      const msg = "请先在「模式切换与零知识控制」中生成或导入内存 Ed25519 Root 密钥";
-      badge.textContent = "缺少 Root 密钥";
+      const msg = "请先点上方「① 生成网络总钥匙（仅存内存）」或在高级工具中导入已有私钥";
+      badge.textContent = "缺少总钥匙";
       badge.className = "badge badge-warn";
       showInviteResult(msg, "warn");
       appendLog("warn", msg);
       return;
     }
+    if (!state.networkKeyHex) {
+      state.networkKeyHex = generateRandomNetworkKeyHex();
+    }
     const rdv = el("inputInviteRdv").value.trim();
     const netName = el("inputInviteName").value.trim() || null;
     const sidInput = el("inputInviteShortId").value.trim() || null;
+    const spkInput = el("inputInviteSpk")?.value.trim() || null;
+    const sniInput = el("inputInviteSni")?.value.trim() || null;
     const ttl = Number(el("selectInviteExpiry").value);
     const expiry_sec = ttl === 0 ? 0 : Math.floor(Date.now() / 1000) + ttl;
     try {
@@ -1145,18 +1205,25 @@ function wireEvents() {
         short_id: sidInput,
         expiry_sec,
         network_name: netName,
+        server_pubkey: spkInput,
+        sni: sniInput,
+        network_key: state.networkKeyHex,
       });
       const uri = encodeInviteUri(invite);
       el("txtInviteUri").value = uri;
       el("inputInviteShortId").value = invite.short_id;
-      badge.textContent = "已签名生成";
+      badge.textContent = "已签名生成（真零知识）";
       badge.className = "badge badge-ok";
       const expText = expiry_sec === 0 ? "永不过期" : new Date(expiry_sec * 1000).toLocaleString("zh-CN");
+      const extraParts = ["真零知识 nk 已内置"];
+      if (invite.server_pubkey) extraParts.push(`spk=${shortHex(invite.server_pubkey, 6, 4)}`);
+      if (invite.sni) extraParts.push(`伪装域名=${invite.sni}`);
+      const extraSuffix = ` · ${extraParts.join(" · ")}`;
       showInviteResult(
-        `已生成邀请链接：net=${shortHex(invite.network_id, 8, 6)} · rdv=${invite.rendezvous_addr} · sid=${invite.short_id} · 有效期=${expText}`,
+        `已生成邀请链接：网络=${shortHex(invite.network_id, 8, 6)} · 打洞服务器=${invite.rendezvous_addr} · 口令=${invite.short_id}${extraSuffix} · 有效期=${expText}`,
         "info"
       );
-      appendLog("ok", `已生成 veilmesh://join 邀请链接（sid=${invite.short_id}，私钥仅保留内存）`);
+      appendLog("ok", `已生成 veilmesh://join 真零知识邀请链接（sid=${invite.short_id}，含 32 字节随机 nk，私钥仅保留内存）`);
     } catch (err) {
       badge.textContent = "生成失败";
       badge.className = "badge badge-danger";

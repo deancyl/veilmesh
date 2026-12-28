@@ -8,6 +8,9 @@ pub const DEFAULT_API_LISTEN: &str = "127.0.0.1:18920";
 pub const DEFAULT_UDP_LISTEN: &str = "0.0.0.0:0";
 pub const DEFAULT_SO_MARK: u32 = 0x564D;
 pub const DEFAULT_MESH_CIDR_V4: &str = "100.64.0.0/10";
+pub const DEFAULT_RENDEZVOUS_SNI: &str = "www.microsoft.com";
+pub const DEFAULT_RENDEZVOUS_SHORT_ID: &str = "766d73686f727431";
+pub const DEFAULT_REFLECTOR_PORTS: &str = "3478,3479";
 
 /// Parsed `--peer <node_id_hex>@<x25519_pub_hex>@<ip:port>` specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +165,34 @@ pub struct DaemonConfig {
     /// Optional initial default exit node ID (64-char hex) for Tier-3 outbound routing.
     #[arg(long)]
     pub exit_peer: Option<String>,
+
+    /// Optional VeilMesh invite URI (`veilmesh://join?...`) to join on startup.
+    #[arg(long)]
+    pub join_uri: Option<String>,
+
+    /// Optional rendezvous server address (overrides invite URI if provided).
+    #[arg(long)]
+    pub rendezvous: Option<SocketAddr>,
+
+    /// Optional 64-char hex X25519 public key of the rendezvous server.
+    #[arg(long)]
+    pub rendezvous_pubkey: Option<String>,
+
+    /// TLS SNI hostname used when connecting to the rendezvous server.
+    #[arg(long, default_value = DEFAULT_RENDEZVOUS_SNI)]
+    pub rendezvous_sni: String,
+
+    /// 16-char hex short ID used when authenticating to the rendezvous server.
+    #[arg(long, default_value = DEFAULT_RENDEZVOUS_SHORT_ID)]
+    pub rendezvous_short_id: String,
+
+    /// Comma-separated dual-port STUN/reflector UDP ports on the rendezvous host (e.g. 3478,3479).
+    #[arg(long, default_value = DEFAULT_REFLECTOR_PORTS)]
+    pub reflector_ports: String,
+
+    /// On Windows with --tun-mode auto and --exit-peer, install split default routes (0.0.0.0/1, 128.0.0.0/1).
+    #[arg(long, default_value_t = false)]
+    pub apply_exit_routes: bool,
 }
 
 impl Default for DaemonConfig {
@@ -183,6 +214,13 @@ impl Default for DaemonConfig {
             mesh_cidr_v4: DEFAULT_MESH_CIDR_V4.to_string(),
             peers: Vec::new(),
             exit_peer: None,
+            join_uri: None,
+            rendezvous: None,
+            rendezvous_pubkey: None,
+            rendezvous_sni: DEFAULT_RENDEZVOUS_SNI.to_string(),
+            rendezvous_short_id: DEFAULT_RENDEZVOUS_SHORT_ID.to_string(),
+            reflector_ports: DEFAULT_REFLECTOR_PORTS.to_string(),
+            apply_exit_routes: false,
         }
     }
 }

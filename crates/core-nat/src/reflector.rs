@@ -129,6 +129,35 @@ async fn send_and_recv_probe(
         .ok_or(NatError::MissingMappedAddress)
 }
 
+fn classify_nat_hint(
+    local_addr: SocketAddr,
+    primary_mapped: SocketAddr,
+    secondary_mapped: SocketAddr,
+    same_mapping: bool,
+    stride: Option<i32>,
+) -> NatType {
+    if primary_mapped.port() == local_addr.port()
+        && secondary_mapped.port() == local_addr.port()
+        && primary_mapped.ip() == secondary_mapped.ip()
+    {
+        if primary_mapped == local_addr {
+            NatType::Open
+        } else {
+            NatType::PortRestricted
+        }
+    } else if same_mapping {
+        if primary_mapped == local_addr {
+            NatType::Open
+        } else {
+            NatType::PortRestricted
+        }
+    } else if let Some(s) = stride {
+        NatType::SymmetricIncremental { stride: s }
+    } else {
+        NatType::SymmetricRandom
+    }
+}
+
 /// Probes both UDP ports of a `DualPortReflector` from a single ephemeral socket
 /// to compute external mapping, mapping stability, and port stride.
 pub async fn probe_dual_port_reflector(
@@ -154,22 +183,13 @@ pub async fn probe_dual_port_reflector(
         infer_port_stride(&[primary_mapped.port(), secondary_mapped.port()])
     };
 
-    let nat_hint = if primary_mapped.port() == local_addr.port()
-        && secondary_mapped.port() == local_addr.port()
-        && primary_mapped.ip() == secondary_mapped.ip()
-    {
-        if primary_mapped == local_addr {
-            NatType::Open
-        } else {
-            NatType::PortRestricted
-        }
-    } else if let Some(s) = stride {
-        NatType::SymmetricIncremental { stride: s }
-    } else if !same_mapping {
-        NatType::SymmetricRandom
-    } else {
-        NatType::Unknown
-    };
+    let nat_hint = classify_nat_hint(
+        local_addr,
+        primary_mapped,
+        secondary_mapped,
+        same_mapping,
+        stride,
+    );
 
     Ok(ReflectionResult {
         local_addr,
@@ -179,4 +199,40 @@ pub async fn probe_dual_port_reflector(
         stride,
         nat_hint,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_nat_hint_port_rewriting_cone_is_port_restricted() {
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let mapped: SocketAddr = "203.0.113.5:61234".parse().unwrap();
+        assert_eq!(
+            classify_nat_hint(local, mapped, mapped, true, None),
+            NatType::PortRestricted
+        );
+    }
+
+    #[test]
+    fn classify_nat_hint_open_and_symmetric_variants() {
+        let open_addr: SocketAddr = "203.0.113.5:50000".parse().unwrap();
+        assert_eq!(
+            classify_nat_hint(open_addr, open_addr, open_addr, true, None),
+            NatType::Open
+        );
+
+        let local: SocketAddr = "192.168.1.10:50000".parse().unwrap();
+        let m1: SocketAddr = "203.0.113.5:60000".parse().unwrap();
+        let m2: SocketAddr = "203.0.113.5:60002".parse().unwrap();
+        assert_eq!(
+            classify_nat_hint(local, m1, m2, false, Some(2)),
+            NatType::SymmetricIncremental { stride: 2 }
+        );
+        assert_eq!(
+            classify_nat_hint(local, m1, m2, false, None),
+            NatType::SymmetricRandom
+        );
+    }
 }

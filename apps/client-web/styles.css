@@ -323,3 +323,91 @@ textarea {
   color: var(--text-dim);
   padding-top: 4px;
 }
+
+.preview-card {
+  border-radius: 10px;
+  padding: 11px 13px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-card.preview-ok {
+  border-color: rgba(34, 197, 94, 0.35);
+  background: rgba(34, 197, 94, 0.06);
+}
+
+.preview-card.preview-warn {
+  border-color: rgba(245, 158, 11, 0.4);
+  background: var(--warn-bg);
+}
+
+.preview-card.preview-danger {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: var(--danger-bg);
+}
+
+.preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.preview-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.preview-sub {
+  font-size: 12px;
+  color: #fde68a;
+}
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: 120px 1fr;
+  gap: 4px 10px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.preview-grid dt {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.preview-grid dd {
+  margin: 0;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.text-danger {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.checkbox-row input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}

@@ -573,3 +573,109 @@ textarea {
   font-size: 12px;
   color: var(--text-dim);
 }
+
+/* 3-Step Quick Setup Wizard */
+.wizard-card {
+  background: linear-gradient(135deg, rgba(79, 140, 255, 0.08), rgba(16, 185, 129, 0.06)), var(--bg-card);
+  border: 1px solid rgba(79, 140, 255, 0.32);
+  border-radius: var(--radius);
+  padding: 12px 16px;
+  margin-bottom: 16px;
+}
+
+.wizard-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 650;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.wizard-summary::-webkit-details-marker {
+  display: none;
+}
+
+.wizard-steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  margin-top: 12px;
+}
+
+@media (max-width: 900px) {
+  .wizard-steps {
+    grid-template-columns: 1fr;
+  }
+}
+
+.wizard-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(14, 20, 32, 0.72);
+  border: 1px solid var(--border);
+}
+
+.step-num {
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--info);
+  line-height: 1.2;
+  flex-shrink: 0;
+}
+
+.step-title {
+  font-size: 13px;
+  font-weight: 650;
+  margin-bottom: 3px;
+}
+
+.step-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.field-help {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+/* Collapsible Advanced Cryptography Section */
+.advanced-details {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(14, 20, 32, 0.55);
+  padding: 10px 12px;
+}
+
+.advanced-details summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.advanced-details[open] summary {
+  color: var(--text);
+  margin-bottom: 10px;
+}
+
+.advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}

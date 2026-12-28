@@ -243,10 +243,16 @@ return view.extend({
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '路由与出口策略'),
-			E('div', { 'class': 'cbi-map-descr' }, '所有查询与修改均严格经由 ubus/rpcd (luci.veilmesh) 执行，不直接暴露守护进程 LAN 端口。'),
+			E('div', { 'class': 'cbi-map-descr' }, '管理这台路由器如何帮外部设备转发上网流量、以及把家里哪些局域网网段开放给外网设备访问。所有操作均安全经由本地 ubus/rpcd (luci.veilmesh) 执行，不对外网暴露端口。'),
+			E('div', { 'class': 'alert-message notice', 'style': 'margin-bottom:12px;' },
+				'安全隔离承诺：应用或移除 VeilMesh fw4 规则仅操作独立隔离的 table inet veilmesh，绝不会修改或删除您路由器中现有的 OpenClash、Tailscale 或 EasyTier 规则，可放心切换与保存。'
+			),
 			E('div', { 'class': 'alert-message ' + (res.ok ? 'notice' : 'warning'), 'style': 'margin-bottom:12px;' }, sourceHint),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '策略控制（经 ubus/rpcd）'),
+				E('h3', {}, '快速策略调整（即时保存并重载）'),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' },
+					'提示：「保存出口模式」决定外部设备把家里路由器当出口时是否直接沿用本机现有透明代理（OpenWrt 透传）；「保存子网路由」填写家里内网网段（如 192.168.1.0/24），让外面的手机/电脑连回家后能直接访问家里的 NAS 和局域网设备。'
+				),
 				E('div', { 'style': 'margin-bottom:10px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;' }, [
 					E('label', { 'style': 'min-width:96px;font-weight:600;' }, '出口模式'),
 					exitModeSelect,
@@ -260,15 +266,18 @@ return view.extend({
 				statusBox
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '子网路由'),
+				E('h3', {}, '已生效的子网路由'),
+				E('div', { 'class': 'cbi-section-descr' }, '展示虚拟内网中各节点对外共享的局域网网段。'),
 				renderSubnetRoutes(payload)
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '分流规则'),
+				E('h3', {}, '已生效的分流规则'),
+				E('div', { 'class': 'cbi-section-descr' }, '仅在启用「内置分流」或下发自定义分流策略时生效。'),
 				renderSplitRules(payload)
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '出口策略'),
+				E('h3', {}, '出口策略总览'),
+				E('div', { 'class': 'cbi-section-descr' }, '展示全网默认出口节点及针对单台设备的独立出口设置。'),
 				renderExitPolicies(payload)
 			])
 		]);

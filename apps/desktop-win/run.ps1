@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet("admin", "client")]
     [string]$Mode = "admin",
@@ -7,6 +7,12 @@ param(
     [string]$DataDir = "",
     [string]$PanelDir = "",
     [string]$ClientDir = "",
+    [ValidateSet("auto", "mock", "api-only")]
+    [string]$TunMode = "auto",
+    [string]$MeshCidrV4 = "10.196.0.0/16",
+    [string]$JoinUri = "",
+    [string]$ExitPeer = "",
+    [switch]$ApplyExitRoutes,
     [ValidateSet("openwrt-passthrough", "builtin-split")]
     [string]$ExitMode = "openwrt-passthrough",
     [string]$SoMark = "0x564D",
@@ -43,6 +49,8 @@ $AppUrl = if ($Mode -eq "client") {
 # Align strictly with crates/node-daemon/src/config.rs CLI flags.
 $DaemonArgs = @(
     "--api-listen", "127.0.0.1:$Port",
+    "--tun-mode", $TunMode,
+    "--mesh-cidr-v4", $MeshCidrV4,
     "--exit-mode", $ExitMode,
     "--so-mark", $SoMark
 )
@@ -51,6 +59,37 @@ if (-not [string]::IsNullOrWhiteSpace($PanelDir) -and (Test-Path -LiteralPath $P
 }
 if (-not [string]::IsNullOrWhiteSpace($ClientDir) -and (Test-Path -LiteralPath $ClientDir -PathType Container)) {
     $DaemonArgs += @("--client-dir", $ClientDir)
+}
+if (-not [string]::IsNullOrWhiteSpace($JoinUri)) {
+    $DaemonArgs += @("--join-uri", $JoinUri)
+}
+if (-not [string]::IsNullOrWhiteSpace($ExitPeer)) {
+    $DaemonArgs += @("--exit-peer", $ExitPeer)
+}
+if ($ApplyExitRoutes) {
+    $DaemonArgs += "--apply-exit-routes"
+}
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-CompetingProxyTunRoutes {
+    try {
+        $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
+            $_.DestinationPrefix -eq "198.18.0.0/15" -or
+            $_.NextHop -match '^198\.(18|19)\.'
+        }
+        return @($routes)
+    } catch {
+        return @()
+    }
 }
 
 function Test-VeilMeshHealth {
@@ -96,6 +135,18 @@ function Find-AppBrowser {
 
 Push-Location $ScriptDir
 try {
+    $isAdmin = Test-IsAdministrator
+    $competingRoutes = Get-CompetingProxyTunRoutes
+    $competingTunDetected = ($competingRoutes.Count -gt 0)
+    $prelaunchWarnings = @()
+
+    if (-not $isAdmin -and ($TunMode -eq "auto" -or $ApplyExitRoutes)) {
+        $prelaunchWarnings += "当前未以管理员身份运行：创建 Windows 虚拟网卡 (WinTUN) 与安装全局出口路由需要管理员权限；无权限时程序将自动退回仅 API 模式。如需真实组网，请右键以管理员身份运行。"
+    }
+    if ($competingTunDetected) {
+        $prelaunchWarnings += "检测到本机存在冲突的 198.18.0.0/15 代理虚拟网卡路由（例如 Clash Verge / Mihomo / sing-box 的 FakeIP TUN），其更精细路由会覆盖 VeilMesh 的全局出口路由。如需走家里路由器上网，请先暂时关闭其他代理软件的 TUN 模式。"
+    }
+
     $browserExe = Find-AppBrowser
     $browserArgs = @(
         "--app=$AppUrl",
@@ -106,22 +157,32 @@ try {
 
     if ($DryRun) {
         $result = [pscustomobject]@{
-            dry_run      = $true
-            mode         = $Mode
-            script_dir   = $ScriptDir
-            data_dir     = $DataDir
-            panel_dir    = $PanelDir
-            client_dir   = $ClientDir
-            profile_dir  = $ProfileDir
-            health_url   = $HealthUrl
-            app_url      = $AppUrl
-            daemon_args  = $DaemonArgs
-            browser_exe  = if ($browserExe) { $browserExe } else { "<default-browser-fallback>" }
-            browser_args = $browserArgs
-            window_style = "Normal (SW_SHOWNORMAL)"
+            dry_run                = $true
+            mode                   = $Mode
+            tun_mode               = $TunMode
+            mesh_cidr_v4           = $MeshCidrV4
+            apply_exit_routes      = [bool]$ApplyExitRoutes
+            is_admin               = $isAdmin
+            competing_tun_detected = $competingTunDetected
+            warnings               = $prelaunchWarnings
+            script_dir             = $ScriptDir
+            data_dir               = $DataDir
+            panel_dir              = $PanelDir
+            client_dir             = $ClientDir
+            profile_dir            = $ProfileDir
+            health_url             = $HealthUrl
+            app_url                = $AppUrl
+            daemon_args            = $DaemonArgs
+            browser_exe            = if ($browserExe) { $browserExe } else { "<default-browser-fallback>" }
+            browser_args           = $browserArgs
+            window_style           = "Normal (SW_SHOWNORMAL)"
         }
         $result | ConvertTo-Json -Depth 4
         exit 0
+    }
+
+    foreach ($warnMsg in $prelaunchWarnings) {
+        Write-Warning $warnMsg
     }
 
     if (-not (Test-Path -LiteralPath $DataDir)) {

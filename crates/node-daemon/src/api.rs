@@ -16,7 +16,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::openwrt_fw4::run_openwrt_doctor;
-use crate::state::{ApplyPolicyError, ClientJoinError, DaemonState};
+use crate::state::{ApplyPolicyError, ClientExitError, ClientJoinError, DaemonState};
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024; // 1 MiB
@@ -280,6 +280,27 @@ async fn handle_connection(mut stream: TcpStream, state: DaemonState) -> std::io
                     &mut stream,
                     "500 Internal Server Error",
                     &json!({ "error": msg, "code": "persistence_failed" }),
+                    allowed_origin_echo,
+                )
+                .await
+            }
+        },
+        ("POST", "/api/client/exit") => match state.set_client_exit_json(&body).await {
+            Ok(updated) => write_json(&mut stream, "200 OK", &updated, allowed_origin_echo).await,
+            Err(ClientExitError::InvalidJson(msg)) => {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": msg, "code": "invalid_json" }),
+                    allowed_origin_echo,
+                )
+                .await
+            }
+            Err(ClientExitError::InvalidNodeId(msg)) => {
+                write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": msg, "code": "invalid_node_id" }),
                     allowed_origin_echo,
                 )
                 .await

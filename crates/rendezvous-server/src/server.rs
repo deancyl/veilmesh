@@ -4,8 +4,8 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::protocol::{
-    current_unix_sec, encode_frame, verify_policy_put, verify_registration, ClientMessage,
-    FrameBuffer, ServerMessage,
+    current_unix_sec, encode_frame, verify_policy_put, verify_registration_with_bucket,
+    ClientMessage, FrameBuffer, ServerMessage,
 };
 use crate::state::RendezvousState;
 
@@ -56,6 +56,7 @@ async fn handle_connection(
     let writer_handle = tokio::spawn(run_writer(writer, out_rx));
 
     let mut registered_node_id: Option<String> = None;
+    let mut registered_network_bucket: Option<String> = None;
     let mut frame_buf = FrameBuffer::default();
     let mut read_err: Option<String> = None;
 
@@ -89,20 +90,24 @@ async fn handle_connection(
                     ttl_sec,
                     timestamp_sec,
                     signature_hex,
-                } => match verify_registration(
+                    network_bucket,
+                } => match verify_registration_with_bucket(
                     &node_id,
                     &e2ee_endpoints_blob,
                     timestamp_sec,
                     &signature_hex,
+                    network_bucket.as_deref(),
                     current_unix_sec(),
                 ) {
                     Ok(()) => {
                         registered_node_id = Some(node_id.clone());
+                        registered_network_bucket = network_bucket.clone();
                         state
                             .register_endpoints(
                                 node_id,
                                 e2ee_endpoints_blob,
                                 ttl_sec,
+                                network_bucket,
                                 out_tx.clone(),
                             )
                             .await;
@@ -119,12 +124,34 @@ async fn handle_connection(
                         None => ServerMessage::NotFound,
                     }
                 }
+                ClientMessage::ListNetworkPeers { network_bucket } => {
+                    match (
+                        registered_node_id.as_deref(),
+                        registered_network_bucket.as_deref(),
+                    ) {
+                        (Some(caller_id), Some(reg_bucket))
+                            if reg_bucket == network_bucket.as_str() =>
+                        {
+                            let peers = state
+                                .list_network_peers(&network_bucket, caller_id)
+                                .await;
+                            ServerMessage::NetworkPeers { peers }
+                        }
+                        _ => ServerMessage::Error {
+                            message: "caller is not registered in requested network_bucket".into(),
+                        },
+                    }
+                }
                 ClientMessage::PunchSync {
                     from_node_id,
                     target_node_id,
                     e2ee_envelope,
                 } => {
-                    if state
+                    if registered_node_id.as_deref() != Some(from_node_id.as_str()) {
+                        ServerMessage::Error {
+                            message: "from_node_id does not match registered peer".into(),
+                        }
+                    } else if state
                         .deliver_punch_sync(&target_node_id, from_node_id, e2ee_envelope)
                         .await
                     {

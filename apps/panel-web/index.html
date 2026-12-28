@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>VeilMesh 控制面板</title>
+  <title>VeilMesh 组网控制台</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -13,14 +13,14 @@
         <div class="brand-mark">VM</div>
         <div>
           <h1>VeilMesh 组网控制台</h1>
-          <p class="brand-sub">零信任双栈 Mesh · OpenWrt 透明出口协同 · 浏览器端 WebCrypto 零知识签名</p>
+          <p class="brand-sub">隐私安全的家庭/个人虚拟内网 · 家里路由器透明出口 · 总钥匙只留在浏览器内存</p>
         </div>
       </div>
       <div class="topbar-actions">
-        <span id="connBadge" class="badge badge-info">探测后端中…</span>
+        <span id="connBadge" class="badge badge-info">探测本地服务中…</span>
         <span id="modeBadge" class="badge badge-ok">内网直连模式</span>
-        <span id="verifyBadge" class="badge badge-warn">实验性 / 待真机验证</span>
-        <a href="/client/" class="btn btn-sm">终端用户面板</a>
+        <span id="verifyBadge" class="badge badge-info">OpenWrt x86 &amp; VPS 已实网验证 · 移动端待实测</span>
+        <a href="/client/" class="btn btn-sm">切换到终端用户面板</a>
         <button id="btnToggleMode" type="button" class="btn">切换为零知识公网模式</button>
         <button id="btnRefresh" type="button" class="btn">刷新状态</button>
       </div>
@@ -28,25 +28,56 @@
 
     <div id="statusBanner" class="notice-banner" hidden></div>
 
+    <!-- 3-Step Quick Setup Wizard -->
+    <details id="quickWizard" class="wizard-card" open>
+      <summary class="wizard-summary">
+        <span class="wizard-title">3 步快速建网向导（新手照着做，3 分钟把家里路由器和电脑/手机连成局域网）</span>
+        <span class="badge badge-info">可折叠</span>
+      </summary>
+      <div class="wizard-steps">
+        <div class="wizard-step">
+          <div class="step-num">①</div>
+          <div class="step-body">
+            <div class="step-title">生成网络总钥匙（只存在浏览器内存）</div>
+            <p class="step-desc">在下方「网络总钥匙与安全控制」点一次生成。总钥匙绝不会上传服务器，也不会写进浏览器本地存储；刷新页面即销毁。</p>
+          </div>
+        </div>
+        <div class="wizard-step">
+          <div class="step-num">②</div>
+          <div class="step-body">
+            <div class="step-title">填好境外打洞 VPS 信息，生成邀请码</div>
+            <p class="step-desc">在「一键入网邀请码」填好打洞服务器地址（rdv）、口令（short_id）与公钥（spk），系统会自动附带 32 字节真零知识密钥（nk），打洞服务器看不见你的任何内网数据。</p>
+          </div>
+        </div>
+        <div class="wizard-step">
+          <div class="step-num">③</div>
+          <div class="step-body">
+            <div class="step-title">把邀请码粘给家里路由器与电脑/手机</div>
+            <p class="step-desc">复制生成的 <span class="mono">veilmesh://join?...</span> 邀请码，分别粘贴到家里 OpenWrt 路由器、Windows 客户端或手机 App，设备即可自动打洞互通。</p>
+          </div>
+        </div>
+      </div>
+    </details>
+
     <section class="overview-grid" aria-label="状态概览">
       <div class="stat-card">
-        <div class="stat-label">Network ID</div>
+        <div class="stat-label">虚拟网络编号（Network ID）</div>
         <div id="statNetworkId" class="stat-value mono">—</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">当前 Policy Epoch（防回滚）</div>
+        <div class="stat-label">配置版本号（Policy Epoch，防回滚）</div>
         <div id="statEpoch" class="stat-value mono">—</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">在线节点 / 授权总数</div>
+        <div class="stat-label">在线设备 / 已授权总数</div>
         <div id="statPeers" class="stat-value">—</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">全局出口节点</div>
+        <div class="stat-label">全网默认上网出口</div>
         <div id="statActiveExit" class="stat-value">—</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">运行模式</div>
+        <div class="stat-label">面板运行模式</div>
         <div id="statMode" class="stat-value">—</div>
       </div>
     </section>
@@ -56,8 +87,8 @@
       <section class="card span-12">
         <div class="card-header">
           <div>
-            <h2 class="card-title">拓扑与节点管理</h2>
-            <p class="card-desc">展示派生双栈虚拟 IP（100.64.x.x / fd..）、角色、NAT 类型、RTT / 中继跳数、单节点出口覆写与一键授权/吊销</p>
+            <h2 class="card-title">我的设备列表与连接状态</h2>
+            <p class="card-desc">查看每台设备的虚拟内网 IP（支持自定义虚拟网段，推荐 <span class="mono">10.196.0.0/16</span> 以避开 Tailscale 冲突，同时分配 IPv6 <span class="mono">fd..</span>）、网络类型、延迟、单独出口设置与一键吊销权限</p>
           </div>
           <span id="revokedCountBadge" class="badge badge-neutral">已吊销: 0</span>
         </div>
@@ -65,12 +96,12 @@
           <table>
             <thead>
               <tr>
-                <th>节点名称 / ID</th>
-                <th>派生双栈 IP</th>
-                <th>角色</th>
-                <th>NAT 类型</th>
-                <th>RTT / 中继</th>
-                <th>单节点出口覆写</th>
+                <th>设备名称 / 编号</th>
+                <th>虚拟内网 IP（IPv4 / IPv6）</th>
+                <th>设备角色</th>
+                <th>NAT 网络环境</th>
+                <th>延迟 / 连接路径</th>
+                <th>单台设备出口设置</th>
                 <th>操作</th>
               </tr>
             </thead>
@@ -83,8 +114,8 @@
       <section class="card span-12">
         <div class="card-header">
           <div>
-            <h2 class="card-title">路由表与分流规则管控</h2>
-            <p class="card-desc">管理子网路由（subnet_routes）与域名/关键词/CIDR 分流规则（split_rules），与 Rust PolicyDocument 规范 JSON 保持一致</p>
+            <h2 class="card-title">路由表与分流规则管控（访问家里内网 &amp; 精细分流）</h2>
+            <p class="card-desc">设置内网穿透网段（<span class="mono">subnet_routes</span>，例：<span class="mono">192.168.2.0/24</span> = 在外面访问家里 NAS 和路由器后台）以及域名/关键词分流规则（<span class="mono">split_rules</span>）</p>
           </div>
           <div class="row-inline">
             <span id="routesSourceBadge" class="badge badge-neutral">随策略同步</span>
@@ -95,22 +126,23 @@
         <div class="routing-grid">
           <div class="routing-pane">
             <div class="pane-header">
-              <h3>子网路由（subnet_routes）</h3>
+              <h3>局域网穿透网段（subnet_routes）</h3>
               <span id="subnetCountBadge" class="badge badge-neutral">0 条</span>
             </div>
+            <p class="field-help">把家里或公司的局域网段分享给其他设备。例：<span class="mono">192.168.2.0/24</span> = 在外面也能直接打开家里 NAS、打印机和路由器管理后台。</p>
             <div class="inline-form">
-              <input id="inputSubnetCidr" type="text" class="mono" placeholder="CIDR，例如 192.168.10.0/24" />
+              <input id="inputSubnetCidr" type="text" class="mono" placeholder="例：192.168.2.0/24" />
               <select id="selectSubnetVia"></select>
-              <input id="inputSubnetComment" type="text" placeholder="备注（可选，如家庭内网）" />
-              <button id="btnAddSubnetRoute" type="button" class="btn btn-primary btn-sm">添加路由</button>
+              <input id="inputSubnetComment" type="text" placeholder="备注，如：家里 NAS 与路由器后台" />
+              <button id="btnAddSubnetRoute" type="button" class="btn btn-primary btn-sm">添加网段</button>
             </div>
             <div class="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>目标网段 (CIDR)</th>
-                    <th>下一跳节点</th>
-                    <th>备注</th>
+                    <th>目标局域网段 (CIDR)</th>
+                    <th>通过哪台设备转发</th>
+                    <th>用途备注</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -121,22 +153,23 @@
 
           <div class="routing-pane">
             <div class="pane-header">
-              <h3>分流规则（split_rules）</h3>
+              <h3>网站/网段分流规则（split_rules）</h3>
               <span id="splitCountBadge" class="badge badge-neutral">0 条</span>
             </div>
+            <p class="field-help">指定某些域名或网段走直连、走家里路由器出口，或直接屏蔽。例：域名后缀 <span class="mono">local.lan</span> 选「直连」，数字越小越优先。</p>
             <div class="inline-form inline-form-split">
               <select id="selectSplitMatchType">
                 <option value="domain_suffix">域名后缀 (domain_suffix)</option>
                 <option value="exact_domain">精确域名 (exact_domain)</option>
                 <option value="keyword">关键词 (keyword)</option>
-                <option value="cidr">CIDR 网段 (cidr)</option>
+                <option value="cidr">IP 网段 (cidr)</option>
               </select>
-              <input id="inputSplitPattern" type="text" class="mono" placeholder="匹配值，如 example.com" />
+              <input id="inputSplitPattern" type="text" class="mono" placeholder="例：local.lan 或 example.com" />
               <select id="selectSplitAction">
-                <option value="direct">直连 (direct)</option>
-                <option value="openwrt_exit">OpenWrt 出口 (openwrt_exit)</option>
-                <option value="stealth_outbound">Stealth 出站 (stealth_outbound)</option>
-                <option value="block">阻断 (block)</option>
+                <option value="direct">本地直连 (direct)</option>
+                <option value="openwrt_exit">走家里路由器出口 (openwrt_exit)</option>
+                <option value="stealth_outbound">隐蔽通道出站 (stealth_outbound)</option>
+                <option value="block">拦截阻断 (block)</option>
               </select>
               <input id="inputSplitPriority" type="number" min="0" max="65535" value="100" title="优先级（数字越小越优先）" />
               <button id="btnAddSplitRule" type="button" class="btn btn-primary btn-sm">添加规则</button>
@@ -146,9 +179,9 @@
                 <thead>
                   <tr>
                     <th>优先级</th>
-                    <th>匹配类型</th>
+                    <th>匹配方式</th>
                     <th>匹配内容</th>
-                    <th>动作</th>
+                    <th>处理动作</th>
                     <th>操作</th>
                   </tr>
                 </thead>
@@ -159,35 +192,36 @@
         </div>
       </section>
 
-      <!-- OpenWrt Exit Node Control -->
+      <!-- Home Router Exit Node Control -->
       <section class="card span-5">
         <div class="card-header">
           <div>
-            <h2 class="card-title">OpenWrt 出口节点控制</h2>
-            <p class="card-desc">统一管理全局默认出口、透明直通模式（兼容 OpenClash/PassWall）与 DNS 交接</p>
+            <h2 class="card-title">家里路由器出口设置（让外面的设备走家里上网）</h2>
+            <p class="card-desc">把家里 OpenWrt 路由器设为统一上网出口，出差或用手机流量时也能像在家一样上网</p>
           </div>
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="selectDefaultExit">全局默认出口节点</label>
+          <label class="field-label" for="selectDefaultExit">全网默认出口设备</label>
           <select id="selectDefaultExit"></select>
+          <span class="field-help">选「不启用全局出口」时，所有设备只做内网互通，各自走原来的网络上网。</span>
         </div>
 
         <div class="field-group">
-          <span class="field-label">出口转发模式（exit_mode）</span>
+          <span class="field-label">出口工作方式（exit_mode）</span>
           <div class="radio-cards">
             <label id="cardModePassthrough" class="radio-card active">
               <input type="radio" name="exitMode" value="openwrt_passthrough" checked />
               <span>
-                <span class="radio-title">OpenWrt 透明直通</span>
-                <span class="radio-sub">openwrt_passthrough · 兼容 OpenClash / PassWall / HomeProxy，免双层代理</span>
+                <span class="radio-title">路由器透明接管（推荐）</span>
+                <span class="radio-sub">openwrt_passthrough · 自动继承家里 OpenClash / PassWall / HomeProxy，免双层套娃代理</span>
               </span>
             </label>
             <label id="cardModeSplit" class="radio-card">
               <input type="radio" name="exitMode" value="builtin_split" />
               <span>
                 <span class="radio-title">VeilMesh 内置分流</span>
-                <span class="radio-sub">builtin_split · 由出口节点内置 StealthTLS 分流出站</span>
+                <span class="radio-sub">builtin_split · 路由器没装旁路由插件时，由出口节点直接内置分流出站</span>
               </span>
             </label>
           </div>
@@ -195,20 +229,20 @@
 
         <div class="switch-row">
           <div>
-            <div class="radio-title">跟随出口 DNS（follow_exit_dns）</div>
-            <div class="radio-sub">开启后客户端 DNS 经 Mesh 交接至出口节点 dnsmasq / OpenClash DNS</div>
+            <div class="radio-title">跟随出口 DNS（防运营商 DNS 泄露，follow_exit_dns）</div>
+            <div class="radio-sub">开启后，外网设备的域名解析会统一走家里路由器的 dnsmasq / OpenClash DNS，防止本地运营商劫持或泄露查询记录</div>
           </div>
           <input id="toggleFollowDns" type="checkbox" />
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="inputUpstreamDns">上游 DNS 地址（可选，upstream_dns）</label>
-          <input id="inputUpstreamDns" type="text" placeholder="例如：100.64.0.1:53" />
+          <label class="field-label" for="inputUpstreamDns">自定义上游 DNS 地址（可选，upstream_dns）</label>
+          <input id="inputUpstreamDns" type="text" placeholder="例如：10.196.0.1:53（留空则自动使用出口节点 DNS）" />
         </div>
 
         <div class="row-inline">
-          <button id="btnApplyExitPolicy" type="button" class="btn btn-primary">递增 Epoch 并发布策略</button>
-          <button id="btnClearExitOverrides" type="button" class="btn">清除全部单节点覆写</button>
+          <button id="btnApplyExitPolicy" type="button" class="btn btn-primary">发布出口设置（递增版本号）</button>
+          <button id="btnClearExitOverrides" type="button" class="btn">清除全部单设备覆写</button>
         </div>
       </section>
 
@@ -216,41 +250,50 @@
       <section class="card span-7">
         <div class="card-header">
           <div>
-            <h2 class="card-title">模式切换与零知识控制（WebCrypto）</h2>
-            <p class="card-desc">Ed25519 Root 私钥仅保留在浏览器内存中，绝不写入 localStorage 或上传服务器</p>
+            <h2 class="card-title">网络总钥匙与安全控制（WebCrypto 零知识）</h2>
+            <p class="card-desc">步骤 ①：总钥匙（Ed25519 Root 私钥）只存在当前浏览器内存中，绝不写入 localStorage，也不会上传到任何服务器</p>
           </div>
-          <span id="keyStatusBadge" class="badge badge-neutral">未加载 Root 密钥</span>
+          <span id="keyStatusBadge" class="badge badge-neutral">未加载总钥匙</span>
         </div>
 
         <div class="row-inline">
-          <button id="btnGenRootKey" type="button" class="btn btn-primary">生成内存 Ed25519 Root 密钥</button>
-          <button id="btnSignPolicy" type="button" class="btn">签名当前 PolicyDocument</button>
-          <button id="btnCopyCanonical" type="button" class="btn">复制规范 JSON</button>
-          <button id="btnClearRootKey" type="button" class="btn btn-danger btn-sm">清除内存密钥</button>
+          <button id="btnGenRootKey" type="button" class="btn btn-primary">① 生成网络总钥匙（仅存内存）</button>
+          <button id="btnClearRootKey" type="button" class="btn btn-danger btn-sm">清除内存钥匙</button>
         </div>
+        <p class="field-help">点击「生成网络总钥匙」后，就可以直接在下方「一键入网邀请码」生成带真零知识保护的邀请链接，无需展开高级工具。</p>
 
-        <div class="field-group">
-          <label class="field-label" for="inputPkcs8">导入 Ed25519 Root 私钥（PKCS#8 Base64，仅驻留内存）</label>
-          <div class="row-inline" style="flex-wrap: nowrap;">
-            <input id="inputPkcs8" type="password" placeholder="粘贴 PKCS#8 Base64 私钥后点击导入" />
-            <button id="btnImportRootKey" type="button" class="btn" style="flex-shrink: 0;">导入</button>
+        <details id="advancedCryptoDetails" class="advanced-details">
+          <summary>高级密码学与备份工具（日常使用无需展开）</summary>
+          <div class="advanced-body">
+            <div class="row-inline">
+              <button id="btnSignPolicy" type="button" class="btn">手动签名当前策略（PolicyDocument）</button>
+              <button id="btnCopyCanonical" type="button" class="btn">复制规范 JSON（canonical JSON）</button>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="inputPkcs8">导入已有网络总钥匙（PKCS#8 Base64 格式，仅驻留内存）</label>
+              <div class="row-inline" style="flex-wrap: nowrap;">
+                <input id="inputPkcs8" type="password" placeholder="粘贴之前备份的 PKCS#8 Base64 私钥后点击导入" />
+                <button id="btnImportRootKey" type="button" class="btn" style="flex-shrink: 0;">导入</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="txtCanonicalPreview">规范化策略原文预览（PolicyDocument / SignedPolicyDocument）</label>
+              <textarea id="txtCanonicalPreview" readonly></textarea>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="inputSnapshotPass">AES-256-GCM 零知识快照备份口令（用于公网信箱加密同步）</label>
+              <div class="row-inline" style="flex-wrap: nowrap;">
+                <input id="inputSnapshotPass" type="password" placeholder="输入强口令用于本地加解密配置快照" />
+                <button id="btnEncryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">加密快照</button>
+                <button id="btnDecryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">解密校验</button>
+              </div>
+              <textarea id="txtSnapshotEnvelope" placeholder="此处显示加密后的 AES-256-GCM JSON 信封，也可粘贴备份信封后点击「解密校验」"></textarea>
+            </div>
           </div>
-        </div>
-
-        <div class="field-group">
-          <label class="field-label" for="txtCanonicalPreview">规范化 PolicyDocument / SignedPolicyDocument 预览</label>
-          <textarea id="txtCanonicalPreview" readonly></textarea>
-        </div>
-
-        <div class="field-group">
-          <label class="field-label" for="inputSnapshotPass">AES-256-GCM 零知识快照口令（可选，用于公网信箱同步）</label>
-          <div class="row-inline" style="flex-wrap: nowrap;">
-            <input id="inputSnapshotPass" type="password" placeholder="输入强口令用于本地加解密信箱快照" />
-            <button id="btnEncryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">加密快照</button>
-            <button id="btnDecryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">解密校验</button>
-          </div>
-          <textarea id="txtSnapshotEnvelope" placeholder="此处显示加密后的 opaque AES-256-GCM JSON 信封，也可粘贴信封后点「解密校验」"></textarea>
-        </div>
+        </details>
       </section>
 
       <!-- 30-second Join Invite URI -->
@@ -258,26 +301,27 @@
         <div class="card-header">
           <div>
             <h2 class="card-title">一键入网邀请码（veilmesh://join）</h2>
-            <p class="card-desc">签发与校验 30 秒入网邀请链接；Ed25519 Root 私钥仅驻留浏览器内存，绝不落盘或上传</p>
+            <p class="card-desc">步骤 ②：填好打洞服务器信息并签发邀请链接；系统会自动附带 32 字节真零知识密钥（nk），中转服务器完全看不见内网地址</p>
           </div>
           <span id="inviteStatusBadge" class="badge badge-neutral">待生成/待验证</span>
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="inputInviteRdv">Rendezvous 信令地址</label>
-          <input id="inputInviteRdv" type="text" placeholder="例如：rdv.example.com:8443" value="rdv.example.com:8443" />
+          <label class="field-label" for="inputInviteRdv">境外打洞 VPS 地址（rdv）</label>
+          <input id="inputInviteRdv" type="text" placeholder="例如：rdv.example.com:8443 或 1.2.3.4:8443" value="rdv.example.com:8443" />
+          <span class="field-help">填部署了 <span class="mono">rendezvous-server</span> 的公网「IP:端口」或「域名:端口」，只负责帮设备牵线打洞。</span>
         </div>
 
         <div class="row-inline" style="flex-wrap: nowrap;">
           <div class="field-group" style="flex: 1;">
-            <label class="field-label" for="inputInviteName">网络名称（可选）</label>
-            <input id="inputInviteName" type="text" placeholder="例如：家庭组网 Mesh" />
+            <label class="field-label" for="inputInviteName">给网络起个好记的名字（可选）</label>
+            <input id="inputInviteName" type="text" placeholder="例如：我家内网" />
           </div>
           <div class="field-group" style="flex: 1;">
-            <label class="field-label" for="selectInviteExpiry">有效期</label>
+            <label class="field-label" for="selectInviteExpiry">邀请码有效期</label>
             <select id="selectInviteExpiry">
-              <option value="3600">1 小时</option>
-              <option value="86400" selected>24 小时</option>
+              <option value="3600">1 小时（临时拉人）</option>
+              <option value="86400" selected>24 小时（推荐）</option>
               <option value="604800">7 天</option>
               <option value="0">永不过期 (exp=0)</option>
             </select>
@@ -285,19 +329,33 @@
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="inputInviteShortId">Short ID（可选，16 位十六进制，留空自动随机）</label>
-          <input id="inputInviteShortId" type="text" class="mono" placeholder="留空自动生成 8 字节随机 Short ID" />
+          <label class="field-label" for="inputInviteShortId">服务器入场口令（short_id）</label>
+          <input id="inputInviteShortId" type="text" class="mono" placeholder="16 位十六进制，留空自动随机生成" />
+          <span class="field-help">16 位十六进制暗语，必须与 VPS 启动参数 <span class="mono">--short-id</span> 一致，用来挡住公网扫描器。</span>
+        </div>
+
+        <div class="row-inline" style="flex-wrap: nowrap;">
+          <div class="field-group" style="flex: 2;">
+            <label class="field-label" for="inputInviteSpk">VPS 身份公钥（spk，64 位十六进制）</label>
+            <input id="inputInviteSpk" type="text" class="mono" placeholder="填 VPS 输出的 server_pub（留空不校验）" />
+            <span class="field-help">在 VPS 运行 <span class="mono">vps-doctor.sh</span> 即可直接复制，防中间人冒充服务器。</span>
+          </div>
+          <div class="field-group" style="flex: 1;">
+            <label class="field-label" for="inputInviteSni">伪装域名（sni）</label>
+            <input id="inputInviteSni" type="text" class="mono" value="www.microsoft.com" placeholder="www.microsoft.com" />
+            <span class="field-help">把连接伪装成访问该常见网站，默认即可。</span>
+          </div>
         </div>
 
         <div class="row-inline">
-          <button id="btnGenerateInvite" type="button" class="btn btn-primary">生成邀请链接</button>
-          <button id="btnCopyInvite" type="button" class="btn">复制</button>
+          <button id="btnGenerateInvite" type="button" class="btn btn-primary">生成邀请链接（自动含真零知识 nk）</button>
+          <button id="btnCopyInvite" type="button" class="btn">复制邀请码</button>
           <button id="btnVerifyInvite" type="button" class="btn">解析验证</button>
         </div>
 
         <div class="field-group">
-          <label class="field-label" for="txtInviteUri">邀请链接 URI（可生成或粘贴后验证）</label>
-          <textarea id="txtInviteUri" placeholder="veilmesh://join?net=...&rk=...&rdv=...&sid=...&exp=...&sig=..."></textarea>
+          <label class="field-label" for="txtInviteUri">邀请链接 URI（复制给路由器/电脑/手机，或粘贴已有链接点「解析验证」）</label>
+          <textarea id="txtInviteUri" placeholder="veilmesh://join?net=...&amp;rk=...&amp;rdv=...&amp;sid=...&amp;exp=...&amp;nk=...&amp;sig=..."></textarea>
         </div>
 
         <div id="inviteResultBox" class="notice-banner" hidden></div>
@@ -307,8 +365,8 @@
       <section class="card span-6" style="grid-column: span 6;">
         <div class="card-header">
           <div>
-            <h2 class="card-title">OpenWrt 共存自检视图</h2>
-            <p class="card-desc">展示 fw4 / nftables 与 OpenClash 共存自检报告（OpenWrtDoctorReport），便于快速定位循环路由与 DNS 异常</p>
+            <h2 class="card-title">OpenWrt 共存自检视图（路由器防火墙体检）</h2>
+            <p class="card-desc">一键检查家里路由器 fw4 / nftables 与 OpenClash 是否和平共处，快速定位循环路由或 DNS 解析异常</p>
           </div>
           <div class="row-inline">
             <span id="doctorSourceBadge" class="badge badge-warn">演示示例</span>
@@ -322,9 +380,9 @@
           <table>
             <thead>
               <tr>
-                <th>检查项</th>
-                <th>状态</th>
-                <th>详情 / 修复建议</th>
+                <th>体检项目</th>
+                <th>结果</th>
+                <th>说明与修复建议</th>
               </tr>
             </thead>
             <tbody id="doctorChecksBody"></tbody>
@@ -336,8 +394,8 @@
       <section class="card span-12">
         <div class="card-header">
           <div>
-            <h2 class="card-title">实时日志</h2>
-            <p class="card-desc">增量追加节点渲染；选中文本或上翻离开底部时自动暂停滚底，绝不打断复制</p>
+            <h2 class="card-title">操作与运行日志</h2>
+            <p class="card-desc">实时增量记录每次操作；选中文字或往上翻看时会自动暂停滚底，方便复制排错</p>
           </div>
           <div class="row-inline">
             <span id="logScrollState" class="badge badge-ok">自动滚底</span>
@@ -351,8 +409,8 @@
     </main>
 
     <footer class="footer">
-      <span id="footerApiInfo">API 端点：/api/health · /api/status · /api/policy · /api/routes · /api/doctor</span>
-      <span>VeilMesh Panel v1 · 纯静态 ES Modules · 零构建依赖</span>
+      <span id="footerApiInfo">本地接口：/api/health · /api/status · /api/policy · /api/routes · /api/doctor</span>
+      <span>VeilMesh Panel v0.1.3 · 纯静态 ES Modules · 零构建依赖</span>
     </footer>
   </div>
 

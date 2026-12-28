@@ -177,6 +177,522 @@ fn ipv4_prefix_to_mask(prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits)
 }
 
+/// Report describing whether another local proxy/overlay TUN holds the default route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompetingTunReport {
+    pub detected: bool,
+    pub gateway: Option<Ipv4Addr>,
+    pub hint_zh: String,
+}
+
+/// Returns `true` when `ip` falls in `198.18.0.0/15` (Clash Verge / Mihomo / sing-box FakeIP TUN)
+/// or `100.64.0.0/10` (RFC 6598 CGNAT / competing overlay TUN).
+pub fn is_competing_tun_ip(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let is_fakeip = a == 198 && (b == 18 || b == 19);
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    is_fakeip || is_cgnat
+}
+
+fn evaluate_competing_tun_gateway(next_hop: Option<Ipv4Addr>) -> CompetingTunReport {
+    if let Some(gw) = next_hop {
+        if is_competing_tun_ip(gw) {
+            return CompetingTunReport {
+                detected: true,
+                gateway: Some(gw),
+                hint_zh: format!(
+                    "检测到本机存在其他代理/虚拟网卡 TUN（下一跳 {gw}），其更精细路由（/3~/5）会覆盖 VeilMesh 的 /1 出口路由；测试 OpenWrt 出口时建议先暂停本机代理 TUN 模式。"
+                ),
+            };
+        }
+    }
+    CompetingTunReport {
+        detected: false,
+        gateway: None,
+        hint_zh: String::new(),
+    }
+}
+
+/// Routing table row used for pure-logic physical default gateway selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ForwardRouteEntry {
+    dest: Ipv4Addr,
+    mask: Ipv4Addr,
+    if_index: u32,
+    next_hop: Ipv4Addr,
+    metric1: i32,
+}
+
+/// Scans IPv4 forward entries for a real `0.0.0.0/0` physical default route whose next hop is
+/// neither `0.0.0.0` nor inside competing TUN ranges (`198.18.0.0/15`, `100.64.0.0/10`).
+fn select_physical_default_route(entries: &[ForwardRouteEntry]) -> Option<(u32, Ipv4Addr)> {
+    entries
+        .iter()
+        .filter(|e| {
+            e.dest == Ipv4Addr::UNSPECIFIED
+                && e.mask == Ipv4Addr::UNSPECIFIED
+                && e.next_hop != Ipv4Addr::UNSPECIFIED
+                && !is_competing_tun_ip(e.next_hop)
+        })
+        .min_by_key(|e| if e.metric1 < 0 { i32::MAX } else { e.metric1 })
+        .map(|e| (e.if_index, e.next_hop))
+}
+
+/// Returns `true` when `next_hop` indicates an off-link routed destination (not `0.0.0.0`).
+pub fn should_add_bypass_route(next_hop: Ipv4Addr) -> bool {
+    next_hop != Ipv4Addr::UNSPECIFIED
+}
+
+/// Builds a `netsh` command to add a `/32` bypass route via the physical interface index and gateway.
+pub fn build_bypass_route_cmd(ip: Ipv4Addr, phys_ifindex: u32, phys_gw: Ipv4Addr) -> Vec<String> {
+    vec![
+        "netsh".into(),
+        "interface".into(),
+        "ipv4".into(),
+        "add".into(),
+        "route".into(),
+        format!("{ip}/32"),
+        phys_ifindex.to_string(),
+        phys_gw.to_string(),
+        "metric=1".into(),
+        "store=active".into(),
+    ]
+}
+
+/// Builds `netsh` commands to route all IPv4 traffic via split defaults (`0.0.0.0/1` and
+/// `128.0.0.0/1`) into `tun_name`, leaving the system `0.0.0.0/0` intact, plus optional DNS.
+pub fn build_exit_route_cmds(tun_name: &str, exit_dns: Option<Ipv4Addr>) -> Vec<Vec<String>> {
+    let mut cmds = vec![
+        vec![
+            "netsh".into(),
+            "interface".into(),
+            "ipv4".into(),
+            "add".into(),
+            "route".into(),
+            "0.0.0.0/1".into(),
+            tun_name.into(),
+            "metric=5".into(),
+            "store=active".into(),
+        ],
+        vec![
+            "netsh".into(),
+            "interface".into(),
+            "ipv4".into(),
+            "add".into(),
+            "route".into(),
+            "128.0.0.0/1".into(),
+            tun_name.into(),
+            "metric=5".into(),
+            "store=active".into(),
+        ],
+    ];
+    if let Some(dns) = exit_dns {
+        cmds.push(vec![
+            "netsh".into(),
+            "interface".into(),
+            "ipv4".into(),
+            "set".into(),
+            "dnsservers".into(),
+            format!("name={tun_name}"),
+            "source=static".into(),
+            format!("address={dns}"),
+            "register=none".into(),
+            "validate=no".into(),
+        ]);
+    }
+    cmds
+}
+
+/// Builds symmetric teardown `netsh` commands reversing DNS, split routes, and bypass routes.
+pub fn build_exit_teardown_cmds(
+    tun_name: &str,
+    phys_ifindex: u32,
+    phys_gw: Ipv4Addr,
+    bypass_ips: &[Ipv4Addr],
+    had_dns: bool,
+) -> Vec<Vec<String>> {
+    let mut cmds = Vec::new();
+    if had_dns {
+        cmds.push(vec![
+            "netsh".into(),
+            "interface".into(),
+            "ipv4".into(),
+            "delete".into(),
+            "dnsservers".into(),
+            format!("name={tun_name}"),
+            "all".into(),
+        ]);
+    }
+    cmds.push(vec![
+        "netsh".into(),
+        "interface".into(),
+        "ipv4".into(),
+        "delete".into(),
+        "route".into(),
+        "0.0.0.0/1".into(),
+        tun_name.into(),
+        "store=active".into(),
+    ]);
+    cmds.push(vec![
+        "netsh".into(),
+        "interface".into(),
+        "ipv4".into(),
+        "delete".into(),
+        "route".into(),
+        "128.0.0.0/1".into(),
+        tun_name.into(),
+        "store=active".into(),
+    ]);
+    for ip in bypass_ips.iter().rev() {
+        cmds.push(vec![
+            "netsh".into(),
+            "interface".into(),
+            "ipv4".into(),
+            "delete".into(),
+            "route".into(),
+            format!("{ip}/32"),
+            phys_ifindex.to_string(),
+            phys_gw.to_string(),
+            "store=active".into(),
+        ]);
+    }
+    cmds
+}
+
+#[cfg(target_os = "windows")]
+mod exit_guard {
+    use std::net::Ipv4Addr;
+    use std::process::Command;
+
+    use super::{
+        build_bypass_route_cmd, build_exit_route_cmds, build_exit_teardown_cmds,
+        decode_windows_console, evaluate_competing_tun_gateway, is_competing_tun_ip,
+        select_physical_default_route, should_add_bypass_route, CompetingTunReport,
+        ForwardRouteEntry,
+    };
+    use crate::TunError;
+
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MibIpForwardRow {
+        dw_forward_dest: u32,
+        dw_forward_mask: u32,
+        dw_forward_policy: u32,
+        dw_forward_next_hop: u32,
+        dw_forward_if_index: u32,
+        dw_forward_type: u32,
+        dw_forward_proto: u32,
+        dw_forward_age: u32,
+        dw_forward_next_hop_as: u32,
+        dw_forward_metric1: i32,
+        dw_forward_metric2: i32,
+        dw_forward_metric3: i32,
+        dw_forward_metric4: i32,
+        dw_forward_metric5: i32,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetBestRoute(
+            dw_dest_addr: u32,
+            dw_source_addr: u32,
+            p_best_route: *mut MibIpForwardRow,
+        ) -> u32;
+
+        fn GetIpForwardTable(
+            p_ip_forward_table: *mut u8,
+            pdw_size: *mut u32,
+            b_order: i32,
+        ) -> u32;
+    }
+
+    fn get_best_route(dest: Ipv4Addr) -> Result<(u32, Ipv4Addr), TunError> {
+        let dest_addr = u32::from_ne_bytes(dest.octets());
+        let mut row = MibIpForwardRow::default();
+        let rc = unsafe { GetBestRoute(dest_addr, 0, &mut row) };
+        if rc != 0 {
+            return Err(TunError::Io(format!(
+                "GetBestRoute({dest}) failed with Win32 error {rc}"
+            )));
+        }
+        let next_hop = Ipv4Addr::from(row.dw_forward_next_hop.to_ne_bytes());
+        Ok((row.dw_forward_if_index, next_hop))
+    }
+
+    fn get_ip_forward_table() -> Result<Vec<ForwardRouteEntry>, TunError> {
+        let mut size: u32 = 0;
+        let mut rc = unsafe { GetIpForwardTable(std::ptr::null_mut(), &mut size, 1) };
+        if rc != ERROR_INSUFFICIENT_BUFFER && rc != 0 {
+            return Err(TunError::Io(format!(
+                "GetIpForwardTable size query failed with Win32 error {rc}"
+            )));
+        }
+        if size < 4 {
+            return Ok(Vec::new());
+        }
+
+        let mut buf: Vec<u32> = Vec::new();
+        for _ in 0..3 {
+            let words = (size as usize).div_ceil(4).max(1);
+            buf.resize(words, 0);
+            rc = unsafe { GetIpForwardTable(buf.as_mut_ptr().cast::<u8>(), &mut size, 1) };
+            if rc == 0 {
+                break;
+            }
+            if rc != ERROR_INSUFFICIENT_BUFFER {
+                return Err(TunError::Io(format!(
+                    "GetIpForwardTable failed with Win32 error {rc}"
+                )));
+            }
+        }
+        if rc != 0 {
+            return Err(TunError::Io(format!(
+                "GetIpForwardTable failed after retries with Win32 error {rc}"
+            )));
+        }
+
+        let num_entries = buf[0] as usize;
+        let row_size = std::mem::size_of::<MibIpForwardRow>();
+        let byte_len = buf.len() * std::mem::size_of::<u32>();
+        let needed = 4usize
+            .checked_add(num_entries.saturating_mul(row_size))
+            .unwrap_or(usize::MAX);
+        if needed > byte_len {
+            return Err(TunError::Io(format!(
+                "GetIpForwardTable returned truncated buffer ({byte_len} < {needed})"
+            )));
+        }
+
+        let rows_ptr = unsafe {
+            buf.as_ptr()
+                .cast::<u8>()
+                .add(4)
+                .cast::<MibIpForwardRow>()
+        };
+        let rows = unsafe { std::slice::from_raw_parts(rows_ptr, num_entries) };
+        Ok(rows
+            .iter()
+            .map(|r| ForwardRouteEntry {
+                dest: Ipv4Addr::from(r.dw_forward_dest.to_ne_bytes()),
+                mask: Ipv4Addr::from(r.dw_forward_mask.to_ne_bytes()),
+                if_index: r.dw_forward_if_index,
+                next_hop: Ipv4Addr::from(r.dw_forward_next_hop.to_ne_bytes()),
+                metric1: r.dw_forward_metric1,
+            })
+            .collect())
+    }
+
+    fn resolve_physical_default_route() -> Result<(u32, Ipv4Addr), TunError> {
+        let best = get_best_route(Ipv4Addr::new(8, 8, 8, 8));
+        if let Ok((ifindex, gw)) = best {
+            if should_add_bypass_route(gw) && !is_competing_tun_ip(gw) {
+                return Ok((ifindex, gw));
+            }
+            tracing::warn!(
+                target: "wintun",
+                ifindex,
+                gateway = %gw,
+                "GetBestRoute(8.8.8.8) pointed to competing TUN or on-link route; scanning GetIpForwardTable for real physical default route"
+            );
+        }
+        let entries = get_ip_forward_table()?;
+        select_physical_default_route(&entries).ok_or_else(|| {
+            TunError::Io(
+                "no physical 0.0.0.0/0 default route found in Windows routing table (excluding competing TUN ranges 198.18.0.0/15 and 100.64.0.0/10)".into(),
+            )
+        })
+    }
+
+    /// Detects whether another local proxy/overlay TUN currently holds the Windows default route
+    /// to `8.8.8.8` (e.g., Clash Verge / Mihomo / sing-box FakeIP `198.18.0.0/15` or `100.64.0.0/10`).
+    pub fn detect_competing_tun_proxy() -> CompetingTunReport {
+        match get_best_route(Ipv4Addr::new(8, 8, 8, 8)) {
+            Ok((_, next_hop)) => evaluate_competing_tun_gateway(Some(next_hop)),
+            Err(_) => evaluate_competing_tun_gateway(None),
+        }
+    }
+
+    fn run_netsh(cmd: &[String]) -> Result<(), TunError> {
+        let output = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .output()
+            .map_err(|e| TunError::Io(format!("failed to execute '{}': {e}", cmd.join(" "))))?;
+        if !output.status.success() {
+            let stderr = decode_windows_console(&output.stderr);
+            let stdout = decode_windows_console(&output.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            return Err(TunError::Io(format!(
+                "'{}' failed ({}): {detail}",
+                cmd.join(" "),
+                output.status
+            )));
+        }
+        Ok(())
+    }
+
+    /// RAII guard for Windows split-default exit routes (`0.0.0.0/1` and `128.0.0.0/1`),
+    /// physical bypass `/32` routes, and optional TUN DNS configuration.
+    #[derive(Debug)]
+    pub struct WindowsExitRouteGuard {
+        tun_name: String,
+        phys_ifindex: u32,
+        phys_gw: Ipv4Addr,
+        bypass_ips: Vec<Ipv4Addr>,
+        had_dns: bool,
+        split_installed: bool,
+        torn_down: bool,
+    }
+
+    impl WindowsExitRouteGuard {
+        pub fn enable_exit_routes(
+            tun_name: &str,
+            exit_dns: Option<Ipv4Addr>,
+            bypass_ips: &[Ipv4Addr],
+        ) -> Result<Self, TunError> {
+            let (phys_ifindex, phys_gw) = resolve_physical_default_route()?;
+
+            let mut guard = Self {
+                tun_name: tun_name.to_string(),
+                phys_ifindex,
+                phys_gw,
+                bypass_ips: Vec::new(),
+                had_dns: false,
+                split_installed: false,
+                torn_down: false,
+            };
+
+            for &ip in bypass_ips {
+                if let Err(err) = guard.add_bypass_ip(ip) {
+                    guard.teardown();
+                    return Err(err);
+                }
+            }
+
+            for cmd in build_exit_route_cmds(tun_name, exit_dns) {
+                if let Err(err) = run_netsh(&cmd) {
+                    guard.teardown();
+                    return Err(err);
+                }
+                if cmd.iter().any(|a| a == "dnsservers") {
+                    guard.had_dns = true;
+                } else {
+                    guard.split_installed = true;
+                }
+            }
+
+            Ok(guard)
+        }
+
+        pub fn add_bypass_ip(&mut self, ip: Ipv4Addr) -> Result<(), TunError> {
+            if self.torn_down
+                || self.bypass_ips.contains(&ip)
+                || ip.is_loopback()
+                || ip.is_unspecified()
+            {
+                return Ok(());
+            }
+            if let Ok((route_ifindex, next_hop)) = get_best_route(ip) {
+                if route_ifindex == self.phys_ifindex && !should_add_bypass_route(next_hop) {
+                    return Ok(());
+                }
+            }
+            let cmd = build_bypass_route_cmd(ip, self.phys_ifindex, self.phys_gw);
+            run_netsh(&cmd)?;
+            self.bypass_ips.push(ip);
+            Ok(())
+        }
+
+        pub fn teardown(&mut self) {
+            if self.torn_down {
+                return;
+            }
+            self.torn_down = true;
+            let cmds = build_exit_teardown_cmds(
+                &self.tun_name,
+                self.phys_ifindex,
+                self.phys_gw,
+                &self.bypass_ips,
+                self.had_dns,
+            );
+            for cmd in cmds {
+                let is_split = cmd.iter().any(|a| a == "0.0.0.0/1" || a == "128.0.0.0/1");
+                if is_split && !self.split_installed {
+                    continue;
+                }
+                if let Err(err) = run_netsh(&cmd) {
+                    tracing::warn!(target: "wintun", "exit route teardown command failed: {err}");
+                }
+            }
+            self.bypass_ips.clear();
+            self.had_dns = false;
+            self.split_installed = false;
+        }
+    }
+
+    impl Drop for WindowsExitRouteGuard {
+        fn drop(&mut self) {
+            self.teardown();
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod exit_guard {
+    use std::net::Ipv4Addr;
+
+    use super::CompetingTunReport;
+    use crate::TunError;
+
+    /// Non-Windows stub for [`detect_competing_tun_proxy`].
+    pub fn detect_competing_tun_proxy() -> CompetingTunReport {
+        CompetingTunReport {
+            detected: false,
+            gateway: None,
+            hint_zh: String::new(),
+        }
+    }
+
+    /// Non-Windows stub for [`WindowsExitRouteGuard`].
+    #[derive(Debug)]
+    pub struct WindowsExitRouteGuard {
+        _private: (),
+    }
+
+    impl WindowsExitRouteGuard {
+        pub fn enable_exit_routes(
+            _tun_name: &str,
+            _exit_dns: Option<Ipv4Addr>,
+            _bypass_ips: &[Ipv4Addr],
+        ) -> Result<Self, TunError> {
+            Err(TunError::UnsupportedPlatform {
+                adapter: "wintun-exit-routes",
+            })
+        }
+
+        pub fn add_bypass_ip(&mut self, _ip: Ipv4Addr) -> Result<(), TunError> {
+            Err(TunError::UnsupportedPlatform {
+                adapter: "wintun-exit-routes",
+            })
+        }
+
+        pub fn teardown(&mut self) {}
+    }
+
+    impl Drop for WindowsExitRouteGuard {
+        fn drop(&mut self) {
+            self.teardown();
+        }
+    }
+}
+
+pub use exit_guard::{detect_competing_tun_proxy, WindowsExitRouteGuard};
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::ffi::c_void;
@@ -608,5 +1124,245 @@ mod tests {
                 "store=active"
             ]
         );
+    }
+
+    #[test]
+    fn exit_route_guard_plan_and_onlink_skip() {
+        assert!(!should_add_bypass_route(Ipv4Addr::UNSPECIFIED));
+        assert!(should_add_bypass_route(Ipv4Addr::new(192, 168, 1, 1)));
+
+        let bypass_cmd = build_bypass_route_cmd(
+            Ipv4Addr::new(198, 51, 100, 7),
+            12,
+            Ipv4Addr::new(192, 168, 1, 1),
+        );
+        assert_eq!(
+            bypass_cmd,
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "add",
+                "route",
+                "198.51.100.7/32",
+                "12",
+                "192.168.1.1",
+                "metric=1",
+                "store=active"
+            ]
+        );
+
+        let routes_no_dns = build_exit_route_cmds("vm0", None);
+        assert_eq!(routes_no_dns.len(), 2);
+        assert!(routes_no_dns[0].contains(&"0.0.0.0/1".to_string()));
+        assert!(routes_no_dns[1].contains(&"128.0.0.0/1".to_string()));
+        for cmd in &routes_no_dns {
+            assert!(cmd.contains(&"vm0".to_string()));
+            assert!(cmd.contains(&"metric=5".to_string()));
+            assert!(cmd.contains(&"store=active".to_string()));
+            assert!(!cmd.contains(&"0.0.0.0/0".to_string()));
+        }
+
+        let routes_with_dns = build_exit_route_cmds("vm0", Some(Ipv4Addr::new(10, 196, 0, 1)));
+        assert_eq!(routes_with_dns.len(), 3);
+        assert_eq!(
+            routes_with_dns[2],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "set",
+                "dnsservers",
+                "name=vm0",
+                "source=static",
+                "address=10.196.0.1",
+                "register=none",
+                "validate=no"
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_route_guard_symmetric_teardown_list() {
+        let bypass = vec![
+            Ipv4Addr::new(203, 0, 113, 1),
+            Ipv4Addr::new(198, 51, 100, 2),
+        ];
+        let cmds = build_exit_teardown_cmds("vm0", 7, Ipv4Addr::new(10, 0, 0, 1), &bypass, true);
+        assert_eq!(cmds.len(), 5);
+        assert_eq!(
+            cmds[0],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "dnsservers",
+                "name=vm0",
+                "all"
+            ]
+        );
+        assert_eq!(
+            cmds[1],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "0.0.0.0/1",
+                "vm0",
+                "store=active"
+            ]
+        );
+        assert_eq!(
+            cmds[2],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "128.0.0.0/1",
+                "vm0",
+                "store=active"
+            ]
+        );
+        assert_eq!(
+            cmds[3],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "198.51.100.2/32",
+                "7",
+                "10.0.0.1",
+                "store=active"
+            ]
+        );
+        assert_eq!(
+            cmds[4],
+            vec![
+                "netsh",
+                "interface",
+                "ipv4",
+                "delete",
+                "route",
+                "203.0.113.1/32",
+                "7",
+                "10.0.0.1",
+                "store=active"
+            ]
+        );
+
+        let cmds_no_dns = build_exit_teardown_cmds("vm0", 7, Ipv4Addr::new(10, 0, 0, 1), &[], false);
+        assert_eq!(cmds_no_dns.len(), 2);
+    }
+
+    #[test]
+    fn competing_tun_ip_classification_and_report() {
+        // 198.18.0.0/15 FakeIP TUN range boundaries
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(198, 17, 255, 255)));
+        assert!(is_competing_tun_ip(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_competing_tun_ip(Ipv4Addr::new(198, 19, 255, 254)));
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(198, 20, 0, 1)));
+
+        // 100.64.0.0/10 CGNAT / overlay TUN range boundaries
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(100, 63, 255, 255)));
+        assert!(is_competing_tun_ip(Ipv4Addr::new(100, 64, 0, 1)));
+        assert!(is_competing_tun_ip(Ipv4Addr::new(100, 127, 255, 254)));
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(100, 128, 0, 1)));
+
+        // Normal LAN / public gateways are not competing TUNs
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(192, 168, 2, 1)));
+        assert!(!is_competing_tun_ip(Ipv4Addr::new(10, 0, 0, 1)));
+
+        let detected = evaluate_competing_tun_gateway(Some(Ipv4Addr::new(198, 18, 0, 2)));
+        assert!(detected.detected);
+        assert_eq!(detected.gateway, Some(Ipv4Addr::new(198, 18, 0, 2)));
+        assert!(detected.hint_zh.contains("198.18.0.2"));
+        assert!(detected.hint_zh.contains("/1"));
+
+        let clean = evaluate_competing_tun_gateway(Some(Ipv4Addr::new(192, 168, 2, 1)));
+        assert!(!clean.detected);
+        assert_eq!(clean.gateway, None);
+        assert!(clean.hint_zh.is_empty());
+
+        let none = evaluate_competing_tun_gateway(None);
+        assert!(!none.detected);
+        assert_eq!(none.gateway, None);
+        assert!(none.hint_zh.is_empty());
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let non_win = detect_competing_tun_proxy();
+            assert!(!non_win.detected);
+            assert_eq!(non_win.gateway, None);
+            assert!(non_win.hint_zh.is_empty());
+        }
+    }
+
+    #[test]
+    fn physical_default_route_selection_skips_competing_tun_and_onlink() {
+        let entries = vec![
+            // Finer FakeIP TUN route (not 0.0.0.0/0)
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(0, 0, 0, 0),
+                mask: Ipv4Addr::new(224, 0, 0, 0),
+                if_index: 40,
+                next_hop: Ipv4Addr::new(198, 18, 0, 2),
+                metric1: 1,
+            },
+            // Competing FakeIP default route with lowest metric
+            ForwardRouteEntry {
+                dest: Ipv4Addr::UNSPECIFIED,
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 41,
+                next_hop: Ipv4Addr::new(198, 18, 0, 1),
+                metric1: 1,
+            },
+            // Competing CGNAT default route
+            ForwardRouteEntry {
+                dest: Ipv4Addr::UNSPECIFIED,
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 42,
+                next_hop: Ipv4Addr::new(100, 64, 0, 1),
+                metric1: 2,
+            },
+            // On-link default route (0.0.0.0 next hop)
+            ForwardRouteEntry {
+                dest: Ipv4Addr::UNSPECIFIED,
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 43,
+                next_hop: Ipv4Addr::UNSPECIFIED,
+                metric1: 3,
+            },
+            // Backup physical Wi-Fi default route
+            ForwardRouteEntry {
+                dest: Ipv4Addr::UNSPECIFIED,
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 15,
+                next_hop: Ipv4Addr::new(192, 168, 50, 1),
+                metric1: 50,
+            },
+            // Primary physical Ethernet default route
+            ForwardRouteEntry {
+                dest: Ipv4Addr::UNSPECIFIED,
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 12,
+                next_hop: Ipv4Addr::new(192, 168, 2, 1),
+                metric1: 25,
+            },
+        ];
+
+        assert_eq!(
+            select_physical_default_route(&entries),
+            Some((12, Ipv4Addr::new(192, 168, 2, 1)))
+        );
+
+        // When only competing/on-link routes exist, returns None.
+        assert_eq!(select_physical_default_route(&entries[..4]), None);
     }
 }

@@ -120,3 +120,41 @@
   - Backed up router configs/rules before deployment, installed both `.ipk` packages with independent `network.veilmesh` & `firewall.veilmesh_zone`, verified `vm0` (`10.196.216.98/16`), `tun_active=true`, `ubus call luci.veilmesh status`, `all.rp_filter=0`, `vm0.rp_filter=2`, `meta mark 0x564d return` atop `openclash_output` & `openclash_mangle_output`, and zero regression to OpenClash/Tailscale/EasyTier/`br-lan`.
   - Verified live cross-host Windows (`--tun-mode mock`, non-admin) ↔ `iStoreOS 24.10.8` (`--tun-mode auto`) `ObfUDP v2` Noise_IK handshake in **21ms** (`active_sessions=1` on both ends).
 - **Remaining unverified**: elevated Windows Wintun `ping 10.196.216.98` & OpenWrt exit traffic, `veilmesh-fw4.sh` startup exit warning on router (`nft -c -f -` passes on dry-run), overseas VPS live testing, and real Android/iOS devices.
+
+## 2026-12-28 — Live Overseas VPS Deployment (`veilmesh-rendezvous`) & Cross-Border StealthTLS v2
+
+- **Independent coexistence deployment on overseas `Ubuntu 18.04.5 LTS` / `Linux 4.14.129 x86_64` VPS**:
+  - Deployed static `veilmesh-rendezvous-x86_64-unknown-linux-musl` as isolated hardened systemd unit `veilmesh-rendezvous.service` on free TCP `8443` (`--fallback` real Microsoft Akamai IP `:443`, `--allow-mesh-relay=false`, `--enable-split-outbound=false`, persistent random key stored in root-only `/etc/veilmesh-rendezvous/env`).
+  - Zero impact on co-located `easytier-core` (374d uptime), `caddy` (`80/443`, 454d uptime), and `v2ray` (454d uptime).
+- **Live cross-border verification (from Windows)**:
+  - Direct active-probe fallback (`curl --noproxy '*' --resolve www.microsoft.com:8443:<VPS_IP>`): returned genuine `HTTP/1.1 200 OK` / `Server: AkamaiGHost`.
+  - Added env-driven `#[ignore]` test `live_vps_stealthtls_handshake_and_zero_knowledge_roundtrip` to `crates/rendezvous-server/tests/e2e_rendezvous.rs` (zero hardcoded IP/keys): **`LIVE_VPS_OK tcp_ms=3 stealthtls_hs_ms=668 register_rtt_ms=499`** (Ed25519 `RegisterEndpoints`, `PutPolicySnapshot`, `GetPolicySnapshot`, `RelayDisabled`).
+- **Remaining**: Wire `DualPortReflector` + `node-daemon` rendezvous client (`InviteUri` StealthTLS pubkey/SNI), retest elevated Wintun `ICMP Echo Reply` & OpenWrt exit traffic, and Android/iOS real devices.
+
+## 2026-12-28 — Phase 1+2 Full Auto-Punch Closed Loop (`InviteUri` StealthTLS + `DualPortReflector` + `WindowsExitRouteGuard` + `table inet veilmesh` Fix)
+
+- **Code completed & verified by `verifier` (`cargo test --workspace`: 102/102 passed, 1 ignored; `panel-web` 12/12; `client-web` 6/6; WSL2 `test-nftables-openclash.sh` 22/22, `test-nat-netem-topology.sh` 9/9)**:
+  - `core-identity` + `panel-web` + `client-web`: added optional `spk`, `sni`, `nk` (true zero-knowledge network key) to `InviteUri` with v1 canonical byte compatibility + `network_bucket_id()`.
+  - `core-nat` + `rendezvous-server`: fixed port-rewriting Cone NAT classification (`PortRestricted`), mounted `DualPortReflector` (`--reflector-ports 3478,3479`), fixed `PunchSync` sender spoofing, added bucket-isolated `ListNetworkPeers`.
+  - `openwrt/veilmesh-fw4.sh` + `openwrt/veilmesh.init` + `core-tun`: fixed BusyBox `mktemp` suffix error via `nft -f -`, wired UCI `join_uri` & stderr logging in `veilmesh.init`, added `WindowsExitRouteGuard` (`GetBestRoute`, on-link skip, `0.0.0.0/1`+`128.0.0.0/1`, symmetric teardown) + `stop.ps1` stale-route cleanup.
+  - `node-daemon`: wired `rendezvous_client.rs` (using `create_marked_tcp_socket` for OpenWrt `SO_MARK` bypass), single-reader `udp_sock` demux (STUN / `VMP1` / ObfUDP), `known_peers` across `H1`/`initiate`/`send_active_keepalives`, and `auto_discovery_rendezvous_punch_and_bidirectional_ipv4` E2E test.
+- **Live dual-hardware verification (zero `--peer`, zero regression on OpenWrt & VPS co-located services)**:
+  - Overseas VPS (`Ubuntu 18.04 x86_64`, `easytier-core`/`caddy`/`v2ray` untouched): upgraded `veilmesh-rendezvous` with `--reflector-ports 3478,3479`; verified external UDP `3478` & `3479` STUN replies (`68` bytes `0x0101`).
+  - `iStoreOS 24.10.8`: upgraded `.ipk` to rebuilt `v0.1.2`, verified `nft list table inet veilmesh` loaded cleanly (TCP MSS `rt mtu` + `iifname "vm0"` v4/v6 masquerade, zero errors), `vm0` (`10.196.42.139/16`), OpenClash/Tailscale/EasyTier untouched.
+  - Live **zero-`--peer`** Windows (`--tun-mode mock`) ↔ VPS `8443`/`3478`/`3479` ↔ `iStoreOS 24.10.8` (`--tun-mode auto`): both classified `PortRestricted`, both confirmed `VMP1` punch (both LAN and public mapped endpoints), both established `ObfUDP v2` Noise_IK (`active_sessions=1` on both ends) in ~6 seconds.
+- **Remaining**: elevated Windows Wintun `ICMP Echo Reply` + `--apply-exit-routes` internet egress check, policy mailbox sync & `split-outbound` wiring (Phase 3), and `core-ffi` real mobile runtime (Phase 4).
+
+## 2026-12-29 — `v0.1.3` (CI 7/7 Root Fix, Heuristic Anti-Flap Multi-Path, Competing-TUN Detection & Plain-Chinese UX)
+
+- **Root-fixed GitHub Actions CI (`ubuntu-latest` `SO_MARK` `EPERM` + workflow completeness)**:
+  - `crates/core-tun/src/socket.rs`: unmarked loopback tests remain strict; unprivileged Linux `EPERM`/`CAP_NET_ADMIN` handled gracefully (verified under WSL2 `su -s /bin/sh nobody`: 16/16 passed; root: 2/2 passed).
+  - `.github/workflows/ci.yml`: added per-ref `concurrency` (`cancel-in-progress: false`), `client-web` tests, `rendezvous-server` musl builds (`x86_64` & `aarch64`), safe `PKG_VER`, and `--include-luci`.
+- **Root-fixed live test findings (10s flapping, 500ms WAN detour, competing `198.18.0.x` proxy TUN)**:
+  - `crates/core-tun/src/windows_wintun.rs`: added `detect_competing_tun_proxy()` (`198.18.0.0/15`, `100.64.0.0/10`) and `GetIpForwardTable` physical-gateway fallback.
+  - `crates/node-daemon/src/rendezvous_client.rs` & `runtime.rs`: multi-NIC `collect_local_lan_addrs()` prioritizing physical RFC1918 LAN, `EndpointSelector` heuristic fitness + 60s skip + `>=150` hysteresis margin, and dynamic `add_bypass_ip(v4)`.
+  - `crates/node-daemon/src/{api.rs, state.rs}`: added real `POST /api/client/exit` and honest `/api/status` diagnostics (`rendezvous_connected`, `exit_routes_active`, `competing_tun_detected`, `active_peer_endpoints`).
+- **Plain-Chinese UX across all platforms**:
+  - `apps/panel-web`: 3-step guided wizard, folded advanced crypto `<details>`, auto-generated random `nk`, plain-Chinese confirmations.
+  - `apps/client-web` & `apps/desktop-win/run.ps1`: wired real `POST /api/client/exit`, live invite URI preview, competing-TUN alert banner, `-TunMode auto` & pre-flight admin/TUN checks.
+  - `openwrt/luci-app-veilmesh`: added `mesh_cidr_v4` & `reflector_ports`, tiered honest status, plain-Chinese guidance across all 4 views; localized Android `MainActivity.kt` & iOS `VeilMeshApp.swift`; added read-only `scripts/vps-doctor.sh`.
+- **Verification**: `cargo test --workspace` **106/106 passed** (1 ignored); `panel-web` **12/12**; `client-web` **9/9**; WSL2 `test-nftables-openclash.sh` **22/22**; `privacy-scan.ps1` **PRIVACY_HITS=0**.

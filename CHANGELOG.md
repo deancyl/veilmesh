@@ -4,6 +4,36 @@
 
 ---
 
+## v0.1.3（2026-12-29）—— GitHub CI 全绿根治、启发式防抖选路、竞争代理检测与全平台大白话 UI
+
+这一版把真机实测暴露出的**3 个实网根因**（10 秒重复打洞抖动、同局域网绕公网 500ms、本机其他代理 TUN 压过出口路由）和 **GitHub Actions 持续报红**一次性根治，并把管理台、客户端、OpenWrt LuCI、Windows 启动器、VPS 体检与移动端全部升级为「看一眼就知道自己在干什么」的大白话体验。
+
+### 做了什么 & 修了什么
+
+1. **彻底根治 GitHub Actions 报红并补齐产物**
+   - 修复 `core-tun/src/socket.rs` 在无 `CAP_NET_ADMIN` 的 `ubuntu-latest` 容器上跑 `SO_MARK` 单测必然报 `EPERM` 的问题（无特权 runner 优雅验错、root/WSL2/Windows 继续严格断言）。
+   - 升级 `.github/workflows/ci.yml`：补跑 `client-web` 单测、同步编译 `veilmesh-rendezvous` 静态包与 `--include-luci` LuCI `.ipk`、按分支/Tag 设独立 `concurrency` 防止取消 macOS iOS 构建。
+2. **启发式适应度 + 基因演化多路径防抖选路（告别 500ms 绕路与 10s 抖动）**
+   - 全面升级 `collect_local_lan_addrs()`：枚举本机全部物理网卡 IPv4（排除回环、`169.254/16`、`198.18/15` 代理 FakeIP 与自身网段），优先选出物理内网直连。
+   - 引入 `EndpointSelector` 适应度评分器（物理局域网 `+1000` > 公网 IPv6 `+700` > 公网 IPv4 `+500` > 覆盖网 `+200`，扣减真实 `VMP1` 测得 RTT 与丢包）。
+   - 已健康会话 60 秒内不再重复 `VMP1` 刷屏打洞，仅在候选路径明显更优（滞回阈值 `>= 150`）时平滑迁移，并联动 `WindowsExitRouteGuard::add_bypass_ip` 动态追加公网对端 `/32` 旁路。
+3. **本机竞争代理 TUN 前置检测 + 真实物理网关回退**
+   - Windows 下自动检测是否存在其他代理软件的 TUN 网卡（如 `198.18.0.0/15` 持有的 `/3~/5` 路由压过 VeilMesh `/1` 出口），用醒目大白话提示原因与处理方式，并回退扫描 `GetIpForwardTable` 找到真实物理默认网关，绝不把旁路路由加错到另一个代理 TUN 上。
+4. **全平台大白话 UI/UX 与功能闭环**
+   - **管理台 (`apps/panel-web`)**：新增顶部「3 步快速建网向导」，将 `canonical JSON` / `PKCS#8` / 密文信封默认折叠进「高级密码学与备份工具」，邀请码自动附带随机 32 字节真零知识 `nk`，高风险操作加白话确认弹窗。
+   - **客户端 (`apps/client-web`) + 后端 API**：新增真实 **`POST /api/client/exit`**（彻底消灭假按钮），新增邀请码粘贴即预览、竞争 TUN 大白话告警条、路径类型（局域网直连/公网直连/覆盖网/国内中继）与真实出口状态显示。
+   - **OpenWrt LuCI (`luci-app-veilmesh`)**：补齐 `mesh_cidr_v4`（默认 `10.196.0.0/16`）与 `reflector_ports`（默认 `3478,3479`）配置项，4 个页面全面大白话化，更新诚实分级状态徽章。
+   - **Windows 启动器 / VPS / 移动端**：`run.ps1` 支持 `-TunMode auto` / `-MeshCidrV4` / `-JoinUri` / `-ExitPeer` / `-ApplyExitRoutes` 并前置检测管理员权限与竞争 TUN；新增纯只读脱敏 `scripts/vps-doctor.sh`；Android 与 iOS 主界面全面中文化并诚实标注移动端数据面开发中。
+
+### 实测验证结果
+
+- **Rust 全仓测试（默认并发多线程）**：`106/106` 通过（1 个环境变量驱动的实网 VPS 探针默认 `ignored`）
+- **WSL2 非特权 `nobody` CI 模拟**：`core-tun` `16/16` 通过（与 GitHub `ubuntu-latest` 同构）
+- **前端与脚本回归**：管理台 `12/12`、客户端 `9/9`、WSL2 `test-nftables-openclash.sh` `PASS=22 FAIL=0`、LuCI 4 文件 `node --check` 0 错、`run.ps1` `PARSE_ERRORS=0`、`privacy-scan.ps1` `PRIVACY_HITS=0`
+- **真机与自闭环实测**：`iStoreOS 24.10.8` 升级 `v0.1.3` `.ipk` 零回归、境外 VPS `vps-doctor.sh` 零冲突、Windows 实测启发式选路不抖动 + 真实 `POST /api/client/exit` + 竞争 TUN 自动告警
+
+---
+
 ## v0.1.2（2026-12-28）—— 真机 iStoreOS 静态包部署、避开 Tailscale 撞段与 Windows 跨机加密握手打通
 
 这一版把代码真正推上了**物理 OpenWrt/iStoreOS 路由器（`24.10.8`）和 Windows 真实 Wintun 驱动**，不再只停留在虚拟机和单元测试里。

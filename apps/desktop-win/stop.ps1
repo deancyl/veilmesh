@@ -13,10 +13,41 @@ if ([string]::IsNullOrWhiteSpace($DataDir)) {
 }
 $PidFile = Join-Path $DataDir "daemon.pid"
 
+function Remove-StaleExitRoutes {
+    param(
+        [string]$TunName = "vm0",
+        [switch]$DryRun
+    )
+    $targets = @("0.0.0.0/1", "128.0.0.0/1")
+    if (Get-Command Get-NetRoute -ErrorAction SilentlyContinue) {
+        try {
+            $stale = @(Get-NetRoute -AddressFamily IPv4 -InterfaceAlias $TunName -ErrorAction SilentlyContinue |
+                Where-Object { $targets -contains $_.DestinationPrefix })
+            foreach ($r in $stale) {
+                if ($DryRun) {
+                    Write-Output "[dry-run] Would remove stale route $($r.DestinationPrefix) on $TunName."
+                } else {
+                    Remove-NetRoute -DestinationPrefix $r.DestinationPrefix -InterfaceAlias $TunName -Confirm:$false -ErrorAction SilentlyContinue
+                    Write-Output "Removed stale route $($r.DestinationPrefix) on $TunName."
+                }
+            }
+            return
+        } catch {
+            # Fall back to netsh if NetTCPIP cmdlet is unavailable or fails.
+        }
+    }
+    if (-not $DryRun) {
+        foreach ($prefix in $targets) {
+            & netsh interface ipv4 delete route $prefix $TunName store=active 2>$null | Out-Null
+        }
+    }
+}
+
 Push-Location $ScriptDir
 try {
     if (-not (Test-Path -LiteralPath $PidFile -PathType Leaf)) {
         Write-Output "No daemon PID file found at $PidFile. Nothing to stop."
+        Remove-StaleExitRoutes -TunName "vm0" -DryRun:$DryRun
         exit 0
     }
 
@@ -33,6 +64,7 @@ try {
         if (-not $DryRun) {
             Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
         }
+        Remove-StaleExitRoutes -TunName "vm0" -DryRun:$DryRun
         exit 0
     }
 
@@ -62,6 +94,7 @@ try {
             process_name = $proc.ProcessName
             action       = "would-stop"
         } | ConvertTo-Json -Depth 3
+        Remove-StaleExitRoutes -TunName "vm0" -DryRun:$DryRun
         exit 0
     }
 
@@ -70,6 +103,7 @@ try {
     while ((Get-Date) -lt $deadline) {
         if (-not (Get-Process -Id $daemonPid -ErrorAction SilentlyContinue)) {
             Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+            Remove-StaleExitRoutes -TunName "vm0"
             Write-Output "Stopped VeilMesh daemon (PID $daemonPid)."
             exit 0
         }

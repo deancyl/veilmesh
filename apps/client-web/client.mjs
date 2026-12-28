@@ -7,6 +7,9 @@ const HEX16_RE = /^[0-9a-fA-F]{16}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
 
+const DEFAULT_COMPETING_TUN_HINT =
+  "检测到本机正在运行其他代理软件的虚拟网卡（如 Clash / Mihomo / sing-box 的 198.18.0.1 FakeIP TUN），其更精细路由会覆盖 VeilMesh 出口路由。如需走家里路由器上网，请先暂时关闭其他代理软件的 TUN 模式。";
+
 /**
  * Validate a `veilmesh://join?...` URI format before submitting to POST /api/client/join.
  * Returns parsed summary fields on success; throws descriptive Chinese error on failure.
@@ -24,7 +27,7 @@ export function validateJoinUri(rawUri) {
     throw new Error("邀请链接缺少查询参数");
   }
 
-  const allowed = new Set([...REQUIRED_JOIN_PARAMS, "name"]);
+  const allowed = new Set([...REQUIRED_JOIN_PARAMS, "name", "spk", "sni", "nk"]);
   const params = {};
   for (const part of query.split("&")) {
     if (!part) throw new Error("邀请链接包含空参数");
@@ -49,6 +52,19 @@ export function validateJoinUri(rawUri) {
   if (!HEX16_RE.test(params.sid)) throw new Error("参数 sid 必须是 16 位十六进制");
   if (!HEX128_RE.test(params.sig)) throw new Error("参数 sig 必须是 128 位十六进制");
   if (!/^\d+$/.test(params.exp)) throw new Error("参数 exp 必须是非负整数");
+  if (params.spk !== undefined && !HEX64_RE.test(params.spk)) {
+    throw new Error("参数 spk 必须是 64 位十六进制");
+  }
+  if (params.nk !== undefined && !HEX64_RE.test(params.nk)) {
+    throw new Error("参数 nk 必须是 64 位十六进制");
+  }
+  let sni = null;
+  if (params.sni !== undefined) {
+    sni = decodeURIComponent(params.sni);
+    if (!sni || /[\s\u0000-\u001f\u007f]/.test(sni)) {
+      throw new Error("参数 sni 必须是非空且不含空白/控制字符的域名");
+    }
+  }
 
   return {
     uri: trimmed,
@@ -58,7 +74,98 @@ export function validateJoinUri(rawUri) {
     short_id: params.sid.toLowerCase(),
     expiry_sec: Number(params.exp),
     network_name: params.name ? decodeURIComponent(params.name) : null,
+    server_pubkey: params.spk ? params.spk.toLowerCase() : null,
+    sni,
+    network_key: params.nk ? params.nk.toLowerCase() : null,
   };
+}
+
+/**
+ * Format a parsed invite URI into human-friendly plain-Chinese preview details
+ * shown to the user immediately after pasting before clicking Join.
+ */
+export function formatInvitePreview(parsed, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("邀请链接预览输入无效");
+  }
+  const shortNetId =
+    typeof parsed.network_id === "string" && parsed.network_id.length >= 8
+      ? `${parsed.network_id.slice(0, 8)}…`
+      : "未知";
+  const networkName =
+    typeof parsed.network_name === "string" && parsed.network_name.trim()
+      ? parsed.network_name.trim()
+      : `未命名网络 (${shortNetId})`;
+  const rendezvousAddr =
+    typeof parsed.rendezvous_addr === "string" && parsed.rendezvous_addr.trim()
+      ? parsed.rendezvous_addr.trim()
+      : "未指定";
+  const disguiseDomain =
+    typeof parsed.sni === "string" && parsed.sni.trim()
+      ? parsed.sni.trim()
+      : "未指定（将使用默认伪装）";
+  const hasZeroKnowledgeKey = Boolean(parsed.network_key);
+  const zeroKnowledgeLabel = hasZeroKnowledgeKey
+    ? "已包含真零知识密钥 (nk) · 打洞服务器不可见内网信息"
+    : "未包含独立 nk 密钥（将使用兼容派生密钥）";
+  const hasServerPubkey = Boolean(parsed.server_pubkey);
+  const serverAuthLabel = hasServerPubkey
+    ? "已绑定服务器公钥 (spk) · 防中间人伪冒"
+    : "未绑定服务器公钥 (spk)";
+
+  let isExpired = false;
+  let expiryLabel = "永不过期";
+  if (typeof parsed.expiry_sec === "number" && Number.isFinite(parsed.expiry_sec) && parsed.expiry_sec > 0) {
+    isExpired = nowSec > parsed.expiry_sec;
+    const formatted = new Date(parsed.expiry_sec * 1000).toLocaleString("zh-CN", { hour12: false });
+    expiryLabel = isExpired ? `已过期（${formatted}）` : `${formatted} 前有效`;
+  }
+
+  const summaryText =
+    `网络名称：${networkName}｜打洞 VPS：${rendezvousAddr}｜伪装域名：${disguiseDomain}｜零知识密钥：${
+      hasZeroKnowledgeKey ? "已启用 (含 nk)" : "未启用"
+    }｜有效期：${expiryLabel}`;
+
+  return {
+    networkName,
+    rendezvousAddr,
+    disguiseDomain,
+    hasZeroKnowledgeKey,
+    zeroKnowledgeLabel,
+    hasServerPubkey,
+    serverAuthLabel,
+    expiryLabel,
+    isExpired,
+    summaryText,
+  };
+}
+
+export function mapPathTierLabel(pathTier, relayHops = 0) {
+  if (typeof relayHops === "number" && relayHops > 0) {
+    return "国内中继";
+  }
+  const normalized = typeof pathTier === "string" ? pathTier.trim().toLowerCase() : "";
+  if (!normalized) return null;
+  if (normalized === "lanphysical" || normalized === "lan_physical" || normalized === "lan") {
+    return "局域网直连";
+  }
+  if (
+    normalized === "directipv6" ||
+    normalized === "direct_ipv6" ||
+    normalized === "directpublicipv4" ||
+    normalized === "direct_public_ipv4" ||
+    normalized === "public_direct" ||
+    normalized === "direct"
+  ) {
+    return "公网直连";
+  }
+  if (normalized === "overlaycgnat" || normalized === "overlay_cgnat" || normalized === "overlay") {
+    return "覆盖网";
+  }
+  if (normalized === "relay" || normalized === "domestic_relay") {
+    return "国内中继";
+  }
+  return null;
 }
 
 export function formatBytes(bytes) {
@@ -73,30 +180,39 @@ export function normalizeClientStatus(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const peers = Array.isArray(src.peers) ? src.peers : [];
   const activePeer = peers.find((p) => p?.online) ?? peers[0] ?? null;
+  const activePeerEndpoints = Array.isArray(src.active_peer_endpoints) ? src.active_peer_endpoints : [];
+  const primaryEndpoint = activePeerEndpoints[0] ?? null;
 
   const ipv4 = src.virtual_ipv4 || src.ipv4 || activePeer?.virtual_ipv4 || activePeer?.ipv4 || "—";
   const ipv6 = src.virtual_ipv6 || src.ipv6 || activePeer?.virtual_ipv6 || activePeer?.ipv6 || "—";
+  const meshCidrV4 = typeof src.mesh_cidr_v4 === "string" && src.mesh_cidr_v4 ? src.mesh_cidr_v4 : "10.196.0.0/16";
   const tun_mode = typeof src.tun_mode === "string" ? src.tun_mode : "api-only";
   const tun_active = Boolean(src.tun_active);
 
   const rttMs =
     typeof src.rtt_ms === "number"
       ? src.rtt_ms
-      : typeof activePeer?.rtt_ms === "number"
-        ? activePeer.rtt_ms
-        : null;
+      : typeof primaryEndpoint?.rtt_ms === "number"
+        ? primaryEndpoint.rtt_ms
+        : typeof src.rtt_ewma_ms === "number" && src.rtt_ewma_ms > 0
+          ? src.rtt_ewma_ms
+          : typeof activePeer?.rtt_ms === "number"
+            ? activePeer.rtt_ms
+            : null;
   const relayHops =
     typeof src.relay_hops === "number"
       ? src.relay_hops
       : typeof activePeer?.relay_hops === "number"
         ? activePeer.relay_hops
-        : 0;
+        : typeof activePeer?.hops === "number"
+          ? activePeer.hops
+          : 0;
   const txBytes = typeof src.tx_bytes === "number" ? src.tx_bytes : null;
   const rxBytes = typeof src.rx_bytes === "number" ? src.rx_bytes : null;
 
   let linkType = "unknown";
   let linkLabel = "待探测";
-  if (rttMs !== null || activePeer) {
+  if (rttMs !== null || activePeer || primaryEndpoint) {
     if (relayHops > 0) {
       linkType = "relay";
       linkLabel = `国内中继 (${relayHops} 跳)`;
@@ -106,9 +222,39 @@ export function normalizeClientStatus(raw) {
     }
   }
 
+  const mappedTier = mapPathTierLabel(primaryEndpoint?.path_tier || src.path_tier, relayHops);
+  const pathTierLabel =
+    mappedTier || (linkType === "relay" ? "国内中继" : linkType === "p2p" ? "公网直连" : "待探测");
+
+  const defaultExitNode =
+    typeof src.default_exit_node === "string" && HEX64_RE.test(src.default_exit_node)
+      ? src.default_exit_node.toLowerCase()
+      : null;
+  const exitRoutesActive = Boolean(src.exit_routes_active);
+  const exitPeerObj = defaultExitNode
+    ? peers.find((p) => typeof p?.node_id === "string" && p.node_id.toLowerCase() === defaultExitNode)
+    : null;
+  const exitPeerName = exitPeerObj?.name || (defaultExitNode ? `${defaultExitNode.slice(0, 8)}…` : null);
+  const egressMode = defaultExitNode || exitRoutesActive ? "exit" : "direct";
+  const egressModeLabel =
+    egressMode === "exit"
+      ? `全流量走指定出口${exitPeerName ? `（${exitPeerName}）` : ""}`
+      : "仅设备互通（上网直连）";
+
+  const competingTunDetected = Boolean(src.competing_tun_detected);
+  const competingTunHint =
+    typeof src.competing_tun_hint === "string" && src.competing_tun_hint.trim()
+      ? src.competing_tun_hint.trim()
+      : competingTunDetected
+        ? DEFAULT_COMPETING_TUN_HINT
+        : null;
+  const rendezvousConnected =
+    typeof src.rendezvous_connected === "boolean" ? src.rendezvous_connected : null;
+
   return {
     ipv4,
     ipv6,
+    meshCidrV4,
     tun_mode,
     tun_active,
     rttMs,
@@ -117,14 +263,23 @@ export function normalizeClientStatus(raw) {
     rxBytes,
     linkType,
     linkLabel,
+    pathTierLabel,
+    defaultExitNode,
+    exitRoutesActive,
+    egressMode,
+    egressModeLabel,
+    competingTunDetected,
+    competingTunHint,
+    rendezvousConnected,
+    activePeerEndpoints,
     peers,
   };
 }
 
 export function buildExitOptions(nodes = [], defaultExitId = null) {
   const options = [
-    { value: "direct", label: "直连（不走出口节点）" },
-    { value: "openwrt_home", label: "OpenWrt 家庭出口（默认）" },
+    { value: "direct", label: "直连（仅设备互通，不走出口节点）" },
+    { value: "openwrt_home", label: "家里路由器出口（默认推荐）" },
   ];
   const seen = new Set(["direct", "openwrt_home"]);
   for (const node of Array.isArray(nodes) ? nodes : []) {
@@ -141,9 +296,71 @@ export function buildExitOptions(nodes = [], defaultExitId = null) {
   return options;
 }
 
+/**
+ * Resolve UI exit selection into the exact JSON payload expected by POST /api/client/exit:
+ * `{ exit_node_id: string | null, apply_system_routes: boolean }`.
+ */
+export function buildClientExitPayload(
+  selectedExit,
+  { defaultExitNodeId = null, peers = [], applySystemRoutes = true } = {}
+) {
+  const val = typeof selectedExit === "string" ? selectedExit.trim() : "";
+  if (!val || val === "direct") {
+    return {
+      exit_node_id: null,
+      apply_system_routes: false,
+    };
+  }
+
+  if (val === "openwrt_home") {
+    let resolved =
+      typeof defaultExitNodeId === "string" && HEX64_RE.test(defaultExitNodeId)
+        ? defaultExitNodeId.toLowerCase()
+        : null;
+    if (!resolved && Array.isArray(peers)) {
+      const candidate =
+        peers.find((p) => Array.isArray(p?.roles) && p.roles.includes("exit_node") && HEX64_RE.test(p?.node_id || "")) ||
+        peers.find((p) => typeof p?.name === "string" && /openwrt/i.test(p.name) && HEX64_RE.test(p?.node_id || "")) ||
+        peers.find((p) => p?.online && HEX64_RE.test(p?.node_id || "")) ||
+        peers.find((p) => HEX64_RE.test(p?.node_id || ""));
+      if (candidate) {
+        resolved = candidate.node_id.toLowerCase();
+      }
+    }
+    if (!resolved) {
+      throw new Error("暂未发现可用的家里路由器出口节点，请先加入网络或在下拉框中选择具体节点");
+    }
+    return {
+      exit_node_id: resolved,
+      apply_system_routes: Boolean(applySystemRoutes),
+    };
+  }
+
+  if (!HEX64_RE.test(val)) {
+    throw new Error(`出口节点 ID 格式无效（需为 64 位十六进制）：${val}`);
+  }
+  return {
+    exit_node_id: val.toLowerCase(),
+    apply_system_routes: Boolean(applySystemRoutes),
+  };
+}
+
+/**
+ * Send a real `POST /api/client/exit` request with `{ exit_node_id, apply_system_routes }`.
+ */
+export async function applyClientExit(fetchJsonFn, selectedExit, options = {}) {
+  const payload = buildClientExitPayload(selectedExit, options);
+  const response = await fetchJsonFn("/api/client/exit", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+  return { payload, response };
+}
+
 export function createDemoClientStatus() {
   return normalizeClientStatus({
-    virtual_ipv4: "100.64.0.12",
+    mesh_cidr_v4: "10.196.0.0/16",
+    virtual_ipv4: "10.196.0.12",
     virtual_ipv6: "fd01:2345:6789::c",
     tun_mode: "mock",
     tun_active: false,
@@ -151,11 +368,25 @@ export function createDemoClientStatus() {
     relay_hops: 0,
     tx_bytes: 1843200,
     rx_bytes: 5242880,
+    default_exit_node: null,
+    exit_routes_active: false,
+    competing_tun_detected: false,
+    competing_tun_hint: null,
+    active_peer_endpoints: [
+      {
+        node_id: "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233",
+        endpoint: "192.168.2.1:51820",
+        path_tier: "LanPhysical",
+        fitness_score: 972,
+        rtt_ms: 14,
+      },
+    ],
     peers: [
       {
         node_id: "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233",
         name: "openwrt-home",
-        ipv4: "100.64.0.1",
+        roles: ["exit_node"],
+        ipv4: "10.196.0.1",
         ipv6: "fd01:2345:6789::1",
         rtt_ms: 14,
         relay_hops: 0,
@@ -174,7 +405,7 @@ function bootstrapClientUi() {
   const state = {
     connected: false,
     status: createDemoClientStatus(),
-    selectedExit: "openwrt_home",
+    selectedExit: "direct",
   };
 
   function showBanner(text, variant = "info") {
@@ -203,16 +434,108 @@ function bootstrapClientUi() {
     box.className = `notice-banner ${variant}`;
   }
 
+  function renderInvitePreview(rawUri) {
+    const card = el("invitePreviewCard");
+    if (!card) return;
+    const trimmed = String(rawUri || "").trim();
+    if (!trimmed) {
+      card.hidden = true;
+      card.textContent = "";
+      return;
+    }
+
+    card.hidden = false;
+    card.textContent = "";
+
+    let parsed;
+    try {
+      parsed = validateJoinUri(trimmed);
+    } catch (err) {
+      card.className = "preview-card preview-warn";
+      const title = document.createElement("div");
+      title.className = "preview-title";
+      title.textContent = "邀请链接格式尚未完整或有误";
+      const detail = document.createElement("div");
+      detail.className = "preview-sub";
+      detail.textContent = err.message;
+      card.appendChild(title);
+      card.appendChild(detail);
+      return;
+    }
+
+    const info = formatInvitePreview(parsed);
+    card.className = info.isExpired ? "preview-card preview-danger" : "preview-card preview-ok";
+
+    const head = document.createElement("div");
+    head.className = "preview-head";
+    const title = document.createElement("span");
+    title.className = "preview-title";
+    title.textContent = "入网邀请预览（确认信息无误后再点击加入）";
+    const zkBadge = document.createElement("span");
+    zkBadge.className = info.hasZeroKnowledgeKey ? "badge badge-ok" : "badge badge-warn";
+    zkBadge.textContent = info.hasZeroKnowledgeKey ? "真零知识 (含 nk)" : "未含 nk 密钥";
+    head.appendChild(title);
+    head.appendChild(zkBadge);
+    card.appendChild(head);
+
+    const rows = [
+      ["网络名称", info.networkName],
+      ["境外打洞 VPS", info.rendezvousAddr],
+      ["伪装域名 (sni)", info.disguiseDomain],
+      ["零知识加密 (nk)", info.zeroKnowledgeLabel],
+      ["邀请有效期", info.expiryLabel],
+    ];
+    const grid = document.createElement("dl");
+    grid.className = "preview-grid";
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt");
+      dt.textContent = k;
+      const dd = document.createElement("dd");
+      dd.textContent = v;
+      if (k === "邀请有效期" && info.isExpired) {
+        dd.className = "text-danger";
+      }
+      grid.appendChild(dt);
+      grid.appendChild(dd);
+    }
+    card.appendChild(grid);
+  }
+
+  function renderCompetingTunWarning(st) {
+    const banner = el("competingTunBanner");
+    if (!banner) return;
+    if (st.competingTunDetected) {
+      banner.hidden = false;
+      banner.className = "notice-banner warn";
+      banner.textContent = `⚠ 检测到冲突的本机代理虚拟网卡：${st.competingTunHint || DEFAULT_COMPETING_TUN_HINT}`;
+    } else {
+      banner.hidden = true;
+      banner.textContent = "";
+    }
+  }
+
   function renderStatus() {
     const st = state.status;
     const connBadge = el("connBadge");
-    connBadge.textContent = state.connected ? "已连接本地 Daemon" : "演示模式（无后端）";
-    connBadge.className = state.connected ? "badge badge-ok" : "badge badge-warn";
+    if (state.connected) {
+      connBadge.textContent = st.rendezvousConnected ? "已连接本地服务 · 打洞在线" : "已连接本地服务";
+      connBadge.className = "badge badge-ok";
+    } else {
+      connBadge.textContent = "演示模式（未连本地服务）";
+      connBadge.className = "badge badge-warn";
+    }
 
     const linkBadge = el("linkTypeBadge");
-    linkBadge.textContent = st.linkLabel;
+    linkBadge.textContent = st.pathTierLabel !== "待探测" ? st.pathTierLabel : st.linkLabel;
     linkBadge.className =
       st.linkType === "p2p" ? "badge badge-ok" : st.linkType === "relay" ? "badge badge-warn" : "badge badge-neutral";
+
+    if (el("valPathTier")) {
+      el("valPathTier").textContent = st.pathTierLabel;
+    }
+    if (el("valEgressMode")) {
+      el("valEgressMode").textContent = st.egressModeLabel;
+    }
 
     el("valIpv4").textContent = st.ipv4;
     el("valIpv6").textContent = st.ipv6;
@@ -221,8 +544,10 @@ function bootstrapClientUi() {
     el("valTx").textContent = formatBytes(st.txBytes);
     el("valRx").textContent = formatBytes(st.rxBytes);
 
+    renderCompetingTunWarning(st);
+
     const sel = el("selectExitNode");
-    const opts = buildExitOptions(st.peers, st.peers[0]?.node_id || null);
+    const opts = buildExitOptions(st.peers, st.defaultExitNode || st.peers[0]?.node_id || null);
     sel.textContent = "";
     for (const o of opts) {
       const optEl = document.createElement("option");
@@ -230,11 +555,34 @@ function bootstrapClientUi() {
       optEl.textContent = o.label;
       sel.appendChild(optEl);
     }
+
+    if (st.defaultExitNode && opts.some((o) => o.value === st.defaultExitNode)) {
+      state.selectedExit = st.defaultExitNode;
+    } else if (!st.defaultExitNode && state.connected && state.selectedExit !== "direct") {
+      state.selectedExit = "direct";
+    }
     if (opts.some((o) => o.value === state.selectedExit)) {
       sel.value = state.selectedExit;
     }
-    const activeOpt = opts.find((o) => o.value === sel.value);
-    el("exitCurrentBadge").textContent = activeOpt ? activeOpt.label.split("（")[0] : "直连";
+
+    const exitBadge = el("exitCurrentBadge");
+    exitBadge.textContent = st.egressMode === "exit" ? "全流量走指定出口" : "仅设备互通";
+    exitBadge.className = st.egressMode === "exit" ? "badge badge-ok" : "badge badge-info";
+
+    syncRouteCheckboxState();
+  }
+
+  function syncRouteCheckboxState() {
+    const sel = el("selectExitNode");
+    const chk = el("chkApplySystemRoutes");
+    if (!sel || !chk) return;
+    const isDirect = sel.value === "direct";
+    chk.disabled = isDirect;
+    if (isDirect) {
+      chk.checked = false;
+    } else if (!chk.dataset.userTouched) {
+      chk.checked = true;
+    }
   }
 
   async function fetchJson(url, options = {}, timeoutMs = 2800) {
@@ -278,17 +626,22 @@ function bootstrapClientUi() {
     } catch (err) {
       state.connected = false;
       state.status = createDemoClientStatus();
-      showBanner(`未检测到本地 VeilMesh daemon，当前显示演示状态。原因：${err.message}`, "warn");
+      showBanner(`未检测到本地 VeilMesh 服务，当前显示演示状态。原因：${err.message}`, "warn");
     }
     renderStatus();
   }
 
   el("btnRefreshStatus").addEventListener("click", refreshStatus);
 
+  el("inputJoinUri").addEventListener("input", (evt) => {
+    renderInvitePreview(evt.target.value);
+  });
+
   el("btnJoinClear").addEventListener("click", () => {
     el("inputJoinUri").value = "";
-    el("joinStatusBadge").textContent = "未提交";
+    el("joinStatusBadge").textContent = "未入网";
     el("joinStatusBadge").className = "badge badge-neutral";
+    renderInvitePreview("");
     showJoinFeedback("");
   });
 
@@ -304,6 +657,7 @@ function bootstrapClientUi() {
       showJoinFeedback(`本地校验未通过：${err.message}`, "danger");
       return;
     }
+    renderInvitePreview(raw);
 
     try {
       const resp = await fetchJson("/api/client/join", {
@@ -313,23 +667,89 @@ function bootstrapClientUi() {
       badge.textContent = "已入网";
       badge.className = "badge badge-ok";
       const netLabel = resp?.network_name || parsed.network_name || parsed.network_id.slice(0, 10);
-      showJoinFeedback(`已成功加入网络：${netLabel}（rdv=${resp?.rendezvous_addr || parsed.rendezvous_addr}）`, "ok");
+      showJoinFeedback(`已成功加入网络：${netLabel}（打洞服务器：${resp?.rendezvous_addr || parsed.rendezvous_addr}）`, "ok");
       await refreshStatus();
     } catch (err) {
-      badge.textContent = state.connected ? "入网失败" : "待连接 Daemon";
+      badge.textContent = state.connected ? "入网失败" : "待连接本地服务";
       badge.className = "badge badge-warn";
       showJoinFeedback(`提交 POST /api/client/join 失败：${err.message}`, "warn");
     }
   });
 
-  el("btnApplyExit").addEventListener("click", () => {
+  el("selectExitNode").addEventListener("change", () => {
+    syncRouteCheckboxState();
+  });
+
+  el("chkApplySystemRoutes")?.addEventListener("change", (evt) => {
+    evt.target.dataset.userTouched = "1";
+  });
+
+  el("btnApplyExit").addEventListener("click", async () => {
     const sel = el("selectExitNode");
-    state.selectedExit = sel.value;
-    const label = sel.options[sel.selectedIndex]?.textContent || sel.value;
-    el("exitCurrentBadge").textContent = label.split("（")[0];
-    el("exitHint").textContent = state.connected
-      ? `已切换本机偏好为「${label}」（全局策略请前往管理控制台签名发布）`
-      : `演示模式已切换预览为「${label}」`;
+    const chk = el("chkApplySystemRoutes");
+    const hint = el("exitHint");
+    const selectedValue = sel.value;
+    const label = sel.options[sel.selectedIndex]?.textContent || selectedValue;
+    const applyRoutes = chk ? chk.checked : selectedValue !== "direct";
+
+    let previewPayload;
+    try {
+      previewPayload = buildClientExitPayload(selectedValue, {
+        defaultExitNodeId: state.status.defaultExitNode,
+        peers: state.status.peers,
+        applySystemRoutes: applyRoutes,
+      });
+    } catch (err) {
+      hint.textContent = err.message;
+      showBanner(err.message, "warn");
+      return;
+    }
+
+    if (previewPayload.exit_node_id !== null && typeof window.confirm === "function") {
+      const ok = window.confirm(
+        `确定要切换上网出口为「${label}」吗？\n\n` +
+          `将发生的变化：${
+            previewPayload.apply_system_routes
+              ? "本机全部上网流量将通过加密隧道转发到该出口节点（并安装系统出口路由）。"
+              : "已记录出口偏好，暂不接管系统默认路由。"
+          }\n` +
+          `如何恢复：恢复直连或退出客户端会自动还原网络。`
+      );
+      if (!ok) {
+        hint.textContent = "已取消切换出口";
+        return;
+      }
+    }
+
+    const btn = el("btnApplyExit");
+    btn.disabled = true;
+    hint.textContent = "正在提交出口设置到本机服务…";
+    try {
+      const { payload, response } = await applyClientExit(fetchJson, selectedValue, {
+        defaultExitNodeId: state.status.defaultExitNode,
+        peers: state.status.peers,
+        applySystemRoutes: applyRoutes,
+      });
+      state.selectedExit = payload.exit_node_id || "direct";
+      const msg =
+        response?.message ||
+        (payload.exit_node_id
+          ? `已切换出口至「${label}」${response?.routes_applied ? "（系统路由已生效）" : ""}`
+          : "已恢复直连（仅设备互通），原有网络路由已还原");
+      hint.textContent = msg;
+      if (response?.competing_tun_detected) {
+        showBanner(
+          `出口已切换，但检测到其他代理虚拟网卡冲突：${response.competing_tun_hint || DEFAULT_COMPETING_TUN_HINT}`,
+          "warn"
+        );
+      }
+      await refreshStatus();
+    } catch (err) {
+      hint.textContent = `切换出口失败：${err.message}`;
+      showBanner(`调用 POST /api/client/exit 失败：${err.message}`, "warn");
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   refreshStatus();

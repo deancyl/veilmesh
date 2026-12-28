@@ -11,7 +11,7 @@ struct VeilMeshApp: App {
 }
 
 struct ContentView: View {
-    @State private var statusText: String = "Disconnected"
+    @State private var statusText: String = "未连接"
     @State private var joinUri: String = ""
     @State private var exitNodeHex: String = ""
     @State private var fullExitEnabled: Bool = false
@@ -22,13 +22,22 @@ struct ContentView: View {
                 .font(.largeTitle)
                 .fontWeight(.semibold)
 
+            Text("移动端实验版（底层数据面引擎接入中）")
+                .font(.footnote)
+                .fontWeight(.medium)
+                .foregroundColor(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(Color.orange.opacity(0.12))
+                .cornerRadius(8)
+
             VStack(alignment: .leading, spacing: 6) {
-                Text("Status: \(statusText)")
+                Text("当前状态：\(statusText)")
                     .font(.headline)
-                Text("Mode: \(fullExitEnabled ? "Full Exit (0.0.0.0/0 & ::/0 + DNS)" : "Mesh Split Tunnel")")
+                Text("当前模式：\(fullExitEnabled ? "全局出口模式（所有上网流量走家里路由器）" : "内网分流模式（仅访问家里内网，其他正常上网）")")
                     .font(.caption)
                     .foregroundColor(.secondary)
-                Text("Memory Target: <20 MiB RSS (iOS Jetsam limit: 50 MiB)")
+                Text("内存预算目标：<20 MiB 常驻内存（iOS 扩展上限 50 MiB）")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -37,43 +46,66 @@ struct ContentView: View {
             .background(Color(.secondarySystemBackground))
             .cornerRadius(10)
 
-            TextField("Join URI (veilmesh://join?...)", text: $joinUri)
-                .textFieldStyle(.roundedBorder)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("入网邀请码（从管理面板复制粘贴 veilmesh://join?...）")
+                    .font(.subheadline)
+                    .fontWeight(.medium)
+                TextField("入网邀请码（从管理面板复制粘贴 veilmesh://join?...）", text: $joinUri)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
 
-            TextField("Optional Exit Node ID (64-char hex)", text: $exitNodeHex)
-                .textFieldStyle(.roundedBorder)
-                .autocapitalization(.none)
-                .disableAutocorrection(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("所有上网流量走家里路由器（出口模式）", isOn: $fullExitEnabled)
+                Text("开启后，手机全部上网流量将经家里的 OpenWrt 路由器转发出去；关闭后立即恢复正常本地上网，仅访问家里内网设备。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
 
-            Toggle("Route all traffic via exit node", isOn: $fullExitEnabled)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("高级可选：手动指定出口节点 ID（留空则自动跟随管理员设置）")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                TextField("高级可选：手动指定出口节点 ID（留空则自动跟随管理员设置）", text: $exitNodeHex)
+                    .textFieldStyle(.roundedBorder)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+            }
 
             HStack(spacing: 12) {
-                Button("Connect") {
+                Button("一键连接") {
                     connectTunnel()
                 }
                 .buttonStyle(.borderedProminent)
 
-                Button("Disconnect") {
+                Button("断开连接") {
                     disconnectTunnel()
+                }
+                .buttonStyle(.bordered)
+
+                Button("刷新状态") {
+                    refreshStatus()
                 }
                 .buttonStyle(.bordered)
             }
         }
         .padding(24)
+        .onAppear {
+            refreshStatus()
+        }
     }
 
     private func connectTunnel() {
         let trimmedJoin = joinUri.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedJoin.isEmpty && !trimmedJoin.hasPrefix("veilmesh://join?") {
-            statusText = "Invalid join URI (expected veilmesh://join?...)"
+            statusText = "邀请码格式无效（请粘贴以 veilmesh://join? 开头的邀请码）"
             return
         }
 
         NETunnelProviderManager.loadAllFromPreferences { managers, error in
             if let error = error {
-                statusText = "Error: \(error.localizedDescription)"
+                statusText = "读取系统 VPN 配置失败：\(error.localizedDescription)"
                 return
             }
             let manager = managers?.first ?? NETunnelProviderManager()
@@ -99,14 +131,14 @@ struct ContentView: View {
 
             manager.saveToPreferences { saveError in
                 if let saveError = saveError {
-                    statusText = "Save failed: \(saveError.localizedDescription)"
+                    statusText = "保存 VPN 配置失败：\(saveError.localizedDescription)"
                     return
                 }
                 do {
                     try manager.connection.startVPNTunnel()
-                    statusText = "Connecting..."
+                    statusText = "正在连接..."
                 } catch {
-                    statusText = "Start failed: \(error.localizedDescription)"
+                    statusText = "启动隧道失败：\(error.localizedDescription)"
                 }
             }
         }
@@ -115,7 +147,34 @@ struct ContentView: View {
     private func disconnectTunnel() {
         NETunnelProviderManager.loadAllFromPreferences { managers, _ in
             managers?.first?.connection.stopVPNTunnel()
-            statusText = "Disconnected"
+            statusText = "已断开连接"
+        }
+    }
+
+    private func refreshStatus() {
+        NETunnelProviderManager.loadAllFromPreferences { managers, error in
+            if let error = error {
+                statusText = "读取状态失败：\(error.localizedDescription)"
+                return
+            }
+            guard let status = managers?.first?.connection.status else {
+                statusText = "未连接"
+                return
+            }
+            switch status {
+            case .connected:
+                statusText = "已连接"
+            case .connecting:
+                statusText = "正在连接..."
+            case .reasserting:
+                statusText = "正在重连..."
+            case .disconnecting:
+                statusText = "正在断开..."
+            case .disconnected, .invalid:
+                statusText = "未连接"
+            @unknown default:
+                statusText = "未连接"
+            }
         }
     }
 }

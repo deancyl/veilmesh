@@ -4,6 +4,7 @@ use crate::keys::{decode_hex32, hex32, hex64, verify_ed25519, NetworkId, RootKey
 use crate::IdentityError;
 
 const INVITE_DOMAIN: &[u8] = b"veilmesh-invite-v1";
+const RDV_BUCKET_DOMAIN: &[u8] = b"veilmesh-rdv-bucket-v1";
 const URI_PREFIX: &str = "veilmesh://join?";
 
 /// Signed 30-second join invitation URI payload for onboarding a new VeilMesh node.
@@ -17,6 +18,12 @@ pub struct InviteUri {
     pub short_id: [u8; 8],
     pub expiry_sec: u64,
     pub network_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
+    pub server_pubkey: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "opt_hex32")]
+    pub network_key: Option<[u8; 32]>,
     #[serde(with = "hex64")]
     pub signature: [u8; 64],
 }
@@ -27,7 +34,7 @@ impl InviteUri {
     /// Canonical encoding uses RFC 3986 percent-encoding on free-form string fields separated
     /// by `\n`, ensuring zero delimiter ambiguity and byte-for-byte parity with panel-web.
     pub fn signing_digest(&self) -> [u8; 32] {
-        let canonical = format!(
+        let mut canonical = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
             self.network_id.to_hex(),
             hex::encode(self.root_pubkey),
@@ -39,6 +46,20 @@ impl InviteUri {
                 .map(percent_encode_rfc3986)
                 .unwrap_or_default(),
         );
+        if self.server_pubkey.is_some() || self.sni.is_some() || self.network_key.is_some() {
+            if let Some(spk) = self.server_pubkey {
+                canonical.push_str("\nspk=");
+                canonical.push_str(&hex::encode(spk));
+            }
+            if let Some(sni) = self.sni.as_deref() {
+                canonical.push_str("\nsni=");
+                canonical.push_str(&percent_encode_rfc3986(sni));
+            }
+            if let Some(nk) = self.network_key {
+                canonical.push_str("\nnk=");
+                canonical.push_str(&hex::encode(nk));
+            }
+        }
         let mut hasher = blake3::Hasher::new();
         hasher.update(INVITE_DOMAIN);
         hasher.update(canonical.as_bytes());
@@ -78,6 +99,20 @@ impl InviteUri {
                 uri.push_str(&percent_encode_rfc3986(name));
             }
         }
+        if let Some(spk) = self.server_pubkey {
+            uri.push_str("&spk=");
+            uri.push_str(&hex::encode(spk));
+        }
+        if let Some(sni) = self.sni.as_deref() {
+            if !sni.is_empty() {
+                uri.push_str("&sni=");
+                uri.push_str(&percent_encode_rfc3986(sni));
+            }
+        }
+        if let Some(nk) = self.network_key {
+            uri.push_str("&nk=");
+            uri.push_str(&hex::encode(nk));
+        }
         uri.push_str("&sig=");
         uri.push_str(&hex::encode(self.signature));
         uri
@@ -102,6 +137,9 @@ impl InviteUri {
         let mut sid: Option<String> = None;
         let mut exp: Option<String> = None;
         let mut name: Option<String> = None;
+        let mut spk: Option<String> = None;
+        let mut sni: Option<String> = None;
+        let mut nk: Option<String> = None;
         let mut sig: Option<String> = None;
 
         for pair in query.split('&') {
@@ -118,6 +156,9 @@ impl InviteUri {
                 "sid" => &mut sid,
                 "exp" => &mut exp,
                 "name" => &mut name,
+                "spk" => &mut spk,
+                "sni" => &mut sni,
+                "nk" => &mut nk,
                 "sig" => &mut sig,
                 other => {
                     return Err(IdentityError::InvalidInviteUri(format!(
@@ -169,6 +210,21 @@ impl InviteUri {
             }
             None => None,
         };
+        let server_pubkey = match spk {
+            Some(raw) => Some(decode_hex32(&raw)?),
+            None => None,
+        };
+        let sni = match sni {
+            Some(raw) => {
+                let decoded = percent_decode(&raw)?;
+                Some(validate_sni(&decoded)?)
+            }
+            None => None,
+        };
+        let network_key = match nk {
+            Some(raw) => Some(decode_hex32(&raw)?),
+            None => None,
+        };
         let signature = decode_hex64(
             sig.as_deref()
                 .ok_or_else(|| IdentityError::InvalidInviteUri("missing 'sig'".into()))?,
@@ -181,18 +237,55 @@ impl InviteUri {
             short_id,
             expiry_sec,
             network_name,
+            server_pubkey,
+            sni,
+            network_key,
             signature,
         })
     }
 }
 
-/// Sign a new [`InviteUri`] with the network's Ed25519 root keypair.
+/// Derive the rendezvous bucket ID for a network using
+/// `BLAKE3("veilmesh-rdv-bucket-v1" || network_id.as_bytes())`.
+pub fn network_bucket_id(network_id: &NetworkId) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RDV_BUCKET_DOMAIN);
+    hasher.update(network_id.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Sign a new [`InviteUri`] with the network's Ed25519 root keypair (v1 format).
 pub fn sign_invite(
     root: &RootKeyPair,
     rendezvous_addr: impl Into<String>,
     short_id: [u8; 8],
     expiry_sec: u64,
     network_name: Option<String>,
+) -> Result<InviteUri, IdentityError> {
+    sign_invite_with_stealth(
+        root,
+        rendezvous_addr,
+        short_id,
+        expiry_sec,
+        network_name,
+        None,
+        None,
+        None,
+    )
+}
+
+/// Sign a new [`InviteUri`] with optional stealth (`server_pubkey`, `sni`) and
+/// zero-knowledge E2EE (`network_key`) parameters.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_invite_with_stealth(
+    root: &RootKeyPair,
+    rendezvous_addr: impl Into<String>,
+    short_id: [u8; 8],
+    expiry_sec: u64,
+    network_name: Option<String>,
+    server_pubkey: Option<[u8; 32]>,
+    sni: Option<String>,
+    network_key: Option<[u8; 32]>,
 ) -> Result<InviteUri, IdentityError> {
     let rendezvous_addr = rendezvous_addr.into();
     if rendezvous_addr.trim().is_empty() {
@@ -201,6 +294,10 @@ pub fn sign_invite(
         ));
     }
     let normalized_name = network_name.filter(|s| !s.is_empty());
+    let normalized_sni = match sni {
+        Some(raw) => Some(validate_sni(&raw)?),
+        None => None,
+    };
     let mut invite = InviteUri {
         network_id: root.network_id(),
         root_pubkey: root.public_key(),
@@ -208,11 +305,23 @@ pub fn sign_invite(
         short_id,
         expiry_sec,
         network_name: normalized_name,
+        server_pubkey,
+        sni: normalized_sni,
+        network_key,
         signature: [0u8; 64],
     };
     let digest = invite.signing_digest();
     invite.signature = root.sign(&digest);
     Ok(invite)
+}
+
+fn validate_sni(input: &str) -> Result<String, IdentityError> {
+    if input.is_empty() || input.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(IdentityError::InvalidInviteUri(
+            "'sni' must be non-empty and contain no whitespace or control characters".into(),
+        ));
+    }
+    Ok(input.to_string())
 }
 
 fn percent_encode_rfc3986(input: &str) -> String {
@@ -305,6 +414,37 @@ mod hex8 {
         decoded
             .try_into()
             .map_err(|_| serde::de::Error::custom("expected 8-byte hex string"))
+    }
+}
+
+mod opt_hex32 {
+    use serde::{self, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S>(value: &Option<[u8; 32]>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(bytes) => serializer.serialize_some(&hex::encode(bytes)),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<[u8; 32]>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        match opt {
+            Some(s) => {
+                let decoded = hex::decode(&s).map_err(serde::de::Error::custom)?;
+                let arr: [u8; 32] = decoded
+                    .try_into()
+                    .map_err(|_| serde::de::Error::custom("expected 32-byte hex string"))?;
+                Ok(Some(arr))
+            }
+            None => Ok(None),
+        }
     }
 }
 
@@ -429,5 +569,112 @@ mod tests {
         assert!(InviteUri::from_uri("veilmesh://join?net=abcd").is_err());
         assert!(InviteUri::from_uri("veilmesh://join?net=aa&net=bb").is_err());
         assert!(InviteUri::from_uri("veilmesh://join?net=aa&unknown=1").is_err());
+    }
+
+    #[test]
+    fn v1_invite_signing_digest_is_byte_compatible() {
+        let root = RootKeyPair::generate();
+        let sid = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let invite = sign_invite(&root, "rdv.example.com:8443", sid, 1_800_000_000, Some("lab".into()))
+            .expect("sign v1 invite");
+
+        let expected_canonical = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}",
+            invite.network_id.to_hex(),
+            hex::encode(invite.root_pubkey),
+            percent_encode_rfc3986("rdv.example.com:8443"),
+            hex::encode(sid),
+            1_800_000_000u64,
+            "lab",
+        );
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(INVITE_DOMAIN);
+        hasher.update(expected_canonical.as_bytes());
+        assert_eq!(invite.signing_digest(), *hasher.finalize().as_bytes());
+
+        let uri = invite.to_uri();
+        assert!(!uri.contains("&spk="));
+        assert!(!uri.contains("&sni="));
+        assert!(!uri.contains("&nk="));
+    }
+
+    #[test]
+    fn stealth_and_network_key_invite_roundtrip_and_tamper_rejection() {
+        let root = RootKeyPair::generate();
+        let sid = [0xde, 0xad, 0xbe, 0xef, 0x00, 0x11, 0x22, 0x33];
+        let spk = [0x42u8; 32];
+        let nk = [0x99u8; 32];
+
+        let invite = sign_invite_with_stealth(
+            &root,
+            "rdv.example.com:443",
+            sid,
+            1_900_000_000,
+            Some("stealth-net".into()),
+            Some(spk),
+            Some("www.microsoft.com".into()),
+            Some(nk),
+        )
+        .expect("sign stealth invite");
+
+        let uri = invite.to_uri();
+        assert!(uri.contains(&format!("&spk={}", hex::encode(spk))));
+        assert!(uri.contains("&sni=www.microsoft.com"));
+        assert!(uri.contains(&format!("&nk={}", hex::encode(nk))));
+
+        let parsed = InviteUri::from_uri(&uri).expect("parse stealth uri");
+        assert_eq!(parsed, invite);
+        assert!(parsed.verify_invite(1_700_000_000).is_ok());
+
+        // Serde JSON round-trip preserves spk/sni/nk
+        let json = serde_json::to_string(&invite).expect("serialize");
+        let decoded: InviteUri = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, invite);
+
+        // Tampering any of spk, sni, nk fails signature verification
+        let mut t_spk = invite.clone();
+        t_spk.server_pubkey = Some([0x43u8; 32]);
+        assert!(matches!(
+            t_spk.verify_invite(1_700_000_000),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut t_sni = invite.clone();
+        t_sni.sni = Some("evil.example.com".into());
+        assert!(matches!(
+            t_sni.verify_invite(1_700_000_000),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut t_nk = invite.clone();
+        t_nk.network_key = Some([0x98u8; 32]);
+        assert!(matches!(
+            t_nk.verify_invite(1_700_000_000),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        // Dropping spk also fails verification
+        let mut t_drop = invite.clone();
+        t_drop.server_pubkey = None;
+        assert!(matches!(
+            t_drop.verify_invite(1_700_000_000),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        // Invalid spk/nk/sni rejected
+        let base_uri = sign_invite(&root, "rdv.example.com:443", sid, 0, None)
+            .unwrap()
+            .to_uri();
+        assert!(InviteUri::from_uri(&format!("{base_uri}&spk=deadbeef")).is_err());
+        assert!(InviteUri::from_uri(&format!("{base_uri}&nk=deadbeef")).is_err());
+        assert!(InviteUri::from_uri(&format!("{base_uri}&sni=")).is_err());
+        assert!(InviteUri::from_uri(&format!("{base_uri}&sni=bad%20host")).is_err());
+        assert!(InviteUri::from_uri(&format!("{base_uri}&sni=bad%0Ahost")).is_err());
+
+        // network_bucket_id is deterministic and domain-separated from network_id
+        let b1 = network_bucket_id(&invite.network_id);
+        let b2 = network_bucket_id(&invite.network_id);
+        assert_eq!(b1, b2);
+        assert_ne!(&b1, invite.network_id.as_bytes());
     }
 }

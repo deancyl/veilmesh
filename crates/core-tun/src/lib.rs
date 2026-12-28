@@ -16,7 +16,8 @@ pub use mock::{mock_tun_pair, MockTun, DEFAULT_MOCK_QUEUE_CAPACITY};
 pub use socket::{create_marked_tcp_socket, create_marked_udp_socket};
 pub use windows_wintun::{
     apply_windows_adapter_config, configure_windows_adapter_plan,
-    configure_windows_adapter_plan_with_gw, open_wintun, WintunAdapter,
+    configure_windows_adapter_plan_with_gw, detect_competing_tun_proxy, is_competing_tun_ip,
+    open_wintun, CompetingTunReport, WindowsExitRouteGuard, WintunAdapter,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]

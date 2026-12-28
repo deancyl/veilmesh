@@ -3,22 +3,26 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, VirtualAddrs};
 use core_mesh::{ExitResolver, LinkMetrics, MeshRouter};
+use core_nat::{
+    decode_punch_probe, encode_punch_probe, PROBE_KIND_ACK, PROBE_KIND_SYN, STUN_MAGIC_COOKIE,
+};
 use core_obfudp::{
     respond_handshake, FrameType, InitiatorHandshake, ObfConfig, RelayPacket, SessionTable,
 };
-use core_tun::TunDevice;
+use core_tun::{TunDevice, WindowsExitRouteGuard};
 use tokio::net::UdpSocket;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::StaticPeerSpec;
+use crate::rendezvous_client::{EndpointTier, PathFitness};
 
 /// Default hop limit for domestic `FrameType::RelayForward` packets.
 pub const DEFAULT_RELAY_TTL: u8 = 8;
@@ -118,10 +122,16 @@ pub struct SharedDataPlane {
     pub revoked_nodes: Arc<RwLock<BTreeSet<String>>>,
     pub metrics: Arc<RuntimeMetrics>,
     pub static_peers: Arc<RwLock<HashMap<[u8; 32], StaticPeerSpec>>>,
+    pub known_peers: Arc<RwLock<HashMap<[u8; 32], StaticPeerSpec>>>,
+    pub stun_waiters: Arc<Mutex<HashMap<[u8; 12], oneshot::Sender<Vec<u8>>>>>,
+    pub punch_events_tx: broadcast::Sender<(SocketAddr, [u8; 16], u8)>,
     pub pending_handshakes: Arc<Mutex<Vec<PendingHandshake>>>,
     pub local_x25519_secret: Arc<RwLock<[u8; 32]>>,
     pub network_psk: Arc<RwLock<[u8; 32]>>,
     pub mesh_cidr_v4: Arc<RwLock<Ipv4Cidr>>,
+    pub peer_endpoints: Arc<RwLock<HashMap<NodeId, PathFitness>>>,
+    pub rendezvous_connected: Arc<AtomicBool>,
+    pub exit_route_guard: Arc<Mutex<Option<WindowsExitRouteGuard>>>,
 }
 
 impl SharedDataPlane {
@@ -148,6 +158,7 @@ impl SharedDataPlane {
         ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
         ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
 
+        let (punch_events_tx, _) = broadcast::channel(64);
         Self {
             sessions: Arc::new(Mutex::new(SessionTable::new(obf_cfg))),
             router: Arc::new(RwLock::new(MeshRouter::new(local_node_id))),
@@ -156,10 +167,16 @@ impl SharedDataPlane {
             revoked_nodes: Arc::new(RwLock::new(BTreeSet::new())),
             metrics: Arc::new(RuntimeMetrics::new()),
             static_peers: Arc::new(RwLock::new(HashMap::new())),
+            known_peers: Arc::new(RwLock::new(HashMap::new())),
+            stun_waiters: Arc::new(Mutex::new(HashMap::new())),
+            punch_events_tx,
             pending_handshakes: Arc::new(Mutex::new(Vec::new())),
             local_x25519_secret: Arc::new(RwLock::new(local_x25519_secret)),
             network_psk: Arc::new(RwLock::new(psk)),
             mesh_cidr_v4: Arc::new(RwLock::new(mesh_cidr_v4)),
+            peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            rendezvous_connected: Arc::new(AtomicBool::new(false)),
+            exit_route_guard: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -364,7 +381,7 @@ async fn initiate_missing_peer_handshakes(
     plane: &SharedDataPlane,
 ) {
     let peers: Vec<StaticPeerSpec> = {
-        let map = plane.static_peers.read().await;
+        let map = plane.known_peers.read().await;
         map.values().cloned().collect()
     };
     if peers.is_empty() {
@@ -423,9 +440,21 @@ async fn initiate_missing_peer_handshakes(
     }
 }
 
+async fn resolve_peer_send_addr(
+    plane: &SharedDataPlane,
+    peer_id: NodeId,
+    session_addr: SocketAddr,
+) -> SocketAddr {
+    let endpoints = plane.peer_endpoints.read().await;
+    endpoints
+        .get(&peer_id)
+        .map(|pf| pf.endpoint)
+        .unwrap_or(session_addr)
+}
+
 async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
     let peer_ids: Vec<[u8; 32]> = {
-        let map = plane.static_peers.read().await;
+        let map = plane.known_peers.read().await;
         map.values().map(|p| *p.node_id.as_bytes()).collect()
     };
     if peer_ids.is_empty() {
@@ -441,7 +470,8 @@ async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
             table.encrypt_for_peer(&peer_id, FrameType::Keepalive, &[])
         };
         if let Ok((addr, frame)) = frame_res {
-            let _ = udp_sock.send_to(&frame, addr).await;
+            let send_addr = resolve_peer_send_addr(plane, NodeId::from_bytes(peer_id), addr).await;
+            let _ = udp_sock.send_to(&frame, send_addr).await;
         }
     }
 }
@@ -475,6 +505,12 @@ async fn register_established_peer(
         let mut r = plane.router.write().await;
         r.upsert_bidirectional_link(local_node_id, peer_node_id, LinkMetrics::direct(0));
         r.record_link_received(peer_node_id, local_node_id, true, None);
+    }
+    {
+        let mut ep_map = plane.peer_endpoints.write().await;
+        ep_map
+            .entry(peer_node_id)
+            .or_insert_with(|| PathFitness::evaluate(peer_addr, 0, 0));
     }
     info!(
         peer = %peer_node_id,
@@ -561,8 +597,9 @@ async fn handle_tun_outbound(
 
     match encrypted {
         Ok((peer_addr, frame)) => {
-            if let Err(e) = udp_sock.send_to(&frame, peer_addr).await {
-                trace!(error = %e, %peer_addr, "Failed to send ObfUDP frame");
+            let send_addr = resolve_peer_send_addr(plane, next_hop, peer_addr).await;
+            if let Err(e) = udp_sock.send_to(&frame, send_addr).await {
+                trace!(error = %e, peer_addr = %send_addr, "Failed to send ObfUDP frame");
                 return;
             }
             plane.metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +624,36 @@ async fn handle_udp_inbound<T: TunDevice>(
     let router = &plane.router;
     let metrics = &plane.metrics;
 
-    // Dispatch Noise_IK handshake frames (H1 init / H2 resp) before transport decryption.
+    // 1. Demux STUN Binding Responses (0x0101 + magic cookie) to waiting probes.
+    if raw.len() >= 20
+        && raw[0..2] == [0x01, 0x01]
+        && raw[4..8] == STUN_MAGIC_COOKIE.to_be_bytes()
+    {
+        let mut tx_id = [0u8; 12];
+        tx_id.copy_from_slice(&raw[8..20]);
+        let waiter = {
+            let mut waiters = plane.stun_waiters.lock().await;
+            waiters.remove(&tx_id)
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(raw.to_vec());
+        }
+        return;
+    }
+
+    // 2. Demux VMP1 UDP hole-punch probes (reply ACK on SYN and broadcast event).
+    if let Some((kind, token)) = decode_punch_probe(raw) {
+        if kind == PROBE_KIND_SYN {
+            let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+            if let Err(e) = udp_sock.send_to(&ack, src_addr).await {
+                trace!(error = %e, %src_addr, "Failed to reply VMP1 ACK");
+            }
+        }
+        let _ = plane.punch_events_tx.send((src_addr, token, kind));
+        return;
+    }
+
+    // 3. Dispatch Noise_IK handshake frames (H1 init / H2 resp) before transport decryption.
     if raw.len() >= 4 {
         let (h1, h2) = {
             let table = sessions.lock().await;
@@ -605,7 +671,7 @@ async fn handle_udp_inbound<T: TunDevice>(
             match respond_handshake(obf_cfg, psk, s_r_secret, sender_idx, raw) {
                 Ok((msg2, session, initiator_x25519_pub)) => {
                     let known_peer = {
-                        let map = plane.static_peers.read().await;
+                        let map = plane.known_peers.read().await;
                         map.get(&initiator_x25519_pub).cloned()
                     };
                     let Some(peer) = known_peer else {
@@ -691,12 +757,21 @@ async fn handle_udp_inbound<T: TunDevice>(
     };
 
     metrics.rx_packets.fetch_add(1, Ordering::Relaxed);
+    let sender_node = NodeId::from_bytes(pkt.peer_id);
     if pkt.roamed {
         metrics.roamed_events.fetch_add(1, Ordering::Relaxed);
-        debug!(peer = %NodeId::from_bytes(pkt.peer_id), new_addr = %pkt.peer_addr, "Authenticated NAT roaming updated peer endpoint");
+        debug!(peer = %sender_node, new_addr = %pkt.peer_addr, "Authenticated NAT roaming updated peer endpoint");
+        let mut ep_map = plane.peer_endpoints.write().await;
+        let roamed_tier = EndpointTier::classify(pkt.peer_addr);
+        let should_update = match ep_map.get(&sender_node) {
+            None => false, // Keep peer_endpoints empty if unmanaged so SessionTable roaming works directly.
+            Some(incumbent) => roamed_tier.bonus() >= incumbent.tier.bonus(),
+        };
+        if should_update {
+            let rtt_ms = ep_map.get(&sender_node).map(|f| f.rtt_ms).unwrap_or(0);
+            ep_map.insert(sender_node, PathFitness::evaluate(pkt.peer_addr, rtt_ms, 0));
+        }
     }
-
-    let sender_node = NodeId::from_bytes(pkt.peer_id);
     {
         let mut r = router.write().await;
         r.record_link_received(sender_node, local_node_id, true, None);
@@ -763,8 +838,9 @@ async fn handle_udp_inbound<T: TunDevice>(
 
             match encrypted {
                 Ok((dst_addr, frame)) => {
-                    if let Err(e) = udp_sock.send_to(&frame, dst_addr).await {
-                        trace!(error = %e, %dst_addr, "Failed to forward RelayForward frame");
+                    let send_addr = resolve_peer_send_addr(plane, next_hop, dst_addr).await;
+                    if let Err(e) = udp_sock.send_to(&frame, send_addr).await {
+                        trace!(error = %e, dst_addr = %send_addr, "Failed to forward RelayForward frame");
                         return;
                     }
                     metrics.relayed_packets.fetch_add(1, Ordering::Relaxed);

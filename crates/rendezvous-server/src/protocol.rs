@@ -7,6 +7,12 @@ pub const RDV_POL_DOMAIN: &[u8] = b"veilmesh-rdv-pol-v1";
 pub const MAX_REG_CLOCK_SKEW_SEC: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpointEntry {
+    pub node_id: String,
+    pub e2ee_endpoints_blob: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
     RegisterEndpoints {
@@ -15,9 +21,14 @@ pub enum ClientMessage {
         ttl_sec: u64,
         timestamp_sec: u64,
         signature_hex: String,
+        #[serde(default)]
+        network_bucket: Option<String>,
     },
     QueryPeer {
         target_node_id: String,
+    },
+    ListNetworkPeers {
+        network_bucket: String,
     },
     PunchSync {
         from_node_id: String,
@@ -52,6 +63,9 @@ pub enum ServerMessage {
         node_id: String,
         e2ee_endpoints_blob: String,
     },
+    NetworkPeers {
+        peers: Vec<PeerEndpointEntry>,
+    },
     PunchDeliver {
         from_node_id: String,
         e2ee_envelope: String,
@@ -84,6 +98,34 @@ pub fn registration_digest(
     hasher.update(&timestamp_sec.to_be_bytes());
     hasher.update(e2ee_endpoints_blob.as_bytes());
     *hasher.finalize().as_bytes()
+}
+
+/// Computes registration digest optionally binding an opaque 64-hex `network_bucket`.
+/// Returns `registration_digest(...)` unchanged when `network_bucket` is `None`.
+pub fn registration_digest_with_bucket(
+    node_id: &NodeId,
+    timestamp_sec: u64,
+    e2ee_endpoints_blob: &str,
+    network_bucket: Option<&str>,
+) -> [u8; 32] {
+    let Some(bucket) = network_bucket else {
+        return registration_digest(node_id, timestamp_sec, e2ee_endpoints_blob);
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RDV_REG_DOMAIN);
+    hasher.update(node_id.as_bytes());
+    hasher.update(&timestamp_sec.to_be_bytes());
+    hasher.update(e2ee_endpoints_blob.as_bytes());
+    hasher.update(bucket.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn validate_network_bucket(bucket: &str) -> Result<(), String> {
+    if bucket.len() == 64 && bucket.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("network_bucket must be a 64-char hex string".into())
+    }
 }
 
 /// Computes `BLAKE3("veilmesh-rdv-pol-v1" || network_id || epoch || blake3(signed_e2ee_blob))`.
@@ -127,15 +169,42 @@ pub fn verify_registration(
     signature_hex: &str,
     now_sec: u64,
 ) -> Result<(), String> {
+    verify_registration_with_bucket(
+        node_id_hex,
+        e2ee_endpoints_blob,
+        timestamp_sec,
+        signature_hex,
+        None,
+        now_sec,
+    )
+}
+
+/// Verifies an authenticated `RegisterEndpoints` request with optional opaque `network_bucket`.
+pub fn verify_registration_with_bucket(
+    node_id_hex: &str,
+    e2ee_endpoints_blob: &str,
+    timestamp_sec: u64,
+    signature_hex: &str,
+    network_bucket: Option<&str>,
+    now_sec: u64,
+) -> Result<(), String> {
     let skew = now_sec.abs_diff(timestamp_sec);
     if skew > MAX_REG_CLOCK_SKEW_SEC {
         return Err(format!(
             "registration timestamp outside ±{MAX_REG_CLOCK_SKEW_SEC}s window (skew={skew}s)"
         ));
     }
+    if let Some(bucket) = network_bucket {
+        validate_network_bucket(bucket)?;
+    }
     let node_id = NodeId::from_hex(node_id_hex).map_err(|e| format!("invalid node_id: {e}"))?;
     let sig = decode_sig64_hex(signature_hex)?;
-    let digest = registration_digest(&node_id, timestamp_sec, e2ee_endpoints_blob);
+    let digest = registration_digest_with_bucket(
+        &node_id,
+        timestamp_sec,
+        e2ee_endpoints_blob,
+        network_bucket,
+    );
     verify_ed25519(node_id.as_bytes(), &digest, &sig)
         .map_err(|_| "invalid registration signature".to_string())
 }

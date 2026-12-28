@@ -515,6 +515,7 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
         ttl_sec: 60,
         timestamp_sec: reg_ts,
         signature_hex: hex::encode(reg_sig),
+        network_bucket: None,
     })
     .unwrap();
     cli_stream.send_data(&reg).await.unwrap();
@@ -967,20 +968,29 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
     let sessions_relay = Arc::new(Mutex::new(table_relay));
     let sessions_c = Arc::new(Mutex::new(table_c));
 
-    let make_plane = |sessions, router, ip_to_node, metrics| SharedDataPlane {
-        sessions,
-        router: Arc::new(RwLock::new(router)),
-        exit_resolver: Arc::new(RwLock::new(core_mesh::ExitResolver::new(
-            core_identity::ExitPolicy::default(),
-        ))),
-        ip_to_node: Arc::new(RwLock::new(ip_to_node)),
-        revoked_nodes: Arc::new(RwLock::new(std::collections::BTreeSet::new())),
-        metrics,
-        static_peers: Arc::new(RwLock::new(HashMap::new())),
-        pending_handshakes: Arc::new(Mutex::new(Vec::new())),
-        local_x25519_secret: Arc::new(RwLock::new([0u8; 32])),
-        network_psk: Arc::new(RwLock::new([0u8; 32])),
-        mesh_cidr_v4: Arc::new(RwLock::new(core_identity::Ipv4Cidr::CGNAT)),
+    let make_plane = |sessions, router, ip_to_node, metrics| {
+        let (punch_events_tx, _) = tokio::sync::broadcast::channel(64);
+        SharedDataPlane {
+            sessions,
+            router: Arc::new(RwLock::new(router)),
+            exit_resolver: Arc::new(RwLock::new(core_mesh::ExitResolver::new(
+                core_identity::ExitPolicy::default(),
+            ))),
+            ip_to_node: Arc::new(RwLock::new(ip_to_node)),
+            revoked_nodes: Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+            metrics,
+            static_peers: Arc::new(RwLock::new(HashMap::new())),
+            known_peers: Arc::new(RwLock::new(HashMap::new())),
+            stun_waiters: Arc::new(Mutex::new(HashMap::new())),
+            punch_events_tx,
+            pending_handshakes: Arc::new(Mutex::new(Vec::new())),
+            local_x25519_secret: Arc::new(RwLock::new([0u8; 32])),
+            network_psk: Arc::new(RwLock::new([0u8; 32])),
+            mesh_cidr_v4: Arc::new(RwLock::new(core_identity::Ipv4Cidr::CGNAT)),
+            peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
+            rendezvous_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            exit_route_guard: Arc::new(Mutex::new(None)),
+        }
     };
 
     let mut rt_a = DaemonRuntime::start(
@@ -1742,12 +1752,12 @@ async fn live_dual_node_static_peer_handshake_and_bidirectional_ipv4() {
     ))
     .expect("parse peer A spec");
     plane_a
-        .static_peers
+        .known_peers
         .write()
         .await
         .insert(spec_b.x25519_pub, spec_b);
     plane_b
-        .static_peers
+        .known_peers
         .write()
         .await
         .insert(spec_a.x25519_pub, spec_a);
@@ -1852,4 +1862,509 @@ async fn client_join_refreshes_session_table_obf_config() {
         *plane.network_psk.read().await,
         *admin_root.network_id().as_bytes()
     );
+}
+
+// ============================================================================
+// Phase 1+2 E2E: Auto STUN -> RegisterEndpoints -> ListNetworkPeers -> VMP1 punch
+// -> ObfUDP v2 Noise_IK -> bidirectional IPv4 (NO --peer, only shared InviteUri)
+// ============================================================================
+#[tokio::test]
+async fn auto_discovery_rendezvous_punch_and_bidirectional_ipv4() {
+    use std::sync::Arc;
+
+    // 1. Start local DualPortReflector and RendezvousServer.
+    let real_site = spawn_mock_real_site().await;
+    let reflector = DualPortReflector::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .expect("bind dual-port reflector");
+    let reflector_ports = (
+        reflector.primary_addr().port(),
+        reflector.secondary_addr().port(),
+    );
+    let reflector_handles = reflector.spawn_serve();
+
+    let (rdv_sk, rdv_pk) = gen_x25519();
+    let short_id = *b"vmshort1";
+    let rdv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_listener.local_addr().unwrap();
+    let rdv_cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(rdv_sk, short_id, real_site),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+    let rdv_task = tokio::spawn(async move {
+        let _ = run_server(rdv_listener, rdv_cfg).await;
+    });
+
+    // 2. Build a shared InviteUri with stealth server_pubkey, sni, and network_key.
+    let root = RootKeyPair::generate();
+    let network_key = [0x7Bu8; 32];
+    let invite = core_identity::invite::sign_invite_with_stealth(
+        &root,
+        &rdv_addr.to_string(),
+        short_id,
+        current_unix_sec() + 3600,
+        Some("Auto Punch Mesh".into()),
+        Some(rdv_pk),
+        Some("www.microsoft.com".into()),
+        Some(network_key),
+    )
+    .expect("sign stealth invite");
+    let join_uri = invite.to_uri();
+
+    // 3. Boot two DaemonStates with NO --peer (only --join-uri + --reflector-ports).
+    let reflector_ports_str = format!("{},{}", reflector_ports.0, reflector_ports.1);
+    let cfg_a = DaemonConfig {
+        join_uri: Some(join_uri.clone()),
+        reflector_ports: reflector_ports_str.clone(),
+        ..DaemonConfig::default()
+    };
+    let cfg_b = DaemonConfig {
+        join_uri: Some(join_uri),
+        reflector_ports: reflector_ports_str,
+        ..DaemonConfig::default()
+    };
+    let state_a = DaemonState::from_config(&cfg_a).expect("state A from invite");
+    let state_b = DaemonState::from_config(&cfg_b).expect("state B from invite");
+    let status_a = state_a.status().await;
+    let status_b = state_b.status().await;
+    let ip_a: Ipv4Addr = status_a.virtual_ipv4.parse().unwrap();
+    let ip_b: Ipv4Addr = status_b.virtual_ipv4.parse().unwrap();
+
+    let (id_a, _, addrs_a) = state_a.runtime_bootstrap_info().await;
+    let (id_b, _, addrs_b) = state_b.runtime_bootstrap_info().await;
+    let plane_a = state_a.data_plane().await;
+    let plane_b = state_b.data_plane().await;
+    assert!(plane_a.known_peers.read().await.is_empty());
+    assert!(plane_b.known_peers.read().await.is_empty());
+
+    let sock_a = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D)).unwrap(),
+    );
+    let sock_b = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D)).unwrap(),
+    );
+
+    let (mut app_a, tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-auto-a", addrs_a.ipv4, 10, addrs_a.ipv6, 64),
+        TunConfig::with_dual_stack("rt-auto-a", addrs_a.ipv4, 10, addrs_a.ipv6, 64),
+        16,
+    )
+    .unwrap();
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-auto-b", addrs_b.ipv4, 10, addrs_b.ipv6, 64),
+        TunConfig::with_dual_stack("rt-auto-b", addrs_b.ipv4, 10, addrs_b.ipv6, 64),
+        16,
+    )
+    .unwrap();
+
+    let mut rt_a = DaemonRuntime::start(tun_a, Arc::clone(&sock_a), id_a, plane_a.clone());
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    let boot_a = state_a
+        .rendezvous_bootstrap(&cfg_a)
+        .await
+        .expect("bootstrap A")
+        .expect("bootstrap A present");
+    let boot_b = state_b
+        .rendezvous_bootstrap(&cfg_b)
+        .await
+        .expect("bootstrap B")
+        .expect("bootstrap B present");
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let loop_a = node_daemon::spawn_rendezvous_loop(
+        node_daemon::RendezvousClientConfig {
+            rendezvous_addr: boot_a.rendezvous_addr,
+            server_pubkey: boot_a.server_pubkey,
+            sni: boot_a.sni,
+            short_id: boot_a.short_id,
+            reflector_ports: boot_a.reflector_ports,
+            so_mark: Some(boot_a.so_mark),
+            network_key: boot_a.network_key,
+        },
+        boot_a.node_keys,
+        boot_a.network_id,
+        sock_a,
+        plane_a.clone(),
+        shutdown_rx.clone(),
+    );
+    let loop_b = node_daemon::spawn_rendezvous_loop(
+        node_daemon::RendezvousClientConfig {
+            rendezvous_addr: boot_b.rendezvous_addr,
+            server_pubkey: boot_b.server_pubkey,
+            sni: boot_b.sni,
+            short_id: boot_b.short_id,
+            reflector_ports: boot_b.reflector_ports,
+            so_mark: Some(boot_b.so_mark),
+            network_key: boot_b.network_key,
+        },
+        boot_b.node_keys,
+        boot_b.network_id,
+        sock_b,
+        plane_b.clone(),
+        shutdown_rx,
+    );
+
+    // 4. Wait for STUN -> RegisterEndpoints -> ListNetworkPeers -> VMP1 punch -> Noise_IK.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    loop {
+        let a_ok = plane_a.sessions.lock().await.active_session_count() == 1
+            && plane_a
+                .ip_to_node
+                .read()
+                .await
+                .contains_key(&IpAddr::V4(ip_b));
+        let b_ok = plane_b.sessions.lock().await.active_session_count() == 1
+            && plane_b
+                .ip_to_node
+                .read()
+                .await
+                .contains_key(&IpAddr::V4(ip_a));
+        if a_ok && b_ok {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for auto-discovery + VMP1 punch + Noise_IK session"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 5. Verify bidirectional IPv4 traffic over the auto-discovered tunnel.
+    let pkt_a2b = make_ipv4_packet(ip_a, ip_b, b"auto-punch-a-to-b");
+    app_a.write_packet(&pkt_a2b).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for A->B auto-punch packet")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], pkt_a2b.as_slice());
+
+    let pkt_b2a = make_ipv4_packet(ip_b, ip_a, b"auto-punch-b-to-a");
+    app_b.write_packet(&pkt_b2a).await.unwrap();
+    let n2 = tokio::time::timeout(Duration::from_secs(2), app_a.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for B->A auto-punch packet")
+        .unwrap();
+    assert_eq!(&rx_buf[..n2], pkt_b2a.as_slice());
+
+    // 6. Clean shutdown.
+    let _ = shutdown_tx.send(true);
+    let _ = loop_a.await;
+    let _ = loop_b.await;
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+    rdv_task.abort();
+    reflector.shutdown();
+    for h in reflector_handles {
+        let _ = h.await;
+    }
+}
+
+// ============================================================================
+// v0.1.3: Heuristic + Evolutionary Multi-Path Endpoint Selector & Anti-Flap
+// ============================================================================
+#[test]
+fn heuristic_path_fitness_prefers_lan_and_prevents_flapping() {
+    use node_daemon::{
+        filter_and_order_local_ips, parse_ip_addr_show, parse_linux_fib_trie, EndpointDecision,
+        EndpointPayload, EndpointSelector, EndpointTier, PathFitness, HEALTHY_REEXPLORE_INTERVAL,
+        PATH_HYSTERESIS_MARGIN,
+    };
+    use std::time::Instant;
+
+    // 1. Local IP filtering & tier ordering: excludes loopback, link-local, FakeIP 198.18/15,
+    //    and local virtual mesh_cidr_v4; puts RFC1918 LAN first and CGNAT last.
+    let mesh_cidr = core_identity::Ipv4Cidr::parse_cidr("10.196.0.0/16").unwrap();
+    let ordered = filter_and_order_local_ips(
+        vec![
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 12, 34)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 196, 42, 7)), // inside mesh_cidr_v4 -> excluded
+            IpAddr::V4(Ipv4Addr::new(100, 84, 6, 74)), // CGNAT overlay -> last
+            IpAddr::V4(Ipv4Addr::new(58, 247, 145, 45)), // public IPv4 -> middle
+            IpAddr::V6("2409:8a00:1234::1".parse().unwrap()), // global IPv6 -> ahead of pub IPv4
+            IpAddr::V4(Ipv4Addr::new(192, 168, 2, 186)), // physical LAN -> first
+        ],
+        51820,
+        mesh_cidr,
+    );
+    assert_eq!(
+        ordered,
+        vec![
+            "192.168.2.186:51820".parse::<SocketAddr>().unwrap(),
+            "[2409:8a00:1234::1]:51820".parse::<SocketAddr>().unwrap(),
+            "58.247.145.45:51820".parse::<SocketAddr>().unwrap(),
+            "100.84.6.74:51820".parse::<SocketAddr>().unwrap(),
+        ]
+    );
+
+    // Linux parsers cover /proc/net/fib_trie and `ip -4 -o addr show`.
+    let sample_trie = "\
+Main:\n  +-- 0.0.0.0/0 3 0 5\n\
+Local:\n  +-- 192.168.2.0/24 2 0 2\n     |-- 192.168.2.1\n        /32 host LOCAL\n     |-- 192.168.2.255\n        /32 link BROADCAST\n     |-- 100.84.6.74\n        /32 host LOCAL\n";
+    assert_eq!(
+        parse_linux_fib_trie(sample_trie),
+        vec![Ipv4Addr::new(192, 168, 2, 1), Ipv4Addr::new(100, 84, 6, 74)]
+    );
+    let sample_ip_out = "2: br-lan    inet 192.168.2.1/24 brd 192.168.2.255 scope global br-lan\n3: eth1      inet 58.247.145.45/24 scope global eth1\n";
+    assert_eq!(
+        parse_ip_addr_show(sample_ip_out),
+        vec![Ipv4Addr::new(192, 168, 2, 1), Ipv4Addr::new(58, 247, 145, 45)]
+    );
+
+    // EndpointPayload::candidate_addrs orders RFC1918 LAN ahead of mapped public WAN.
+    let ep_payload = EndpointPayload {
+        node_id: "aa".repeat(32),
+        x25519_pub_hex: "bb".repeat(32),
+        lan_addrs: vec![
+            "100.84.6.74:51820".parse().unwrap(),
+            "192.168.2.1:51820".parse().unwrap(),
+        ],
+        mapped_addr: Some("58.247.145.45:51820".parse().unwrap()),
+        nat_type: "PortRestricted".into(),
+    };
+    let cands = ep_payload.candidate_addrs();
+    assert_eq!(cands[0], "192.168.2.1:51820".parse::<SocketAddr>().unwrap());
+    assert_eq!(cands[1], "58.247.145.45:51820".parse::<SocketAddr>().unwrap());
+    assert_eq!(cands[2], "100.84.6.74:51820".parse::<SocketAddr>().unwrap());
+
+    // 2. Heuristic PathFitness scoring: RFC1918 LAN decisively beats 500ms WAN & CGNAT.
+    let lan_addr: SocketAddr = "192.168.2.1:51820".parse().unwrap();
+    let wan_slow: SocketAddr = "58.247.145.45:51820".parse().unwrap();
+    let cgnat_addr: SocketAddr = "100.84.6.74:51820".parse().unwrap();
+    let ipv6_addr: SocketAddr = "[2409:8a00:1234::1]:51820".parse().unwrap();
+
+    let f_lan = PathFitness::evaluate(lan_addr, 2, 0);
+    let f_ipv6 = PathFitness::evaluate(ipv6_addr, 15, 0);
+    let f_wan_500ms = PathFitness::evaluate(wan_slow, 500, 0);
+    let f_cgnat = PathFitness::evaluate(cgnat_addr, 25, 0);
+    assert_eq!(f_lan.tier, EndpointTier::LanPhysical);
+    assert_eq!(f_lan.score, 996);
+    assert_eq!(f_ipv6.tier, EndpointTier::DirectIpv6);
+    assert_eq!(f_ipv6.score, 670);
+    assert_eq!(f_wan_500ms.tier, EndpointTier::DirectPublicIpv4);
+    assert_eq!(f_wan_500ms.score, -500);
+    assert_eq!(f_cgnat.tier, EndpointTier::OverlayCgnat);
+    assert_eq!(f_cgnat.score, 150);
+    assert!(f_lan.score - f_wan_500ms.score >= PATH_HYSTERESIS_MARGIN);
+
+    // 3. Hysteresis prevents flapping between WAN/CGNAT/LAN & migrates when advantage >= 150.
+    let peer_id = NodeKeyPair::generate().node_id();
+    let mut selector = EndpointSelector::new();
+    let t0 = Instant::now();
+
+    // Probe timestamp measurement.
+    let token = [0x99u8; 16];
+    selector.record_probe_sent(token, lan_addr, t0);
+    assert_eq!(
+        selector.measure_probe_rtt_ms(token, lan_addr, t0 + Duration::from_millis(7)),
+        Some(7)
+    );
+
+    // Adopt 500ms WAN initially (no active session yet).
+    selector.mark_explored(peer_id, false, t0);
+    assert_eq!(
+        selector.evaluate_candidate(peer_id, false, f_wan_500ms),
+        EndpointDecision::Adopted(f_wan_500ms)
+    );
+
+    // Once active session is established, healthy peer MUST NOT be re-punched within 60s.
+    assert!(!selector.should_explore_peer(&peer_id, true, t0 + Duration::from_secs(10)));
+    assert!(!selector.should_explore_peer(&peer_id, true, t0 + Duration::from_secs(59)));
+    assert!(selector.should_explore_peer(&peer_id, true, t0 + HEALTHY_REEXPLORE_INTERVAL));
+    // If session drops, re-exploration happens immediately.
+    assert!(selector.should_explore_peer(&peer_id, false, t0 + Duration::from_secs(1)));
+
+    // Evolutionary probe discovers physical LAN -> beats 500ms WAN by 1496 >= 150 -> Migrated!
+    assert_eq!(
+        selector.evaluate_candidate(peer_id, true, f_lan),
+        EndpointDecision::Migrated {
+            from: f_wan_500ms,
+            to: f_lan,
+        }
+    );
+
+    // Late-arriving CGNAT or fast WAN or noisy 1ms-better LAN MUST be rejected by hysteresis!
+    let f_wan_fast = PathFitness::evaluate(wan_slow, 20, 0); // score 460 < 996 + 150
+    let f_lan_noisy = PathFitness::evaluate("192.168.2.2:51820".parse().unwrap(), 1, 0); // score 998 (delta +2 < 150)
+    assert!(matches!(
+        selector.evaluate_candidate(peer_id, true, f_cgnat),
+        EndpointDecision::RejectedByHysteresis { .. }
+    ));
+    assert!(matches!(
+        selector.evaluate_candidate(peer_id, true, f_wan_fast),
+        EndpointDecision::RejectedByHysteresis { .. }
+    ));
+    assert!(matches!(
+        selector.evaluate_candidate(peer_id, true, f_lan_noisy),
+        EndpointDecision::RejectedByHysteresis { .. }
+    ));
+    assert_eq!(selector.incumbent(&peer_id), Some(f_lan));
+
+    // Confirming same endpoint updates RTT cleanly without migration.
+    let f_lan_refreshed = PathFitness::evaluate(lan_addr, 1, 0);
+    assert_eq!(
+        selector.evaluate_candidate(peer_id, true, f_lan_refreshed),
+        EndpointDecision::RefreshedSameEndpoint(f_lan_refreshed)
+    );
+    assert_eq!(selector.incumbent(&peer_id), Some(f_lan_refreshed));
+}
+
+// ============================================================================
+// v0.1.3: POST /api/client/exit switches ExitResolver, updates /api/status,
+//         and enforces strict same-origin (403) + token (401) guards
+// ============================================================================
+#[tokio::test]
+async fn client_exit_api_switches_exit_and_enforces_same_origin() {
+    let root = RootKeyPair::generate();
+    let cfg = DaemonConfig {
+        api_token: Some("exit-api-token".to_string()),
+        ..DaemonConfig::default()
+    };
+    let state = DaemonState::new_with_root(&cfg, root.public_key());
+    let (local_id, _, _) = state.runtime_bootstrap_info().await;
+    let plane = state.data_plane().await;
+
+    let openwrt_exit = NodeKeyPair::generate().node_id();
+    let openwrt_hex = openwrt_exit.to_hex();
+
+    // Seed an active endpoint entry to also verify GET /api/status diagnostic fields.
+    plane.peer_endpoints.write().await.insert(
+        openwrt_exit,
+        node_daemon::PathFitness::evaluate("192.168.2.1:51820".parse().unwrap(), 2, 0),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state.clone(), shutdown_rx));
+
+    // 1. Cross-origin POST /api/client/exit MUST be rejected with 403 Forbidden.
+    let set_body = serde_json::json!({
+        "exit_node_id": openwrt_hex,
+        "apply_system_routes": true
+    })
+    .to_string();
+    let (code, hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/exit HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: https://attacker.example\r\nX-VeilMesh-Token: exit-api-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            set_body.len(),
+            set_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 403, "cross-origin POST /api/client/exit must return 403");
+    assert!(!hdr.contains("Access-Control-Allow-Origin: *"));
+
+    // 2. Missing X-VeilMesh-Token MUST return 401 Unauthorized.
+    let (code, _hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/exit HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            set_body.len(),
+            set_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 401, "missing token on POST /api/client/exit must return 401");
+
+    // 3. Invalid exit_node_id MUST return 400 Bad Request.
+    let bad_body = serde_json::json!({ "exit_node_id": "not-64-hex" }).to_string();
+    let (code, _hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/exit HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: exit-api-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            bad_body.len(),
+            bad_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 400, "invalid exit_node_id must return 400");
+
+    // 4. Valid same-origin POST /api/client/exit switches ExitResolver and returns honest diagnostics.
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/exit HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: exit-api-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            set_body.len(),
+            set_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "valid POST /api/client/exit failed: {body}");
+    let resp_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp_json["ok"], true);
+    assert_eq!(resp_json["exit_node_id"], openwrt_hex);
+    assert_eq!(resp_json["routes_applied"], false); // api-only mode has no active OS TUN
+    assert!(resp_json["competing_tun_detected"].is_boolean());
+    assert!(!resp_json["message"].as_str().unwrap_or("").is_empty());
+
+    // Verify ExitResolver directly updated in SharedDataPlane.
+    {
+        let resolver = plane.exit_resolver.read().await;
+        let resolved = resolver
+            .resolve_for_node(&local_id)
+            .expect("exit resolver must resolve new exit node");
+        assert_eq!(resolved.exit_node, openwrt_exit);
+    }
+
+    // 5. GET /api/status reflects updated default_exit_node & v0.1.3 diagnostics.
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st["default_exit_node"], openwrt_hex);
+    assert_eq!(st["rendezvous_connected"], false);
+    assert_eq!(st["exit_routes_active"], false);
+    assert!(st["competing_tun_detected"].is_boolean());
+    assert_eq!(st["active_peer_endpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(st["active_peer_endpoints"][0]["node_id"], openwrt_hex);
+    assert_eq!(st["active_peer_endpoints"][0]["endpoint"], "192.168.2.1:51820");
+    assert_eq!(st["active_peer_endpoints"][0]["path_tier"], "lan_physical");
+    assert_eq!(st["active_peer_endpoints"][0]["fitness_score"], 996);
+    assert_eq!(st["active_peer_endpoints"][0]["rtt_ms"], 2);
+
+    // 6. Clearing exit_node_id returns to direct mode cleanly.
+    let clear_body = serde_json::json!({
+        "exit_node_id": null,
+        "apply_system_routes": false
+    })
+    .to_string();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/exit HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: exit-api-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            clear_body.len(),
+            clear_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "clearing exit node failed: {body}");
+    let clear_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(clear_json["ok"], true);
+    assert!(clear_json["exit_node_id"].is_null());
+    assert_eq!(clear_json["routes_applied"], false);
+
+    assert!(plane.exit_resolver.read().await.resolve_for_node(&local_id).is_none());
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st2: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(st2["default_exit_node"].is_null());
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
 }

@@ -56,6 +56,14 @@ struct PersistedConfig {
     join_network_name: Option<String>,
     #[serde(default)]
     join_root_pubkey_hex: Option<String>,
+    #[serde(default)]
+    join_short_id_hex: Option<String>,
+    #[serde(default)]
+    join_server_pubkey_hex: Option<String>,
+    #[serde(default)]
+    join_sni: Option<String>,
+    #[serde(default)]
+    join_network_key_hex: Option<String>,
 }
 
 /// Atomically write JSON to `path` by writing to `<path>.tmp`, calling `sync_all`, and renaming.
@@ -165,6 +173,15 @@ pub struct HealthResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PeerEndpointStatus {
+    pub node_id: String,
+    pub endpoint: String,
+    pub path_tier: String,
+    pub fitness_score: i64,
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     pub app: &'static str,
     pub version: &'static str,
@@ -190,6 +207,11 @@ pub struct StatusResponse {
     pub roamed_events: u64,
     pub active_sessions: usize,
     pub rtt_ewma_ms: u32,
+    pub rendezvous_connected: bool,
+    pub exit_routes_active: bool,
+    pub competing_tun_detected: bool,
+    pub competing_tun_hint: Option<String>,
+    pub active_peer_endpoints: Vec<PeerEndpointStatus>,
     pub peers: Vec<PeerStatusEntry>,
 }
 
@@ -224,6 +246,31 @@ pub enum ClientJoinError {
     InvalidInvite(String),
     ExpiredInvite(String),
     PersistenceFailed(String),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ClientExitRequest {
+    #[serde(default)]
+    exit_node_id: Option<String>,
+    #[serde(default)]
+    apply_system_routes: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientExitResponse {
+    pub ok: bool,
+    pub exit_node_id: Option<String>,
+    pub routes_applied: bool,
+    pub exit_routes_active: bool,
+    pub competing_tun_detected: bool,
+    pub competing_tun_hint: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug)]
+pub enum ClientExitError {
+    InvalidJson(String),
+    InvalidNodeId(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -271,6 +318,10 @@ pub struct DaemonInner {
     pub join_expiry_sec: Option<u64>,
     pub join_network_name: Option<String>,
     pub join_root_pubkey_hex: Option<String>,
+    pub join_short_id_hex: Option<String>,
+    pub join_server_pubkey_hex: Option<String>,
+    pub join_sni: Option<String>,
+    pub join_network_key_hex: Option<String>,
 }
 
 fn build_exit_resolver(doc: &PolicyDocument) -> ExitResolver {
@@ -368,6 +419,75 @@ async fn sync_policy_to_plane(
     }
 }
 
+pub struct RendezvousBootstrapInfo {
+    pub node_keys: NodeKeyPair,
+    pub network_id: NetworkId,
+    pub rendezvous_addr: SocketAddr,
+    pub server_pubkey: [u8; 32],
+    pub sni: String,
+    pub short_id: [u8; 8],
+    pub reflector_ports: (u16, u16),
+    pub network_key: Option<[u8; 32]>,
+    pub so_mark: u32,
+}
+
+fn parse_and_verify_join_uri(raw: &str) -> Result<InviteUri, String> {
+    let invite =
+        InviteUri::from_uri(raw.trim()).map_err(|e| format!("invalid --join-uri: {e}"))?;
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    invite
+        .verify_invite(now_sec)
+        .map_err(|e| format!("--join-uri verification failed: {e}"))?;
+    Ok(invite)
+}
+
+fn apply_invite_to_inner_sync(inner: &mut DaemonInner, invite: &InviteUri) {
+    let network_id_hex = invite.network_id.to_hex();
+    let root_pubkey_hex = hex::encode(invite.root_pubkey);
+    inner.join_network_id = Some(network_id_hex);
+    inner.join_rendezvous_addr = Some(invite.rendezvous_addr.clone());
+    inner.join_expiry_sec = Some(invite.expiry_sec);
+    inner.join_network_name = invite.network_name.clone();
+    inner.join_root_pubkey_hex = Some(root_pubkey_hex);
+    inner.join_short_id_hex = Some(hex::encode(invite.short_id));
+    inner.join_server_pubkey_hex = invite.server_pubkey.map(hex::encode);
+    inner.join_sni = invite.sni.clone();
+    inner.join_network_key_hex = invite.network_key.map(hex::encode);
+
+    if !inner.has_cli_root_override {
+        let local_node_id = inner.node_keys.node_id();
+        let new_addrs =
+            VirtualAddrs::derive_in_cidr(&invite.network_id, &local_node_id, inner.mesh_cidr_v4);
+        inner.root_pubkey = invite.root_pubkey;
+        inner.network_id = invite.network_id;
+        inner.virtual_addrs = new_addrs;
+        inner.policy_sync = PolicySyncState::new(invite.root_pubkey);
+
+        let new_psk = *invite.network_id.as_bytes();
+        if let Ok(mut psk_guard) = inner.plane.network_psk.try_write() {
+            *psk_guard = new_psk;
+        }
+        if let Ok(mut sessions) = inner.plane.sessions.try_lock() {
+            sessions.set_config(ObfConfig::derive_from_psk(&new_psk));
+            inner
+                .plane
+                .metrics
+                .active_sessions
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Ok(mut pending) = inner.plane.pending_handshakes.try_lock() {
+            pending.clear();
+        }
+        if let Ok(mut ip_map) = inner.plane.ip_to_node.try_write() {
+            ip_map.insert(IpAddr::V4(new_addrs.ipv4), local_node_id);
+            ip_map.insert(IpAddr::V6(new_addrs.ipv6), local_node_id);
+        }
+    }
+}
+
 fn apply_static_peers_and_exit_sync(
     plane: &SharedDataPlane,
     peers: &[StaticPeerSpec],
@@ -377,6 +497,11 @@ fn apply_static_peers_and_exit_sync(
 ) {
     if !peers.is_empty() {
         if let Ok(mut map) = plane.static_peers.try_write() {
+            for p in peers {
+                map.insert(p.x25519_pub, p.clone());
+            }
+        }
+        if let Ok(mut map) = plane.known_peers.try_write() {
             for p in peers {
                 map.insert(p.x25519_pub, p.clone());
             }
@@ -420,6 +545,10 @@ impl DaemonState {
             ),
             None => None,
         };
+        let cli_join_invite = match &cfg.join_uri {
+            Some(raw) => Some(parse_and_verify_join_uri(raw)?),
+            None => None,
+        };
 
         if let Some(dir) = &cfg.data_dir {
             std::fs::create_dir_all(dir)
@@ -446,7 +575,9 @@ impl DaemonState {
                 let ed_sk = decode_hex32(&id.ed25519_secret_hex, "identity.ed25519_secret_hex")?;
                 let x_sk = decode_hex32(&id.x25519_secret_hex, "identity.x25519_secret_hex")?;
                 let persisted_root = decode_hex32(&id.root_pubkey_hex, "identity.root_pubkey_hex")?;
+                let invite_root = cli_join_invite.as_ref().map(|inv| inv.root_pubkey);
                 let root = cli_root_pubkey
+                    .or(invite_root)
                     .or(joined_root_pubkey)
                     .unwrap_or(persisted_root);
                 let keys = NodeKeyPair::from_secrets(ed_sk, x_sk);
@@ -467,7 +598,9 @@ impl DaemonState {
                 (keys, root)
             } else {
                 let keys = NodeKeyPair::generate();
+                let invite_root = cli_join_invite.as_ref().map(|inv| inv.root_pubkey);
                 let root = cli_root_pubkey
+                    .or(invite_root)
                     .or(joined_root_pubkey)
                     .unwrap_or_else(|| RootKeyPair::generate().public_key());
                 let persisted = PersistedIdentity {
@@ -497,6 +630,16 @@ impl DaemonState {
                 join_root_pubkey_hex: existing_cfg
                     .as_ref()
                     .and_then(|c| c.join_root_pubkey_hex.clone()),
+                join_short_id_hex: existing_cfg
+                    .as_ref()
+                    .and_then(|c| c.join_short_id_hex.clone()),
+                join_server_pubkey_hex: existing_cfg
+                    .as_ref()
+                    .and_then(|c| c.join_server_pubkey_hex.clone()),
+                join_sni: existing_cfg.as_ref().and_then(|c| c.join_sni.clone()),
+                join_network_key_hex: existing_cfg
+                    .as_ref()
+                    .and_then(|c| c.join_network_key_hex.clone()),
             };
             atomic_write_json(&config_path, &persisted_cfg)?;
 
@@ -515,6 +658,33 @@ impl DaemonState {
             inner.join_expiry_sec = persisted_cfg.join_expiry_sec;
             inner.join_network_name = persisted_cfg.join_network_name;
             inner.join_root_pubkey_hex = persisted_cfg.join_root_pubkey_hex;
+            inner.join_short_id_hex = persisted_cfg.join_short_id_hex;
+            inner.join_server_pubkey_hex = persisted_cfg.join_server_pubkey_hex;
+            inner.join_sni = persisted_cfg.join_sni;
+            inner.join_network_key_hex = persisted_cfg.join_network_key_hex;
+            if let Some(invite) = &cli_join_invite {
+                apply_invite_to_inner_sync(&mut inner, invite);
+                let updated_cfg = PersistedConfig {
+                    exit_mode: inner.exit_mode,
+                    so_mark: inner.so_mark,
+                    listen_udp: inner.listen_udp.to_string(),
+                    tun_name: inner.tun_name.clone(),
+                    mesh_cidr_v4: format!(
+                        "{}/{}",
+                        inner.mesh_cidr_v4.network, inner.mesh_cidr_v4.prefix_len
+                    ),
+                    join_network_id: inner.join_network_id.clone(),
+                    join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
+                    join_expiry_sec: inner.join_expiry_sec,
+                    join_network_name: inner.join_network_name.clone(),
+                    join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                    join_short_id_hex: inner.join_short_id_hex.clone(),
+                    join_server_pubkey_hex: inner.join_server_pubkey_hex.clone(),
+                    join_sni: inner.join_sni.clone(),
+                    join_network_key_hex: inner.join_network_key_hex.clone(),
+                };
+                atomic_write_json(&config_path, &updated_cfg)?;
+            }
             let mut has_persisted_policy = false;
             if let Some(signed) = loaded_policy {
                 match inner.policy_sync.apply_signed(signed.clone()) {
@@ -558,14 +728,19 @@ impl DaemonState {
             });
         }
 
-        let root_pubkey = cli_root_pubkey.unwrap_or_else(|| RootKeyPair::generate().public_key());
-        let inner = Self::build_inner_struct(
+        let root_pubkey = cli_root_pubkey
+            .or_else(|| cli_join_invite.as_ref().map(|inv| inv.root_pubkey))
+            .unwrap_or_else(|| RootKeyPair::generate().public_key());
+        let mut inner = Self::build_inner_struct(
             cfg,
             NodeKeyPair::generate(),
             root_pubkey,
             has_cli_root_override,
             mesh_cidr_v4,
         );
+        if let Some(invite) = &cli_join_invite {
+            apply_invite_to_inner_sync(&mut inner, invite);
+        }
         apply_static_peers_and_exit_sync(
             &inner.plane,
             &parsed_peers,
@@ -657,6 +832,10 @@ impl DaemonState {
             join_expiry_sec: None,
             join_network_name: None,
             join_root_pubkey_hex: None,
+            join_short_id_hex: None,
+            join_server_pubkey_hex: None,
+            join_sni: None,
+            join_network_key_hex: None,
         }
     }
 
@@ -685,6 +864,77 @@ impl DaemonState {
     pub async fn runtime_bootstrap_info(&self) -> (NodeId, NetworkId, VirtualAddrs) {
         let inner = self.inner.read().await;
         (inner.node_keys.node_id(), inner.network_id, inner.virtual_addrs)
+    }
+
+    pub async fn rendezvous_bootstrap(
+        &self,
+        cfg: &DaemonConfig,
+    ) -> Result<Option<RendezvousBootstrapInfo>, String> {
+        let inner = self.inner.read().await;
+        let rdv_addr = match cfg.rendezvous {
+            Some(addr) => Some(addr),
+            None => match inner.join_rendezvous_addr.as_deref() {
+                Some(raw) => Some(
+                    raw.parse::<SocketAddr>()
+                        .map_err(|e| format!("invalid rendezvous addr '{raw}': {e}"))?,
+                ),
+                None => None,
+            },
+        };
+        let Some(rendezvous_addr) = rdv_addr else {
+            return Ok(None);
+        };
+
+        let server_pubkey_hex = cfg
+            .rendezvous_pubkey
+            .as_deref()
+            .or(inner.join_server_pubkey_hex.as_deref());
+        let Some(server_pubkey_hex) = server_pubkey_hex else {
+            warn!(
+                rendezvous = %rendezvous_addr,
+                "Rendezvous address configured without server X25519 pubkey (--rendezvous-pubkey or invite spk=); skipping auto-discovery"
+            );
+            return Ok(None);
+        };
+        let server_pubkey = decode_hex32(server_pubkey_hex, "rendezvous_pubkey")?;
+
+        let short_id_hex = inner
+            .join_short_id_hex
+            .as_deref()
+            .unwrap_or(cfg.rendezvous_short_id.as_str());
+        let short_id_bytes = hex::decode(short_id_hex.trim())
+            .map_err(|e| format!("invalid rendezvous short_id hex '{short_id_hex}': {e}"))?;
+        let short_id: [u8; 8] = short_id_bytes
+            .try_into()
+            .map_err(|_| format!("rendezvous short_id '{short_id_hex}' must decode to 8 bytes"))?;
+
+        let sni = inner
+            .join_sni
+            .clone()
+            .unwrap_or_else(|| cfg.rendezvous_sni.clone());
+
+        let reflector_ports = crate::rendezvous_client::parse_reflector_ports(&cfg.reflector_ports)?;
+
+        let network_key = match inner.join_network_key_hex.as_deref() {
+            Some(hex_str) => Some(decode_hex32(hex_str, "join_network_key_hex")?),
+            None => None,
+        };
+
+        let node_keys = NodeKeyPair::from_secrets(
+            *inner.node_keys.ed25519_secret_bytes(),
+            *inner.node_keys.x25519_secret_bytes(),
+        );
+        Ok(Some(RendezvousBootstrapInfo {
+            node_keys,
+            network_id: inner.network_id,
+            rendezvous_addr,
+            server_pubkey,
+            sni,
+            short_id,
+            reflector_ports,
+            network_key,
+            so_mark: inner.so_mark,
+        }))
     }
 
     pub async fn panel_dir(&self) -> Option<PathBuf> {
@@ -755,8 +1005,41 @@ impl DaemonState {
         let sessions = plane.sessions.lock().await;
         let router = plane.router.read().await;
         let active_sessions = m.active_sessions.max(sessions.active_session_count());
+        let rendezvous_connected = plane
+            .rendezvous_connected
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let exit_routes_active = plane.exit_route_guard.lock().await.is_some();
+        let competing = core_tun::detect_competing_tun_proxy();
+        let competing_tun_detected = competing.detected;
+        let competing_tun_hint = if competing.detected && !competing.hint_zh.is_empty() {
+            Some(competing.hint_zh)
+        } else {
+            None
+        };
 
-        let (default_exit_node, follow_exit_dns, upstream_dns, peers) =
+        let mut active_peer_endpoints: Vec<PeerEndpointStatus> = {
+            let ep_map = plane.peer_endpoints.read().await;
+            ep_map
+                .iter()
+                .map(|(node_id, pf)| PeerEndpointStatus {
+                    node_id: node_id.to_hex(),
+                    endpoint: pf.endpoint.to_string(),
+                    path_tier: pf.tier.as_str().to_string(),
+                    fitness_score: pf.score,
+                    rtt_ms: pf.rtt_ms,
+                })
+                .collect()
+        };
+        active_peer_endpoints.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+
+        let resolved_exit_node = {
+            let resolver = plane.exit_resolver.read().await;
+            resolver
+                .resolve_for_node(&local_node_id)
+                .map(|r| r.exit_node.to_hex())
+        };
+
+        let (follow_exit_dns, upstream_dns, peers) =
             if let Some(doc) = policy_doc {
                 let peers = doc
                     .nodes
@@ -812,13 +1095,12 @@ impl DaemonState {
                     })
                     .collect();
                 (
-                    doc.exit_policy.default_exit_node.map(|id| id.to_hex()),
                     doc.dns_policy.follow_exit_dns,
                     doc.dns_policy.upstream_dns.clone(),
                     peers,
                 )
             } else {
-                (None, false, None, Vec::new())
+                (false, None, Vec::new())
             };
 
         StatusResponse {
@@ -832,7 +1114,7 @@ impl DaemonState {
             virtual_ipv6: virtual_addrs.ipv6.to_string(),
             epoch,
             exit_mode,
-            default_exit_node,
+            default_exit_node: resolved_exit_node,
             follow_exit_dns,
             upstream_dns,
             so_mark: format!("0x{:x}", so_mark),
@@ -846,6 +1128,11 @@ impl DaemonState {
             roamed_events: m.roamed_events,
             active_sessions,
             rtt_ewma_ms: m.rtt_ewma_ms,
+            rendezvous_connected,
+            exit_routes_active,
+            competing_tun_detected,
+            competing_tun_hint,
+            active_peer_endpoints,
             peers,
         }
     }
@@ -882,6 +1169,10 @@ impl DaemonState {
                             join_expiry_sec: inner.join_expiry_sec,
                             join_network_name: inner.join_network_name.clone(),
                             join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                            join_short_id_hex: inner.join_short_id_hex.clone(),
+                            join_server_pubkey_hex: inner.join_server_pubkey_hex.clone(),
+                            join_sni: inner.join_sni.clone(),
+                            join_network_key_hex: inner.join_network_key_hex.clone(),
                         };
                         atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
                             .map_err(ApplyPolicyError::PersistenceFailed)?;
@@ -980,6 +1271,10 @@ impl DaemonState {
 
         let network_id_hex = invite.network_id.to_hex();
         let root_pubkey_hex = hex::encode(invite.root_pubkey);
+        let short_id_hex = hex::encode(invite.short_id);
+        let server_pubkey_hex = invite.server_pubkey.map(hex::encode);
+        let sni = invite.sni.clone();
+        let network_key_hex = invite.network_key.map(hex::encode);
 
         let (plane_to_reip, local_node_id, new_addrs) = {
             let mut inner = self.inner.write().await;
@@ -988,6 +1283,10 @@ impl DaemonState {
             inner.join_expiry_sec = Some(invite.expiry_sec);
             inner.join_network_name = invite.network_name.clone();
             inner.join_root_pubkey_hex = Some(root_pubkey_hex.clone());
+            inner.join_short_id_hex = Some(short_id_hex.clone());
+            inner.join_server_pubkey_hex = server_pubkey_hex.clone();
+            inner.join_sni = sni.clone();
+            inner.join_network_key_hex = network_key_hex.clone();
 
             let reip = if !inner.has_cli_root_override {
                 let local_node_id = inner.node_keys.node_id();
@@ -1017,6 +1316,10 @@ impl DaemonState {
                     join_expiry_sec: inner.join_expiry_sec,
                     join_network_name: inner.join_network_name.clone(),
                     join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                    join_short_id_hex: inner.join_short_id_hex.clone(),
+                    join_server_pubkey_hex: inner.join_server_pubkey_hex.clone(),
+                    join_sni: inner.join_sni.clone(),
+                    join_network_key_hex: inner.join_network_key_hex.clone(),
                 };
                 atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
                     .map_err(ClientJoinError::PersistenceFailed)?;
@@ -1055,6 +1358,184 @@ impl DaemonState {
             rendezvous_addr: invite.rendezvous_addr,
             expiry_sec: invite.expiry_sec,
             network_name: invite.network_name,
+        })
+    }
+
+    pub async fn set_client_exit_json(
+        &self,
+        body: &[u8],
+    ) -> Result<ClientExitResponse, ClientExitError> {
+        let req: ClientExitRequest = serde_json::from_slice(body).map_err(|e| {
+            ClientExitError::InvalidJson(format!("invalid exit control JSON: {e}"))
+        })?;
+
+        let target_exit: Option<NodeId> = match req.exit_node_id.as_deref() {
+            None => None,
+            Some(raw) => {
+                let id = NodeId::from_hex(raw.trim()).map_err(|e| {
+                    ClientExitError::InvalidNodeId(format!(
+                        "exit_node_id 必须是 64 位十六进制节点 ID: {e}"
+                    ))
+                })?;
+                Some(id)
+            }
+        };
+
+        let (plane, local_node_id, tun_name, tun_mode, tun_active, join_rdv_addr) = {
+            let inner = self.inner.read().await;
+            (
+                inner.plane.clone(),
+                inner.node_keys.node_id(),
+                inner.tun_name.clone(),
+                inner.tun_mode.clone(),
+                inner.tun_active,
+                inner.join_rendezvous_addr.clone(),
+            )
+        };
+
+        {
+            let mut resolver = plane.exit_resolver.write().await;
+            let mut pol = resolver.policy().clone();
+            pol.per_node_exit.remove(&local_node_id.to_hex());
+            pol.default_exit_node = target_exit;
+            resolver.update_policy(pol);
+        }
+
+        let competing = core_tun::detect_competing_tun_proxy();
+        let competing_tun_detected = competing.detected;
+        let competing_tun_hint = if competing.detected && !competing.hint_zh.is_empty() {
+            Some(competing.hint_zh)
+        } else {
+            None
+        };
+
+        let (routes_applied, message) = if target_exit.is_none()
+            || req.apply_system_routes == Some(false)
+        {
+            let had_guard = {
+                let mut guard_slot = plane.exit_route_guard.lock().await;
+                if let Some(mut guard) = guard_slot.take() {
+                    guard.teardown();
+                    true
+                } else {
+                    false
+                }
+            };
+            let msg = if target_exit.is_none() {
+                if had_guard {
+                    "已恢复直连模式，并已自动清理系统全流量出口路由。".to_string()
+                } else {
+                    "已恢复直连模式（当前不走出口节点）。".to_string()
+                }
+            } else if had_guard {
+                "已更新出口节点偏好，并已撤除系统全流量出口路由。".to_string()
+            } else {
+                "已更新本机出口节点偏好（未写入系统全流量路由）。".to_string()
+            };
+            (false, msg)
+        } else if req.apply_system_routes == Some(true) {
+            #[cfg(target_os = "windows")]
+            {
+                if tun_active && tun_mode == "auto" {
+                    let mut bypass_ips = Vec::new();
+                    if let Some(ref raw_rdv) = join_rdv_addr {
+                        if let Ok(sock) = raw_rdv.parse::<SocketAddr>() {
+                            if let IpAddr::V4(v4) = sock.ip() {
+                                bypass_ips.push(v4);
+                            }
+                        }
+                    }
+                    {
+                        let known = plane.known_peers.read().await;
+                        for peer in known.values() {
+                            if let IpAddr::V4(v4) = peer.addr.ip() {
+                                if !bypass_ips.contains(&v4) {
+                                    bypass_ips.push(v4);
+                                }
+                            }
+                        }
+                    }
+                    {
+                        let eps = plane.peer_endpoints.read().await;
+                        for pf in eps.values() {
+                            if let IpAddr::V4(v4) = pf.endpoint.ip() {
+                                if !bypass_ips.contains(&v4) {
+                                    bypass_ips.push(v4);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut guard_slot = plane.exit_route_guard.lock().await;
+                    if let Some(ref mut guard) = *guard_slot {
+                        for ip in bypass_ips {
+                            let _ = guard.add_bypass_ip(ip);
+                        }
+                        let msg = if competing_tun_detected {
+                            "已切换出口节点并保持系统全流量路由；注意检测到本机存在其他代理 TUN，可能会抢占默认流量。".to_string()
+                        } else {
+                            "已切换出口节点，系统全流量路由保持生效（切回直连或退出客户端会自动还原）。".to_string()
+                        };
+                        (true, msg)
+                    } else {
+                        match core_tun::WindowsExitRouteGuard::enable_exit_routes(
+                            &tun_name,
+                            None,
+                            &bypass_ips,
+                        ) {
+                            Ok(guard) => {
+                                *guard_slot = Some(guard);
+                                let msg = if competing_tun_detected {
+                                    "已切换出口节点并写入系统全流量路由；注意检测到本机存在其他代理 TUN，可能会覆盖 VeilMesh 路由。".to_string()
+                                } else {
+                                    "已切换出口节点并启用系统全流量路由（切回直连或退出客户端会自动还原）。".to_string()
+                                };
+                                (true, msg)
+                            }
+                            Err(err) => (
+                                false,
+                                format!(
+                                    "已切换出口节点，但安装系统全流量路由失败（请确认以管理员身份运行）：{err}"
+                                ),
+                            ),
+                        }
+                    }
+                } else {
+                    (
+                        false,
+                        format!(
+                            "已切换本机出口节点，但当前未处于系统虚拟网卡模式（tun_mode={tun_mode}, tun_active={tun_active}），未写入系统默认路由。"
+                        ),
+                    )
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = (&tun_name, &tun_mode, tun_active, &join_rdv_addr);
+                (
+                    false,
+                    "已切换本机出口节点（非 Windows 平台请通过路由器 fw4 或系统路由表管理全局出口）。".to_string(),
+                )
+            }
+        } else {
+            let active = plane.exit_route_guard.lock().await.is_some();
+            let msg = if active {
+                "已切换本机出口节点，现有系统全流量路由保持生效。".to_string()
+            } else {
+                "已更新本机出口节点偏好（未改动系统路由表）。".to_string()
+            };
+            (active, msg)
+        };
+
+        let exit_routes_active = plane.exit_route_guard.lock().await.is_some();
+        Ok(ClientExitResponse {
+            ok: true,
+            exit_node_id: target_exit.map(|id| id.to_hex()),
+            routes_applied,
+            exit_routes_active,
+            competing_tun_detected,
+            competing_tun_hint,
+            message,
         })
     }
 

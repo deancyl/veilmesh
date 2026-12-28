@@ -1,9 +1,11 @@
 use core_identity::{NodeKeyPair, RootKeyPair};
+use core_nat::{probe_dual_port_reflector, DualPortReflector};
 use core_stealthtls::{PaddingScheme, StealthClientConfig, StealthServerConfig, StealthStream};
 use rand::rngs::OsRng;
 use rendezvous_server::{
-    current_unix_sec, encode_frame, policy_put_digest, registration_digest, run_server,
-    ClientMessage, FrameBuffer, RendezvousConfig, ServerMessage,
+    current_unix_sec, encode_frame, policy_put_digest, registration_digest,
+    registration_digest_with_bucket, run_server, ClientMessage, FrameBuffer, PeerEndpointEntry,
+    RendezvousConfig, ServerMessage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -47,8 +49,18 @@ async fn recv_resp(stream: &mut StealthStream) -> ServerMessage {
 }
 
 fn signed_register(key: &NodeKeyPair, blob: &str, ttl_sec: u64, ts: u64) -> ClientMessage {
+    signed_register_with_bucket(key, blob, ttl_sec, ts, None)
+}
+
+fn signed_register_with_bucket(
+    key: &NodeKeyPair,
+    blob: &str,
+    ttl_sec: u64,
+    ts: u64,
+    network_bucket: Option<&str>,
+) -> ClientMessage {
     let node_id = key.node_id();
-    let digest = registration_digest(&node_id, ts, blob);
+    let digest = registration_digest_with_bucket(&node_id, ts, blob, network_bucket);
     let sig = key.sign(&digest);
     ClientMessage::RegisterEndpoints {
         node_id: node_id.to_hex(),
@@ -56,6 +68,7 @@ fn signed_register(key: &NodeKeyPair, blob: &str, ttl_sec: u64, ts: u64) -> Clie
         ttl_sec,
         timestamp_sec: ts,
         signature_hex: hex::encode(sig),
+        network_bucket: network_bucket.map(str::to_string),
     }
 }
 
@@ -142,6 +155,7 @@ async fn e2e_rendezvous_auth_mailbox_guards_and_probe_fallback() {
             ttl_sec: 120,
             timestamp_sec: now,
             signature_hex: hex::encode(hijack_sig),
+            network_bucket: None,
         },
     )
     .await;
@@ -320,5 +334,274 @@ async fn e2e_rendezvous_auth_mailbox_guards_and_probe_fallback() {
     assert_eq!(
         recv_resp(&mut peer_a).await,
         ServerMessage::SplitOutboundDisabled
+    );
+}
+
+#[tokio::test]
+async fn e2e_bucket_peer_discovery_isolation_and_punch_spoof_rejection() {
+    let fallback_addr = spawn_mock_fallback().await;
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmshort2";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+
+    tokio::spawn(async move {
+        let _ = run_server(listener, cfg).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+
+    let mut peer_a = StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+        .await
+        .unwrap();
+    let mut peer_b = StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+        .await
+        .unwrap();
+    let mut peer_c = StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+        .await
+        .unwrap();
+    let mut unreg = StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+        .await
+        .unwrap();
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let key_c = NodeKeyPair::generate();
+    let now = current_unix_sec();
+
+    let bucket_1 = hex::encode(blake3::hash(b"veilmesh-rdv-bucket-v1-net1").as_bytes());
+    let bucket_2 = hex::encode(blake3::hash(b"veilmesh-rdv-bucket-v1-net2").as_bytes());
+
+    // Unregistered connection cannot list peers or send PunchSync.
+    send_req(
+        &mut unreg,
+        &ClientMessage::ListNetworkPeers {
+            network_bucket: bucket_1.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut unreg).await,
+        ServerMessage::Error { .. }
+    ));
+    send_req(
+        &mut unreg,
+        &ClientMessage::PunchSync {
+            from_node_id: key_a.node_id().to_hex(),
+            target_node_id: key_b.node_id().to_hex(),
+            e2ee_envelope: "spoof-unreg".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut unreg).await,
+        ServerMessage::Error { .. }
+    ));
+
+    // Register A & B in bucket_1, C in bucket_2.
+    send_req(
+        &mut peer_a,
+        &signed_register_with_bucket(&key_a, "blob-a", 120, now, Some(&bucket_1)),
+    )
+    .await;
+    assert_eq!(recv_resp(&mut peer_a).await, ServerMessage::Ack);
+
+    send_req(
+        &mut peer_b,
+        &signed_register_with_bucket(&key_b, "blob-b", 120, now, Some(&bucket_1)),
+    )
+    .await;
+    assert_eq!(recv_resp(&mut peer_b).await, ServerMessage::Ack);
+
+    send_req(
+        &mut peer_c,
+        &signed_register_with_bucket(&key_c, "blob-c", 120, now, Some(&bucket_2)),
+    )
+    .await;
+    assert_eq!(recv_resp(&mut peer_c).await, ServerMessage::Ack);
+
+    // Same-bucket visibility: A sees B (not itself, not C).
+    send_req(
+        &mut peer_a,
+        &ClientMessage::ListNetworkPeers {
+            network_bucket: bucket_1.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut peer_a).await,
+        ServerMessage::NetworkPeers {
+            peers: vec![PeerEndpointEntry {
+                node_id: key_b.node_id().to_hex(),
+                e2ee_endpoints_blob: "blob-b".into(),
+            }],
+        }
+    );
+
+    // Cross-bucket isolation: C cannot query bucket_1, and listing bucket_2 returns empty.
+    send_req(
+        &mut peer_c,
+        &ClientMessage::ListNetworkPeers {
+            network_bucket: bucket_1.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut peer_c).await,
+        ServerMessage::Error { .. }
+    ));
+    send_req(
+        &mut peer_c,
+        &ClientMessage::ListNetworkPeers {
+            network_bucket: bucket_2,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut peer_c).await,
+        ServerMessage::NetworkPeers { peers: vec![] }
+    );
+
+    // Spoofed PunchSync from C claiming to be A MUST be rejected.
+    send_req(
+        &mut peer_c,
+        &ClientMessage::PunchSync {
+            from_node_id: key_a.node_id().to_hex(),
+            target_node_id: key_b.node_id().to_hex(),
+            e2ee_envelope: "spoofed-from-c".into(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut peer_c).await,
+        ServerMessage::Error { .. }
+    ));
+}
+
+#[tokio::test]
+async fn dual_port_reflector_binds_and_serves_probes() {
+    let reflector = DualPortReflector::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .unwrap();
+    let p1 = reflector.primary_addr();
+    let p2 = reflector.secondary_addr();
+    let tasks = reflector.spawn_serve();
+
+    let res = probe_dual_port_reflector(p1, p2, std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(res.same_mapping);
+    assert_eq!(res.primary_mapped, res.local_addr);
+    assert_eq!(res.nat_hint, core_nat::NatType::Open);
+
+    reflector.shutdown();
+    for t in tasks {
+        let _ = t.await;
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires live VPS env vars: VEILMESH_LIVE_ADDR, VEILMESH_LIVE_PUBKEY, VEILMESH_LIVE_SHORT_ID, VEILMESH_LIVE_SNI"]
+async fn live_vps_stealthtls_handshake_and_zero_knowledge_roundtrip() {
+    let addr = std::env::var("VEILMESH_LIVE_ADDR").expect("VEILMESH_LIVE_ADDR required");
+    let pub_hex = std::env::var("VEILMESH_LIVE_PUBKEY").expect("VEILMESH_LIVE_PUBKEY required");
+    let short_hex =
+        std::env::var("VEILMESH_LIVE_SHORT_ID").unwrap_or_else(|_| "766d73686f727431".into());
+    let sni =
+        std::env::var("VEILMESH_LIVE_SNI").unwrap_or_else(|_| "www.microsoft.com".into());
+
+    let pub_bytes: [u8; 32] = hex::decode(pub_hex.trim())
+        .expect("valid hex pubkey")
+        .try_into()
+        .expect("32-byte X25519 pubkey");
+    let short_id: [u8; 8] = hex::decode(short_hex.trim())
+        .expect("valid hex short_id")
+        .try_into()
+        .expect("8-byte short_id");
+
+    let cli_cfg = StealthClientConfig {
+        server_name: sni,
+        server_public_key: pub_bytes,
+        short_id,
+        padding: PaddingScheme::default(),
+    };
+
+    let t0 = std::time::Instant::now();
+    let tcp = TcpStream::connect(&addr).await.expect("tcp connect VPS");
+    let tcp_ms = t0.elapsed().as_millis();
+
+    let t1 = std::time::Instant::now();
+    let mut stream = StealthStream::connect(tcp, &cli_cfg)
+        .await
+        .expect("StealthTLS v2 handshake to live VPS");
+    let hs_ms = t1.elapsed().as_millis();
+
+    let node = NodeKeyPair::generate();
+    let root = RootKeyPair::generate();
+    let now = current_unix_sec();
+
+    let t2 = std::time::Instant::now();
+    send_req(
+        &mut stream,
+        &signed_register(&node, "live-smoke-cipher-blob", 60, now),
+    )
+    .await;
+    assert_eq!(recv_resp(&mut stream).await, ServerMessage::Ack);
+    let reg_ms = t2.elapsed().as_millis();
+
+    let net_id_hex = root.network_id().to_hex();
+    send_req(
+        &mut stream,
+        &signed_policy_put(&root, 1, "live-smoke-policy-v1"),
+    )
+    .await;
+    assert_eq!(recv_resp(&mut stream).await, ServerMessage::Ack);
+
+    send_req(
+        &mut stream,
+        &ClientMessage::GetPolicySnapshot {
+            network_id: net_id_hex.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::PolicySnapshot {
+            network_id: net_id_hex,
+            epoch: 1,
+            signed_e2ee_blob: "live-smoke-policy-v1".into(),
+        }
+    );
+
+    send_req(
+        &mut stream,
+        &ClientMessage::MeshRelayRequest {
+            target_node_id: node.node_id().to_hex(),
+            payload: "blocked".into(),
+        },
+    )
+    .await;
+    assert_eq!(recv_resp(&mut stream).await, ServerMessage::RelayDisabled);
+
+    println!(
+        "LIVE_VPS_OK tcp_ms={tcp_ms} stealthtls_hs_ms={hs_ms} register_rtt_ms={reg_ms}"
     );
 }

@@ -7,7 +7,8 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use node_daemon::{
-    run_openwrt_doctor, serve_http, CliTunMode, DaemonConfig, DaemonRuntime, DaemonState,
+    run_openwrt_doctor, serve_http, spawn_rendezvous_loop, CliTunMode, DaemonConfig, DaemonRuntime,
+    DaemonState, RendezvousClientConfig,
 };
 
 #[tokio::main]
@@ -169,12 +170,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let rdv_bootstrap = state.rendezvous_bootstrap(&cfg).await?;
+
+    #[cfg(target_os = "windows")]
+    if cfg.apply_exit_routes && cfg.exit_peer.is_some() && cfg.tun_mode == CliTunMode::Auto {
+        let mut bypass_ips = Vec::new();
+        if let Some(ref b) = rdv_bootstrap {
+            if let std::net::IpAddr::V4(v4) = b.rendezvous_addr.ip() {
+                bypass_ips.push(v4);
+            }
+        }
+        {
+            let known = plane.known_peers.read().await;
+            for peer in known.values() {
+                if let std::net::IpAddr::V4(v4) = peer.addr.ip() {
+                    if !bypass_ips.contains(&v4) {
+                        bypass_ips.push(v4);
+                    }
+                }
+            }
+        }
+        if runtime.is_some() {
+            match core_tun::WindowsExitRouteGuard::enable_exit_routes(
+                &cfg.tun_name,
+                None,
+                &bypass_ips,
+            ) {
+                Ok(guard) => {
+                    info!(
+                        tun_name = %cfg.tun_name,
+                        bypass_count = bypass_ips.len(),
+                        "Windows split exit routes enabled (0.0.0.0/1, 128.0.0.0/1)"
+                    );
+                    *plane.exit_route_guard.lock().await = Some(guard);
+                }
+                Err(err) => {
+                    warn!(error = %err, "Failed to install Windows exit routes");
+                }
+            }
+        }
+    }
+
+    let rdv_task = if let Some(boot) = rdv_bootstrap {
+        let rdv_cfg = RendezvousClientConfig {
+            rendezvous_addr: boot.rendezvous_addr,
+            server_pubkey: boot.server_pubkey,
+            sni: boot.sni,
+            short_id: boot.short_id,
+            reflector_ports: boot.reflector_ports,
+            so_mark: Some(boot.so_mark),
+            network_key: boot.network_key,
+        };
+        info!(
+            rendezvous = %rdv_cfg.rendezvous_addr,
+            sni = %rdv_cfg.sni,
+            reflector_ports = ?rdv_cfg.reflector_ports,
+            "Starting rendezvous auto-discovery & VMP1 punch loop"
+        );
+        Some(spawn_rendezvous_loop(
+            rdv_cfg,
+            boot.node_keys,
+            boot.network_id,
+            Arc::clone(&udp_sock),
+            plane.clone(),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
     let http_task = tokio::spawn(serve_http(api_listener, state, shutdown_rx));
 
     tokio::signal::ctrl_c().await?;
     info!("Shutdown signal received, stopping VeilMesh daemon");
     let _ = shutdown_tx.send(true);
     let _ = http_task.await;
+    if let Some(task) = rdv_task {
+        let _ = task.await;
+    }
+    if let Some(mut guard) = plane.exit_route_guard.lock().await.take() {
+        guard.teardown();
+    }
     if let Some(mut rt) = runtime {
         rt.shutdown().await;
     }

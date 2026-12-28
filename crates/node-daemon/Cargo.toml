@@ -10,6 +10,8 @@ name = "veilmesh-daemon"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
+chacha20poly1305.workspace = true
 clap.workspace = true
 core-identity = { path = "../core-identity" }
 core-mesh = { path = "../core-mesh" }
@@ -19,6 +21,8 @@ core-obfudp = { path = "../core-obfudp" }
 core-stealthtls = { path = "../core-stealthtls" }
 core-tun = { path = "../core-tun" }
 hex.workspace = true
+rand.workspace = true
+rendezvous-server = { path = "../rendezvous-server" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -28,6 +32,4 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 core-ffi = { path = "../core-ffi" }
-rand.workspace = true
-rendezvous-server = { path = "../rendezvous-server" }
 x25519-dalek.workspace = true

@@ -113,7 +113,8 @@ return view.extend({
 
 		function handleApply() {
 			ui.showModal('应用 fw4 规则', [
-				E('p', {}, '确定要原子应用 table inet veilmesh 规则集吗？操作前请确认 SO_MARK 与 OpenClash/PassWall 设置。'),
+				E('p', {}, '确定要写入并启用独立的 table inet veilmesh 规则表吗？'),
+				E('p', { 'style': 'color:#555;font-size:13px;' }, '安全保障：此操作仅触及独立隔离的 table inet veilmesh，绝不会修改或删除您原有的 OpenClash、Tailscale 或 EasyTier 规则。'),
 				E('div', { 'class': 'right' }, [
 					E('button', {
 						'class': 'btn',
@@ -130,7 +131,7 @@ return view.extend({
 							callFw4Apply().then(function (res) {
 								ui.hideModal();
 								if (res && res.ok) {
-									ui.addNotification(null, E('p', 'fw4 规则已应用。'), 'info');
+									ui.addNotification(null, E('p', 'fw4 规则已应用（仅更新 table inet veilmesh）。'), 'info');
 								} else {
 									ui.addNotification(null, E('p', 'fw4 应用失败：' + ((res && res.error) || '未知错误')), 'error');
 								}
@@ -147,7 +148,8 @@ return view.extend({
 
 		function handleTeardown() {
 			ui.showModal('卸载 fw4 规则', [
-				E('p', {}, '确定要删除 table inet veilmesh 吗？这不会删除 OpenClash/PassWall 自有规则表。'),
+				E('p', {}, '确定要移除 table inet veilmesh 规则表吗？'),
+				E('p', { 'style': 'color:#555;font-size:13px;' }, '安全保障：卸载操作仅删除 VeilMesh 专属的独立表 table inet veilmesh，绝不会触碰、修改或删除您原有的 OpenClash、Tailscale 或 EasyTier 规则。'),
 				E('div', { 'class': 'right' }, [
 					E('button', {
 						'class': 'btn',
@@ -164,7 +166,7 @@ return view.extend({
 							callFw4Teardown().then(function (res) {
 								ui.hideModal();
 								if (res && res.ok) {
-									ui.addNotification(null, E('p', 'fw4 规则已卸载。'), 'info');
+									ui.addNotification(null, E('p', 'fw4 规则已安全卸载（原有代理与组网规则未受影响）。'), 'info');
 								} else {
 									ui.addNotification(null, E('p', 'fw4 卸载失败：' + ((res && res.error) || '未知错误')), 'error');
 								}
@@ -182,18 +184,26 @@ return view.extend({
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, 'OpenClash / PassWall 共存与 fw4 诊断'),
 			E('div', { 'class': 'cbi-map-descr' },
-				'查看 OpenClash / PassWall / HomeProxy 旁路 Hook 状态与 veilmesh-fw4.sh doctor 7 项诊断结果，并提供安全的 fw4 规则一键应用/卸载操作。'
+				'一键检查路由器上的 OpenClash / PassWall / HomeProxy 旁路状态与 7 项防火墙健康体检，确保组网与代理工具和平共存、不冲突不断网。'
+			),
+			E('div', { 'class': 'alert-message notice', 'style': 'margin-bottom:12px;' },
+				'安全隔离承诺：应用或卸载 VeilMesh fw4 规则仅操作独立隔离的 table inet veilmesh，绝不会修改或删除您路由器中已有的 OpenClash、Tailscale 或 EasyTier 规则。即使随时卸载，原有网络与代理配置也完好无损。'
 			),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '共存 Hook 状态'),
+				E('h3', {}, '共存环境检查'),
 				coexistenceBox
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, '7 项 doctor 诊断报告'),
+				E('h3', {}, '7 项防火墙健康体检（doctor）'),
 				doctorBox
 			]),
 			E('div', { 'class': 'cbi-section' }, [
-				E('h3', {}, 'fw4 规则操作'),
+				E('h3', {}, 'fw4 规则安全操作'),
+				E('div', { 'class': 'cbi-section-descr', 'style': 'margin-bottom:10px;' }, [
+					E('div', {}, '• 重新检测：只读刷新上方全部检查项，不改动任何防火墙规则。'),
+					E('div', {}, '• 应用 fw4 规则：仅向独立隔离的 table inet veilmesh 写入 VeilMesh 转发与防回环规则，不动 OpenClash / Tailscale / EasyTier。'),
+					E('div', {}, '• 卸载 fw4 规则：仅清理并移除 table inet veilmesh 这一张表，完全不影响其他代理或组网工具。')
+				]),
 				E('div', { 'class': 'cbi-page-actions' }, [
 					E('button', {
 						'class': 'cbi-button cbi-button-action',
