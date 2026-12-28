@@ -1,11 +1,14 @@
+pub mod invite;
 pub mod ip;
 pub mod keys;
 pub mod policy;
 
+pub use invite::{sign_invite, InviteUri};
 pub use ip::VirtualAddrs;
 pub use keys::{verify_ed25519, NetworkId, NodeId, NodeKeyPair, RootKeyPair};
 pub use policy::{
     DnsPolicy, ExitMode, ExitPolicy, NodeEntry, NodeRole, PolicyDocument, SignedPolicyDocument,
+    SplitRouteRule, SubnetRouteRule,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +25,10 @@ pub enum IdentityError {
     NetworkMismatch,
     #[error("stale policy epoch {got} (must be > {min_exclusive})")]
     StaleEpoch { got: u64, min_exclusive: u64 },
+    #[error("invite expired at {expiry_sec} (now {now_sec})")]
+    InviteExpired { expiry_sec: u64, now_sec: u64 },
+    #[error("invalid invite URI: {0}")]
+    InvalidInviteUri(String),
     #[error("serialization error: {0}")]
     Serialization(String),
 }
@@ -114,5 +121,71 @@ mod tests {
         doc.revoked_nodes.insert(phone.node_id().to_hex());
         assert!(!doc.is_node_authorized(&phone.node_id()));
         assert!(doc.find_node(&phone.node_id()).is_none());
+    }
+
+    #[test]
+    fn policy_subnet_and_split_rules_backwards_compat_and_signing() {
+        let root = RootKeyPair::generate();
+        let net_id = root.network_id();
+        let openwrt = NodeKeyPair::generate();
+
+        // Legacy JSON without subnet_routes / split_rules must deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "network_id": net_id.to_hex(),
+            "epoch": 1,
+            "issued_at": 1_700_000_000u64,
+            "nodes": [],
+            "revoked_nodes": [],
+            "exit_policy": {
+                "default_exit_node": null,
+                "per_node_exit": {},
+                "exit_mode": "openwrt_passthrough"
+            },
+            "dns_policy": {
+                "upstream_dns": null,
+                "follow_exit_dns": false
+            }
+        });
+        let legacy_doc: PolicyDocument =
+            serde_json::from_value(legacy_json).expect("legacy policy JSON must deserialize");
+        assert!(legacy_doc.subnet_routes.is_empty());
+        assert!(legacy_doc.split_rules.is_empty());
+
+        // Round-trip canonical JSON signing with populated subnet_routes and split_rules.
+        let mut doc = PolicyDocument::new(net_id, 2, 1_700_000_010);
+        doc.subnet_routes.push(SubnetRouteRule {
+            cidr: "192.168.10.0/24".into(),
+            via_node_id: openwrt.node_id(),
+            comment: Some("home-lan".into()),
+        });
+        doc.split_rules.push(SplitRouteRule {
+            match_type: "domain_suffix".into(),
+            pattern: "example.com".into(),
+            action: "stealth_outbound".into(),
+            priority: 100,
+        });
+
+        let signed = doc.sign(&root).expect("sign policy with routes");
+        let wire = serde_json::to_vec(&signed).expect("serialize signed policy");
+        let decoded: SignedPolicyDocument =
+            serde_json::from_slice(&wire).expect("deserialize signed policy");
+        assert_eq!(decoded.document.subnet_routes, doc.subnet_routes);
+        assert_eq!(decoded.document.split_rules, doc.split_rules);
+        assert!(decoded.verify(&root.public_key(), 1).is_ok());
+
+        // Tampering with subnet_routes or split_rules must break signature verification.
+        let mut tampered_subnet = decoded.clone();
+        tampered_subnet.document.subnet_routes[0].cidr = "10.0.0.0/8".into();
+        assert!(matches!(
+            tampered_subnet.verify(&root.public_key(), 1),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut tampered_split = decoded.clone();
+        tampered_split.document.split_rules[0].priority = 1;
+        assert!(matches!(
+            tampered_split.verify(&root.public_key(), 1),
+            Err(IdentityError::InvalidSignature)
+        ));
     }
 }

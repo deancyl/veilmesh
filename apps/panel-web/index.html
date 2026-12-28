@@ -19,6 +19,8 @@
       <div class="topbar-actions">
         <span id="connBadge" class="badge badge-info">探测后端中…</span>
         <span id="modeBadge" class="badge badge-ok">内网直连模式</span>
+        <span id="verifyBadge" class="badge badge-warn">实验性 / 待真机验证</span>
+        <a href="/client/" class="btn btn-sm">终端用户面板</a>
         <button id="btnToggleMode" type="button" class="btn">切换为零知识公网模式</button>
         <button id="btnRefresh" type="button" class="btn">刷新状态</button>
       </div>
@@ -74,6 +76,86 @@
             </thead>
             <tbody id="nodesTableBody"></tbody>
           </table>
+        </div>
+      </section>
+
+      <!-- Routing Table & Split Rules -->
+      <section class="card span-12">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">路由表与分流规则管控</h2>
+            <p class="card-desc">管理子网路由（subnet_routes）与域名/关键词/CIDR 分流规则（split_rules），与 Rust PolicyDocument 规范 JSON 保持一致</p>
+          </div>
+          <div class="row-inline">
+            <span id="routesSourceBadge" class="badge badge-neutral">随策略同步</span>
+            <button id="btnSyncRoutes" type="button" class="btn btn-sm">同步 /api/routes</button>
+          </div>
+        </div>
+
+        <div class="routing-grid">
+          <div class="routing-pane">
+            <div class="pane-header">
+              <h3>子网路由（subnet_routes）</h3>
+              <span id="subnetCountBadge" class="badge badge-neutral">0 条</span>
+            </div>
+            <div class="inline-form">
+              <input id="inputSubnetCidr" type="text" class="mono" placeholder="CIDR，例如 192.168.10.0/24" />
+              <select id="selectSubnetVia"></select>
+              <input id="inputSubnetComment" type="text" placeholder="备注（可选，如家庭内网）" />
+              <button id="btnAddSubnetRoute" type="button" class="btn btn-primary btn-sm">添加路由</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>目标网段 (CIDR)</th>
+                    <th>下一跳节点</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="subnetRoutesBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="routing-pane">
+            <div class="pane-header">
+              <h3>分流规则（split_rules）</h3>
+              <span id="splitCountBadge" class="badge badge-neutral">0 条</span>
+            </div>
+            <div class="inline-form inline-form-split">
+              <select id="selectSplitMatchType">
+                <option value="domain_suffix">域名后缀 (domain_suffix)</option>
+                <option value="exact_domain">精确域名 (exact_domain)</option>
+                <option value="keyword">关键词 (keyword)</option>
+                <option value="cidr">CIDR 网段 (cidr)</option>
+              </select>
+              <input id="inputSplitPattern" type="text" class="mono" placeholder="匹配值，如 example.com" />
+              <select id="selectSplitAction">
+                <option value="direct">直连 (direct)</option>
+                <option value="openwrt_exit">OpenWrt 出口 (openwrt_exit)</option>
+                <option value="stealth_outbound">Stealth 出站 (stealth_outbound)</option>
+                <option value="block">阻断 (block)</option>
+              </select>
+              <input id="inputSplitPriority" type="number" min="0" max="65535" value="100" title="优先级（数字越小越优先）" />
+              <button id="btnAddSplitRule" type="button" class="btn btn-primary btn-sm">添加规则</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>优先级</th>
+                    <th>匹配类型</th>
+                    <th>匹配内容</th>
+                    <th>动作</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="splitRulesBody"></tbody>
+              </table>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -171,6 +253,85 @@
         </div>
       </section>
 
+      <!-- 30-second Join Invite URI -->
+      <section class="card span-6" style="grid-column: span 6;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">一键入网邀请码（veilmesh://join）</h2>
+            <p class="card-desc">签发与校验 30 秒入网邀请链接；Ed25519 Root 私钥仅驻留浏览器内存，绝不落盘或上传</p>
+          </div>
+          <span id="inviteStatusBadge" class="badge badge-neutral">待生成/待验证</span>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="inputInviteRdv">Rendezvous 信令地址</label>
+          <input id="inputInviteRdv" type="text" placeholder="例如：rdv.example.com:8443" value="rdv.example.com:8443" />
+        </div>
+
+        <div class="row-inline" style="flex-wrap: nowrap;">
+          <div class="field-group" style="flex: 1;">
+            <label class="field-label" for="inputInviteName">网络名称（可选）</label>
+            <input id="inputInviteName" type="text" placeholder="例如：家庭组网 Mesh" />
+          </div>
+          <div class="field-group" style="flex: 1;">
+            <label class="field-label" for="selectInviteExpiry">有效期</label>
+            <select id="selectInviteExpiry">
+              <option value="3600">1 小时</option>
+              <option value="86400" selected>24 小时</option>
+              <option value="604800">7 天</option>
+              <option value="0">永不过期 (exp=0)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="inputInviteShortId">Short ID（可选，16 位十六进制，留空自动随机）</label>
+          <input id="inputInviteShortId" type="text" class="mono" placeholder="留空自动生成 8 字节随机 Short ID" />
+        </div>
+
+        <div class="row-inline">
+          <button id="btnGenerateInvite" type="button" class="btn btn-primary">生成邀请链接</button>
+          <button id="btnCopyInvite" type="button" class="btn">复制</button>
+          <button id="btnVerifyInvite" type="button" class="btn">解析验证</button>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="txtInviteUri">邀请链接 URI（可生成或粘贴后验证）</label>
+          <textarea id="txtInviteUri" placeholder="veilmesh://join?net=...&rk=...&rdv=...&sid=...&exp=...&sig=..."></textarea>
+        </div>
+
+        <div id="inviteResultBox" class="notice-banner" hidden></div>
+      </section>
+
+      <!-- OpenWrt Coexistence Doctor View -->
+      <section class="card span-6" style="grid-column: span 6;">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">OpenWrt 共存自检视图</h2>
+            <p class="card-desc">展示 fw4 / nftables 与 OpenClash 共存自检报告（OpenWrtDoctorReport），便于快速定位循环路由与 DNS 异常</p>
+          </div>
+          <div class="row-inline">
+            <span id="doctorSourceBadge" class="badge badge-warn">演示示例</span>
+            <button id="btnRefreshDoctor" type="button" class="btn btn-sm">刷新自检</button>
+          </div>
+        </div>
+
+        <div id="doctorMetaBar" class="row-inline"></div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>检查项</th>
+                <th>状态</th>
+                <th>详情 / 修复建议</th>
+              </tr>
+            </thead>
+            <tbody id="doctorChecksBody"></tbody>
+          </table>
+        </div>
+      </section>
+
       <!-- Incremental Log Panel -->
       <section class="card span-12">
         <div class="card-header">
@@ -190,7 +351,7 @@
     </main>
 
     <footer class="footer">
-      <span id="footerApiInfo">API 端点：/api/health · /api/status · /api/policy</span>
+      <span id="footerApiInfo">API 端点：/api/health · /api/status · /api/policy · /api/routes · /api/doctor</span>
       <span>VeilMesh Panel v1 · 纯静态 ES Modules · 零构建依赖</span>
     </footer>
   </div>

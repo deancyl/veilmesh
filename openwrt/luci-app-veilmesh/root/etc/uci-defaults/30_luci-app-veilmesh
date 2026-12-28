@@ -1,0 +1,32 @@
+#!/bin/sh
+# Idempotent uci-defaults initializer for luci-app-veilmesh (OpenWrt 23.05/24.10 & iStoreOS).
+
+set -eu
+
+if command -v uci >/dev/null 2>&1; then
+    if ! uci -q get veilmesh.main >/dev/null 2>&1; then
+        uci -q set veilmesh.main='veilmesh'
+        uci -q set veilmesh.main.enabled='0'
+        uci -q set veilmesh.main.tun_name='vm0'
+        uci -q set veilmesh.main.api_port='18920'
+        uci -q set veilmesh.main.exit_mode='openwrt_passthrough'
+        uci -q set veilmesh.main.so_mark='0x564D'
+        uci -q set veilmesh.main.listen_udp='0.0.0.0:45821'
+        uci -q set veilmesh.main.join_uri=''
+        uci -q set veilmesh.main.openclash_compat='1'
+        uci commit veilmesh
+    fi
+fi
+
+# Clear LuCI index cache so the new menu entry appears immediately.
+rm -f /tmp/luci-indexcache /tmp/luci-modulecache/* 2>/dev/null || true
+
+if [ -x /etc/init.d/rpcd ]; then
+    /etc/init.d/rpcd reload >/dev/null 2>&1 || true
+fi
+
+if [ -x /etc/init.d/uhttpd ]; then
+    /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+fi
+
+exit 0

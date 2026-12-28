@@ -13,10 +13,10 @@ use crate::config::ObfConfig;
 use crate::session::TransportSession;
 use crate::ObfUdpError;
 
-const MSG1_INFO: &[u8] = b"veilmesh-obfudp-msg1-v1";
-const MSG2_INFO: &[u8] = b"veilmesh-obfudp-msg2-v1";
-const TRANSPORT_INFO: &[u8] = b"veilmesh-obfudp-transport-v1";
-const CONFIRM_MAGIC: [u8; 8] = *b"VMOKv100";
+const MSG1_INFO: &[u8] = b"veilmesh-obfudp-msg1-v2";
+const MSG2_INFO: &[u8] = b"veilmesh-obfudp-msg2-v2";
+const TRANSPORT_INFO: &[u8] = b"veilmesh-obfudp-transport-v2";
+const CONFIRM_MAGIC: [u8; 8] = *b"VMOKv200";
 const MAX_CLOCK_SKEW_SEC: u64 = 120;
 
 fn now_sec() -> u64 {
@@ -39,7 +39,10 @@ fn derive_kdf(ikm: &[u8], info: &[u8]) -> ([u8; 32], [u8; 32]) {
     (k1, k2)
 }
 
-/// Noise-IK-style initiator handshake state.
+/// Noise-IK-style initiator handshake state (v2 wire format).
+///
+/// Exchanges 4-byte `sender_index: u32` (LE) inside the encrypted payloads of
+/// Msg1 and Msg2 so both peers learn each other's session index for O(1) demux.
 pub struct InitiatorHandshake {
     config: ObfConfig,
     psk: [u8; 32],
@@ -48,15 +51,18 @@ pub struct InitiatorHandshake {
     s_i_secret: [u8; 32],
     s_r_pub: [u8; 32],
     chaining_key: [u8; 32],
+    sender_index: u32,
 }
 
 impl InitiatorHandshake {
-    /// Produce handshake initiation message (`H1 || e_i_pub || AEAD(s_i_pub || ts || pad)`).
+    /// Produce handshake initiation message:
+    /// `H1 (4B) || e_i_pub (32B) || AEAD(s_i_pub (32B) || ts (8B BE) || sender_index (4B LE) || pad)`.
     pub fn initiate(
         config: ObfConfig,
         psk: [u8; 32],
         s_i_secret: [u8; 32],
         s_r_pub: [u8; 32],
+        sender_index: u32,
     ) -> Result<(Self, Vec<u8>), ObfUdpError> {
         let e_i_secret = StaticSecret::random_from_rng(OsRng);
         let e_i_pub = PublicKey::from(&e_i_secret).to_bytes();
@@ -73,9 +79,10 @@ impl InitiatorHandshake {
         ikm.zeroize();
 
         let pad_len = config.random_pad_len();
-        let mut plaintext = Vec::with_capacity(40 + pad_len);
+        let mut plaintext = Vec::with_capacity(44 + pad_len);
         plaintext.extend_from_slice(&s_i_pub);
         plaintext.extend_from_slice(&now_sec().to_be_bytes());
+        plaintext.extend_from_slice(&sender_index.to_le_bytes());
         if pad_len > 0 {
             let mut pad = vec![0u8; pad_len];
             OsRng.fill_bytes(&mut pad);
@@ -109,13 +116,20 @@ impl InitiatorHandshake {
             s_i_secret,
             s_r_pub,
             chaining_key,
+            sender_index,
         };
         Ok((state, msg))
     }
 
-    /// Consume responder's `msg2` and establish an encrypted `TransportSession`.
+    pub fn sender_index(&self) -> u32 {
+        self.sender_index
+    }
+
+    /// Consume responder's `msg2` and establish an encrypted v2 `TransportSession`.
+    ///
+    /// Expects `H2 (4B) || e_r_pub (32B) || AEAD(CONFIRM_MAGIC (8B) || responder_index (4B LE) || pad)`.
     pub fn finish(self, msg2: &[u8]) -> Result<TransportSession, ObfUdpError> {
-        if msg2.len() < 36 + 8 + 16 {
+        if msg2.len() < 36 + 12 + 16 {
             return Err(ObfUdpError::MalformedPacket);
         }
         if msg2[0..4] != self.config.h2 {
@@ -151,24 +165,33 @@ impl InitiatorHandshake {
             )
             .map_err(|_| ObfUdpError::AuthenticationFailed)?;
 
-        if pt.len() < 8 || pt[0..8] != CONFIRM_MAGIC {
+        if pt.len() < 12 || pt[0..8] != CONFIRM_MAGIC {
             return Err(ObfUdpError::AuthenticationFailed);
         }
+        let peer_index = u32::from_le_bytes([pt[8], pt[9], pt[10], pt[11]]);
 
         let (k_i2r, k_r2i) = derive_kdf(&final_ck, TRANSPORT_INFO);
         let _ = self.e_i_pub;
-        Ok(TransportSession::new(self.config, k_i2r, k_r2i))
+        Ok(TransportSession::new(
+            self.config,
+            k_i2r,
+            k_r2i,
+            self.sender_index,
+            peer_index,
+        ))
     }
 }
 
-/// Process an incoming `msg1` on the responder side, returning `(response_msg2, session, initiator_static_pub)`.
+/// Process an incoming v2 `msg1` on the responder side, returning
+/// `(response_msg2, session, initiator_static_pub)`.
 pub fn respond_handshake(
     config: ObfConfig,
     psk: [u8; 32],
     s_r_secret: [u8; 32],
+    sender_index: u32,
     msg1: &[u8],
 ) -> Result<(Vec<u8>, TransportSession, [u8; 32]), ObfUdpError> {
-    if msg1.len() < 36 + 40 + 16 {
+    if msg1.len() < 36 + 44 + 16 {
         return Err(ObfUdpError::MalformedPacket);
     }
     if msg1[0..4] != config.h1 {
@@ -198,7 +221,7 @@ pub fn respond_handshake(
         )
         .map_err(|_| ObfUdpError::AuthenticationFailed)?;
 
-    if pt1.len() < 40 {
+    if pt1.len() < 44 {
         return Err(ObfUdpError::MalformedPacket);
     }
 
@@ -213,6 +236,8 @@ pub fn respond_handshake(
     if now.abs_diff(ts) > MAX_CLOCK_SKEW_SEC {
         return Err(ObfUdpError::ExpiredTimestamp);
     }
+
+    let peer_index = u32::from_le_bytes([pt1[40], pt1[41], pt1[42], pt1[43]]);
 
     let e_r_secret = StaticSecret::random_from_rng(OsRng);
     let e_r_pub = PublicKey::from(&e_r_secret).to_bytes();
@@ -231,8 +256,9 @@ pub fn respond_handshake(
     ikm2.zeroize();
 
     let pad_len = config.random_pad_len();
-    let mut pt2 = Vec::with_capacity(8 + pad_len);
+    let mut pt2 = Vec::with_capacity(12 + pad_len);
     pt2.extend_from_slice(&CONFIRM_MAGIC);
+    pt2.extend_from_slice(&sender_index.to_le_bytes());
     if pad_len > 0 {
         let mut pad = vec![0u8; pad_len];
         OsRng.fill_bytes(&mut pad);
@@ -260,6 +286,6 @@ pub fn respond_handshake(
 
     let (k_i2r, k_r2i) = derive_kdf(&final_ck, TRANSPORT_INFO);
     // Responder sends on k_r2i and receives on k_i2r.
-    let session = TransportSession::new(config, k_r2i, k_i2r);
+    let session = TransportSession::new(config, k_r2i, k_i2r, sender_index, peer_index);
     Ok((msg2, session, s_i_pub))
 }

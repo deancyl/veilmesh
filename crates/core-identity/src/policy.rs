@@ -66,6 +66,22 @@ pub struct DnsPolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubnetRouteRule {
+    pub cidr: String,
+    pub via_node_id: NodeId,
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitRouteRule {
+    pub match_type: String,
+    pub pattern: String,
+    pub action: String,
+    pub priority: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyDocument {
     pub network_id: NetworkId,
     pub epoch: u64,
@@ -74,6 +90,10 @@ pub struct PolicyDocument {
     pub revoked_nodes: BTreeSet<String>,
     pub exit_policy: ExitPolicy,
     pub dns_policy: DnsPolicy,
+    #[serde(default)]
+    pub subnet_routes: Vec<SubnetRouteRule>,
+    #[serde(default)]
+    pub split_rules: Vec<SplitRouteRule>,
 }
 
 impl PolicyDocument {
@@ -86,6 +106,8 @@ impl PolicyDocument {
             revoked_nodes: BTreeSet::new(),
             exit_policy: ExitPolicy::default(),
             dns_policy: DnsPolicy::default(),
+            subnet_routes: Vec::new(),
+            split_rules: Vec::new(),
         }
     }
 

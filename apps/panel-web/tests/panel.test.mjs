@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  addSplitRule,
+  addSubnetRoute,
   authorizeNode,
   blake3,
   buildPolicyDocument,
@@ -12,21 +14,32 @@ import {
   bytesToHex,
   canonicalPolicyBytes,
   canonicalPolicyJson,
+  canonicalizePolicyDocument,
+  computeInviteSigningDigest,
   computePolicySigningDigest,
   decryptPolicySnapshot,
+  deriveNetworkIdFromRootPubHex,
+  encodeInviteUri,
   encryptPolicySnapshot,
   generateRootKeyPair,
   generateSnapshotKey,
   importRootKeyPairFromPkcs8,
   isEd25519Supported,
+  parseInviteUri,
+  removeSplitRule,
+  removeSubnetRoute,
   resolveExitFor,
   revokeNode,
   setDefaultExit,
   setDnsPolicy,
   setPerNodeExit,
+  signInvite,
   signPolicyDocument,
   validatePolicyDocument,
+  verifyInvite,
   verifySignedPolicyDocument,
+  INVITE_DOMAIN,
+  NETWORK_ID_DOMAIN,
   POLICY_DOMAIN,
 } from "../crypto.mjs";
 
@@ -94,10 +107,14 @@ test("canonical PolicyDocument schema and deterministic field order match Rust c
     "revoked_nodes",
     "exit_policy",
     "dns_policy",
+    "subnet_routes",
+    "split_rules",
   ]);
   assert.deepEqual(Object.keys(doc.nodes[0]), ["node_id", "x25519_pub", "name", "roles"]);
   assert.deepEqual(Object.keys(doc.exit_policy), ["default_exit_node", "per_node_exit", "exit_mode"]);
   assert.deepEqual(Object.keys(doc.dns_policy), ["upstream_dns", "follow_exit_dns"]);
+  assert.deepEqual(doc.subnet_routes, []);
+  assert.deepEqual(doc.split_rules, []);
 
   // Lowercase hex normalization, deduped roles, sorted & deduped revoked_nodes, sorted per_node_exit keys
   assert.equal(doc.network_id, NET_ID);
@@ -353,6 +370,185 @@ test("BLAKE3-256 matches official vectors and is the default PolicyDocument sign
   assert.equal(actual, expected);
 });
 
+test("invite URI encode/decode round-trip, expiry, tamper, and Ed25519 verification", async (t) => {
+  const enc = new TextEncoder();
+  const rootPubHex = "ab".repeat(32);
+  const netInput = new Uint8Array(NETWORK_ID_DOMAIN.length + 32);
+  netInput.set(enc.encode(NETWORK_ID_DOMAIN), 0);
+  netInput.set(new Uint8Array(32).fill(0xab), NETWORK_ID_DOMAIN.length);
+  assert.equal(deriveNetworkIdFromRootPubHex(rootPubHex), bytesToHex(blake3(netInput)));
+
+  // Malformed URIs rejected
+  assert.throws(() => parseInviteUri("https://example.com"), /veilmesh:\/\/join\?/);
+  assert.throws(() => parseInviteUri("veilmesh://join?"), /查询参数/);
+  assert.throws(() => parseInviteUri("veilmesh://join?net=aa&net=bb"), /重复参数/);
+  assert.throws(() => parseInviteUri("veilmesh://join?net=aa&foo=bar"), /未知参数/);
+
+  const supported = await isEd25519Supported();
+  if (!supported) {
+    t.skip("Current Node.js WebCrypto runtime does not support Ed25519");
+    return;
+  }
+
+  const root = await generateRootKeyPair({ extractable: true });
+  const nowSec = 1700000000;
+  const invite = await signInvite(root, {
+    rendezvous_addr: "rdv.example.com:8443/v1?x=1",
+    short_id: "123456789abcdef0",
+    expiry_sec: nowSec + 3600,
+    network_name: "家庭组网 Mesh",
+  });
+
+  const uri = encodeInviteUri(invite);
+  assert.ok(uri.startsWith("veilmesh://join?net="));
+  assert.ok(uri.includes("&sid=123456789abcdef0"));
+  assert.ok(uri.includes("&name="));
+
+  const parsed = parseInviteUri(uri);
+  assert.deepEqual(parsed, invite);
+  assert.equal(await verifyInvite(parsed, nowSec + 100), true);
+
+  // Non-expiring invite (exp=0) without name
+  const noExp = await signInvite(root, {
+    rendezvous_addr: "198.51.100.1:443",
+    short_id: "0102030405060708",
+    expiry_sec: 0,
+    network_name: null,
+  });
+  const noExpUri = encodeInviteUri(noExp);
+  assert.ok(!noExpUri.includes("&name="));
+  assert.equal(await verifyInvite(parseInviteUri(noExpUri), 9999999999), true);
+
+  // Expiry rejected
+  await assert.rejects(() => verifyInvite(parsed, nowSec + 3601), /InviteExpired/);
+
+  // Tampered fields rejected
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, rendezvous_addr: "evil.example.com:443" }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, expiry_sec: 0 }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, network_name: "spoofed" }, nowSec),
+    /InvalidSignature/
+  );
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, short_id: "ff3456789abcdef0" }, nowSec),
+    /InvalidSignature/
+  );
+
+  // Wrong root_pubkey breaks network_id binding
+  const wrongRoot = await generateRootKeyPair({ extractable: true });
+  await assert.rejects(
+    () => verifyInvite({ ...parsed, root_pubkey: wrongRoot.publicKeyHex }, nowSec),
+    /NetworkMismatch/
+  );
+
+  // Digest uses INVITE_DOMAIN
+  assert.equal(INVITE_DOMAIN, "veilmesh-invite-v1");
+  assert.equal(computeInviteSigningDigest(parsed).length, 32);
+});
+
+test("subnet_routes and split_rules CRUD, validation, backwards-compatibility, and signing", async (t) => {
+  // Backwards compatibility: legacy JSON omitting subnet_routes and split_rules still parses cleanly
+  const legacyJson = {
+    network_id: NET_ID,
+    epoch: 3,
+    issued_at: 1700000000,
+    nodes: [{ node_id: NODE_OPENWRT, x25519_pub: X_PUB_1, name: "openwrt", roles: ["exit_node"] }],
+    revoked_nodes: [],
+    exit_policy: { default_exit_node: NODE_OPENWRT, per_node_exit: {}, exit_mode: "openwrt_passthrough" },
+    dns_policy: { upstream_dns: null, follow_exit_dns: false },
+  };
+  let doc = canonicalizePolicyDocument(legacyJson);
+  assert.deepEqual(doc.subnet_routes, []);
+  assert.deepEqual(doc.split_rules, []);
+
+  // Subnet route CRUD
+  doc = addSubnetRoute(doc, { cidr: "192.168.10.0/24", via_node_id: NODE_OPENWRT.toUpperCase(), comment: " home lan " });
+  doc = addSubnetRoute(doc, { cidr: "FD00:1234::/48", via_node_id: NODE_OPENWRT, comment: "" });
+  assert.equal(doc.subnet_routes.length, 2);
+  assert.deepEqual(Object.keys(doc.subnet_routes[0]), ["cidr", "via_node_id", "comment"]);
+  assert.deepEqual(doc.subnet_routes[0], {
+    cidr: "192.168.10.0/24",
+    via_node_id: NODE_OPENWRT,
+    comment: "home lan",
+  });
+  assert.equal(doc.subnet_routes[1].cidr, "fd00:1234::/48");
+  assert.equal(doc.subnet_routes[1].comment, null);
+
+  // Upsert same CIDR replaces comment/via
+  doc = addSubnetRoute(doc, { cidr: "192.168.10.0/24", via_node_id: NODE_WIN, comment: "office lan" });
+  assert.equal(doc.subnet_routes.length, 2);
+  assert.equal(doc.subnet_routes[0].via_node_id, NODE_WIN);
+  assert.equal(doc.subnet_routes[0].comment, "office lan");
+
+  // Remove subnet route by CIDR
+  doc = removeSubnetRoute(doc, "192.168.10.0/24");
+  assert.equal(doc.subnet_routes.length, 1);
+
+  // Split rules CRUD + priority sorting
+  doc = addSplitRule(doc, { match_type: "domain_suffix", pattern: "example.org", action: "openwrt_exit", priority: 200 });
+  doc = addSplitRule(doc, { match_type: "exact_domain", pattern: "nas.local", action: "direct", priority: 10 });
+  doc = addSplitRule(doc, { match_type: "keyword", pattern: "internal", action: "stealth_outbound", priority: 50 });
+  doc = addSplitRule(doc, { match_type: "cidr", pattern: "10.0.0.0/8", action: "block", priority: 5 });
+  assert.equal(doc.split_rules.length, 4);
+  assert.deepEqual(
+    doc.split_rules.map((r) => r.priority),
+    [5, 10, 50, 200]
+  );
+  assert.deepEqual(Object.keys(doc.split_rules[0]), ["match_type", "pattern", "action", "priority"]);
+
+  doc = removeSplitRule(doc, 0);
+  assert.equal(doc.split_rules.length, 3);
+
+  // Validation errors
+  assert.throws(() => addSubnetRoute(doc, { cidr: "not-a-cidr", via_node_id: NODE_OPENWRT }), /CIDR/);
+  assert.throws(() => addSubnetRoute(doc, { cidr: "192.168.1.0/33", via_node_id: NODE_OPENWRT }), /掩码长度/);
+  assert.throws(() => addSubnetRoute(doc, { cidr: "192.168.1.0/24", via_node_id: "bad" }), /via_node_id/);
+  assert.throws(
+    () => addSplitRule(doc, { match_type: "regex", pattern: ".*", action: "direct", priority: 10 }),
+    /match_type/
+  );
+  assert.throws(
+    () => addSplitRule(doc, { match_type: "keyword", pattern: "x", action: "drop", priority: 10 }),
+    /action/
+  );
+  assert.throws(
+    () => addSplitRule(doc, { match_type: "keyword", pattern: "x", action: "direct", priority: 70000 }),
+    /priority/
+  );
+  assert.throws(
+    () => addSplitRule(doc, { match_type: "cidr", pattern: "bad", action: "direct", priority: 1 }),
+    /CIDR/
+  );
+
+  // Signing digest covers subnet_routes and split_rules
+  const supported = await isEd25519Supported();
+  if (!supported) {
+    t.skip("Current Node.js WebCrypto runtime does not support Ed25519");
+    return;
+  }
+  const root = await generateRootKeyPair({ extractable: true });
+  const signed = await signPolicyDocument(root, doc);
+  assert.equal(await verifySignedPolicyDocument(root.publicKeyHex, signed, { minEpochExclusive: 2 }), true);
+
+  const tampered = {
+    ...signed,
+    document: {
+      ...signed.document,
+      split_rules: [],
+    },
+  };
+  await assert.rejects(
+    () => verifySignedPolicyDocument(root.publicKeyHex, tampered, { minEpochExclusive: 2 }),
+    /签名验证失败/
+  );
+});
+
 test("static panel assets exist and expose expected API hooks and UI controls", () => {
   const html = fs.readFileSync(path.join(PANEL_ROOT, "index.html"), "utf8");
   const css = fs.readFileSync(path.join(PANEL_ROOT, "styles.css"), "utf8");
@@ -363,9 +559,30 @@ test("static panel assets exist and expose expected API hooks and UI controls", 
   assert.ok(html.includes("follow_exit_dns"));
   assert.ok(html.includes("内网直连模式"));
   assert.ok(html.includes("零知识公网模式"));
+  assert.ok(html.includes("一键入网邀请码"));
+  assert.ok(html.includes("生成邀请链接"));
+  assert.ok(html.includes("解析验证"));
+  assert.ok(html.includes("OpenWrt 共存自检视图"));
+  assert.ok(html.includes("路由表与分流规则管控"));
+  assert.ok(html.includes("刷新自检"));
+  assert.ok(html.includes("同步 /api/routes"));
+  assert.ok(html.includes("实验性 / 待真机验证"));
   assert.ok(css.includes(".log-box"));
   assert.ok(app.includes("/api/health"));
   assert.ok(app.includes("/api/status"));
   assert.ok(app.includes("/api/policy"));
+  assert.ok(app.includes("/api/routes"));
+  assert.ok(app.includes("/api/doctor"));
+  for (const checkName of [
+    "fw4_nft",
+    "openclash",
+    "openclash_routing_mark",
+    "firewall_zone_lan",
+    "rp_filter",
+    "ip_forward",
+    "dnsmasq_localservice",
+  ]) {
+    assert.ok(app.includes(checkName), `Missing OpenWrt doctor check: ${checkName}`);
+  }
   assert.ok(!app.includes("localStorage"), "Root keys and panel state must not touch localStorage");
 });

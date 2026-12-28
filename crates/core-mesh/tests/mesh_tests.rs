@@ -6,7 +6,8 @@ use core_identity::{
     RootKeyPair,
 };
 use core_mesh::{
-    ExitResolver, LinkMetrics, MeshError, MeshRouter, NodeClass, PolicySyncState, SubnetPrefix,
+    ExitResolver, LinkMetrics, LinkStats, MeshError, MeshRouter, NodeClass, PolicySyncState,
+    SubnetPrefix,
 };
 
 fn make_entry(kp: &NodeKeyPair, name: &str, roles: Vec<NodeRole>) -> NodeEntry {
@@ -232,4 +233,62 @@ fn exit_node_and_subnet_route_resolution() {
         resolver.resolve_for_node(&phone).unwrap().mode,
         ExitMode::BuiltinSplit
     );
+}
+
+#[test]
+fn link_stats_reroutes_high_loss_high_rtt_direct_via_domestic_relay() {
+    let a = NodeKeyPair::generate().node_id();
+    let b = NodeKeyPair::generate().node_id();
+    let domestic_relay = NodeKeyPair::generate().node_id();
+    let overseas_vps = NodeKeyPair::generate().node_id();
+
+    let mut router = MeshRouter::new(a);
+    router.set_node_class(b, NodeClass::DomesticPeer);
+    router.set_node_class(domestic_relay, NodeClass::DomesticRelay);
+    router.set_node_class(overseas_vps, NodeClass::OverseasRendezvous);
+
+    // Initially healthy direct link (12ms, 0% loss) beats domestic relay (20ms + 20ms).
+    let mut direct_stats = LinkStats::with_params(true, 0.5, 10);
+    for _ in 0..5 {
+        direct_stats.record_sent();
+        direct_stats.record_received(Some(12));
+    }
+    router.update_link_stats(a, b, direct_stats);
+    router.upsert_bidirectional_link(a, domestic_relay, LinkMetrics::relay(20, 0));
+    router.upsert_bidirectional_link(domestic_relay, b, LinkMetrics::relay(20, 0));
+
+    // Overseas rendezvous looks artificially fast (1ms) but MUST never carry domestic traffic.
+    router.upsert_bidirectional_link(a, overseas_vps, LinkMetrics::relay(1, 0));
+    router.upsert_bidirectional_link(overseas_vps, b, LinkMetrics::relay(1, 0));
+
+    let initial = router.next_hop_for(&b).expect("initial direct route");
+    assert!(!initial.via_relay);
+    assert_eq!(initial.next_hop, b);
+
+    // Degrade direct link with high RTT and heavy packet loss.
+    for _ in 0..8 {
+        router.record_link_sent(a, b, true);
+        router.record_link_lost(a, b, true);
+    }
+    router.record_link_sent(a, b, true);
+    router.record_link_received(a, b, true, Some(180));
+
+    let stats = router.link_stats(&a, &b).expect("direct stats");
+    assert!(stats.rtt_ewma_ms() > 80);
+    assert!(stats.loss_bps() >= 7000);
+
+    let rerouted = router.next_hop_for(&b).expect("rerouted via domestic relay");
+    assert!(rerouted.via_relay);
+    assert_eq!(rerouted.next_hop, domestic_relay);
+    assert_eq!(rerouted.path, vec![a, domestic_relay, b]);
+    assert!(!rerouted.path.contains(&overseas_vps));
+
+    // Recover direct link and verify traffic naturally shifts back to direct.
+    for _ in 0..10 {
+        router.record_link_sent(a, b, true);
+        router.record_link_received(a, b, true, Some(10));
+    }
+    let recovered = router.next_hop_for(&b).expect("recovered direct route");
+    assert!(!recovered.via_relay);
+    assert_eq!(recovered.next_hop, b);
 }

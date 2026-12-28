@@ -1,37 +1,63 @@
 #!/bin/sh
-# POSIX /bin/sh helper for OpenWrt fw4 (nftables) atomic setup/teardown.
-# Ensures coexistence with OpenClash / PassWall / HomeProxy via SO_MARK bypass.
+# POSIX /bin/sh helper for OpenWrt 23.05/24.10 fw4 (nftables) atomic setup/teardown/doctor.
+# Ensures coexistence with OpenClash (Fake-IP / Redir-Host / TUN), PassWall, and HomeProxy.
+#
+# IMPORTANT: In nftables, `accept`/`return` inside `table inet veilmesh` CANNOT bypass base
+# chains in `table inet openclash`. Use `openclash-bypass-hook.sh` in
+# `/etc/openclash/custom/openclash_custom_firewall_rules.sh` or align SO_MARK with OpenClash's
+# `routing_mark`.
 #
 # Usage:
-#   veilmesh-fw4.sh setup [tun_iface] [so_mark] [exit_mode] [--dry-run]
-#   veilmesh-fw4.sh teardown [--dry-run]
+#   veilmesh-fw4.sh {up|setup} [tun_iface] [so_mark] [exit_mode] [--dry-run]
+#   veilmesh-fw4.sh {down|teardown} [--dry-run]
+#   veilmesh-fw4.sh doctor [tun_iface] [so_mark] [--dry-run]
 
 set -eu
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ACTION="${1:-}"
 DRY_RUN=0
 TABLE="veilmesh"
+POS1=""
+POS2=""
+POS3=""
+IDX=0
 
 for arg in "$@"; do
     if [ "$arg" = "--dry-run" ]; then
         DRY_RUN=1
+        continue
+    fi
+    IDX=$((IDX + 1))
+    if [ "$IDX" -eq 2 ]; then
+        POS1="$arg"
+    elif [ "$IDX" -eq 3 ]; then
+        POS2="$arg"
+    elif [ "$IDX" -eq 4 ]; then
+        POS3="$arg"
     fi
 done
 
 generate_ruleset() {
-    local tun="$1"
-    local mark="$2"
-    local mode="$3"
+    tun="$1"
+    mark="$2"
+    mode="$3"
     cat <<EOF
 #!/usr/sbin/nft -f
 # VeilMesh OpenWrt fw4 (nftables) coexistence ruleset
 # exit_mode: ${mode}
 # so_mark:   ${mark}
+#
+# Cross-table note: install openclash-bypass-hook.sh into
+# /etc/openclash/custom/openclash_custom_firewall_rules.sh or align so_mark with
+# OpenClash routing_mark to bypass table inet openclash base chains.
 table inet ${TABLE} {
     chain prerouting_bypass {
         type filter hook prerouting priority mangle - 10; policy accept;
         meta mark ${mark} return
         fib daddr type { local, broadcast, multicast } return
+        ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
+        ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return
     }
 
     chain output_bypass {
@@ -41,10 +67,11 @@ table inet ${TABLE} {
 
     chain forward {
         type filter hook forward priority filter - 5; policy accept;
-        iifname "${tun}" accept
-        oifname "${tun}" ct state established,related accept
+        # Clamp TCP MSS to path MTU BEFORE accepting so SYN packets are rewritten.
         iifname "${tun}" tcp flags syn tcp option maxseg size set rt mtu
         oifname "${tun}" tcp flags syn tcp option maxseg size set rt mtu
+        iifname "${tun}" accept
+        oifname "${tun}" ct state established,related accept
     }
 
     chain postrouting {
@@ -58,17 +85,124 @@ table inet ${TABLE} {
 EOF
 }
 
+apply_sysctls() {
+    tun="$1"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '# [dry-run] sysctl -w net.ipv4.ip_forward=1\n'
+        printf '# [dry-run] sysctl -w net.ipv4.conf.%s.rp_filter=2\n' "$tun"
+        return 0
+    fi
+    if command -v sysctl >/dev/null 2>&1; then
+        sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+        if [ -e "/proc/sys/net/ipv4/conf/$tun/rp_filter" ]; then
+            sysctl -w "net.ipv4.conf.$tun.rp_filter=2" >/dev/null 2>&1 || true
+        fi
+    fi
+}
+
+check_lan_zone_reminder() {
+    tun="$1"
+    if command -v uci >/dev/null 2>&1; then
+        if ! uci show firewall 2>/dev/null | grep -E '\.(device|network)=' | grep -qw "$tun"; then
+            echo "# note: ${tun} is not in UCI firewall lan zone." >&2
+            echo "#   uci add_list firewall.@zone[0].device='${tun}' && uci commit firewall && /etc/init.d/firewall reload" >&2
+        fi
+    fi
+}
+
+check_openclash_alignment() {
+    mark="$1"
+    if command -v uci >/dev/null 2>&1 && [ -f /etc/config/openclash ]; then
+        oc_mark="$(uci -q get openclash.config.routing_mark || true)"
+        if [ -n "$oc_mark" ] && [ "$oc_mark" != "$mark" ]; then
+            echo "# note: OpenClash routing_mark=${oc_mark} differs from VeilMesh so_mark=${mark}." >&2
+            echo "#   Install ${SCRIPT_DIR}/openclash-bypass-hook.sh into /etc/openclash/custom/openclash_custom_firewall_rules.sh" >&2
+        fi
+    fi
+}
+
+run_doctor() {
+    tun="$1"
+    mark="$2"
+    echo "VeilMesh OpenWrt fw4/OpenClash doctor (tun=${tun}, so_mark=${mark}, dry_run=${DRY_RUN})"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[skipped] fw4/nft check (dry-run)"
+        echo "[skipped] OpenClash mode check (dry-run)"
+        echo "[skipped] OpenClash routing_mark alignment check (dry-run)"
+        echo "[skipped] firewall lan zone check for ${tun} (dry-run)"
+        echo "[skipped] net.ipv4.conf.${tun}.rp_filter check (dry-run)"
+        echo "[skipped] net.ipv4.ip_forward check (dry-run)"
+        echo "[skipped] dnsmasq localservice check (dry-run)"
+        return 0
+    fi
+
+    if command -v nft >/dev/null 2>&1; then
+        echo "[ok] nft available: $(nft --version)"
+    else
+        echo "[fail] nft not found (requires OpenWrt fw4)"
+    fi
+
+    if [ -f /etc/config/openclash ]; then
+        en_mode="$(uci -q get openclash.config.en_mode || true)"
+        oc_mark="$(uci -q get openclash.config.routing_mark || true)"
+        echo "[ok] OpenClash detected (en_mode=${en_mode:-unknown})"
+        if [ -n "$oc_mark" ] && [ "$oc_mark" = "$mark" ]; then
+            echo "[ok] OpenClash routing_mark=${oc_mark} matches so_mark=${mark}"
+        else
+            echo "[warn] OpenClash routing_mark=${oc_mark:-unset} != so_mark=${mark}; install openclash-bypass-hook.sh"
+        fi
+    else
+        echo "[skipped] OpenClash not installed"
+    fi
+
+    if command -v uci >/dev/null 2>&1; then
+        if uci show firewall 2>/dev/null | grep -E '\.(device|network)=' | grep -qw "$tun"; then
+            echo "[ok] ${tun} found in UCI firewall zone"
+        else
+            echo "[warn] ${tun} not found in UCI firewall lan zone"
+        fi
+        ls_val="$(uci -q get dhcp.@dnsmasq[0].localservice || true)"
+        if [ "$ls_val" = "1" ]; then
+            echo "[warn] dhcp.@dnsmasq[0].localservice=1 may drop DNS queries from 100.64.0.0/10"
+        elif [ "$ls_val" = "0" ]; then
+            echo "[ok] dhcp.@dnsmasq[0].localservice=0"
+        else
+            echo "[skipped] dhcp.@dnsmasq[0].localservice not set"
+        fi
+    fi
+
+    if [ -r "/proc/sys/net/ipv4/conf/${tun}/rp_filter" ]; then
+        rp="$(cat "/proc/sys/net/ipv4/conf/${tun}/rp_filter")"
+        if [ "$rp" = "2" ] || [ "$rp" = "0" ]; then
+            echo "[ok] net.ipv4.conf.${tun}.rp_filter=${rp}"
+        else
+            echo "[warn] net.ipv4.conf.${tun}.rp_filter=${rp} (recommend 2)"
+        fi
+    else
+        echo "[skipped] /proc/sys/net/ipv4/conf/${tun}/rp_filter not present"
+    fi
+
+    if [ -r /proc/sys/net/ipv4/ip_forward ]; then
+        fwd="$(cat /proc/sys/net/ipv4/ip_forward)"
+        if [ "$fwd" = "1" ]; then
+            echo "[ok] net.ipv4.ip_forward=1"
+        else
+            echo "[fail] net.ipv4.ip_forward=${fwd} (recommend 1)"
+        fi
+    else
+        echo "[skipped] /proc/sys/net/ipv4/ip_forward not present"
+    fi
+}
+
 case "$ACTION" in
-    setup)
-        TUN_IFACE="${2:-vm0}"
-        SO_MARK="${3:-0x564D}"
-        EXIT_MODE="${4:-openwrt-passthrough}"
-        [ "$TUN_IFACE" = "--dry-run" ] && TUN_IFACE="vm0"
-        [ "$SO_MARK" = "--dry-run" ] && SO_MARK="0x564D"
-        [ "$EXIT_MODE" = "--dry-run" ] && EXIT_MODE="openwrt-passthrough"
+    up|setup)
+        TUN_IFACE="${POS1:-vm0}"
+        SO_MARK="${POS2:-0x564D}"
+        EXIT_MODE="${POS3:-openwrt-passthrough}"
 
         RULES="$(generate_ruleset "$TUN_IFACE" "$SO_MARK" "$EXIT_MODE")"
         if [ "$DRY_RUN" -eq 1 ]; then
+            apply_sysctls "$TUN_IFACE"
             printf '%s\n' "$RULES"
             exit 0
         fi
@@ -76,13 +210,16 @@ case "$ACTION" in
             echo "error: nft command not found (requires OpenWrt fw4)" >&2
             exit 1
         }
+        apply_sysctls "$TUN_IFACE"
+        check_lan_zone_reminder "$TUN_IFACE"
+        check_openclash_alignment "$SO_MARK"
         TMP_FILE="$(mktemp /tmp/veilmesh-fw4.XXXXXX.nft)"
         trap 'rm -f "$TMP_FILE"' EXIT
         printf '%s\n' "$RULES" > "$TMP_FILE"
         nft delete table inet "$TABLE" >/dev/null 2>&1 || true
         nft -f "$TMP_FILE"
         ;;
-    teardown)
+    down|teardown)
         if [ "$DRY_RUN" -eq 1 ]; then
             printf 'delete table inet %s\n' "$TABLE"
             exit 0
@@ -93,8 +230,13 @@ case "$ACTION" in
         }
         nft delete table inet "$TABLE" >/dev/null 2>&1 || true
         ;;
+    doctor)
+        TUN_IFACE="${POS1:-vm0}"
+        SO_MARK="${POS2:-0x564D}"
+        run_doctor "$TUN_IFACE" "$SO_MARK"
+        ;;
     *)
-        echo "Usage: $0 {setup [tun_iface] [so_mark] [exit_mode] | teardown} [--dry-run]" >&2
+        echo "Usage: $0 {up|setup [tun_iface] [so_mark] [exit_mode] | down|teardown | doctor [tun_iface] [so_mark]} [--dry-run]" >&2
         exit 2
         ;;
 esac

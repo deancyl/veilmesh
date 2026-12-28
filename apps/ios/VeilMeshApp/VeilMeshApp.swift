@@ -12,22 +12,42 @@ struct VeilMeshApp: App {
 
 struct ContentView: View {
     @State private var statusText: String = "Disconnected"
+    @State private var joinUri: String = ""
     @State private var exitNodeHex: String = ""
+    @State private var fullExitEnabled: Bool = false
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(alignment: .leading, spacing: 16) {
             Text("VeilMesh")
                 .font(.largeTitle)
                 .fontWeight(.semibold)
 
-            Text("Status: \(statusText)")
-                .font(.subheadline)
-                .foregroundColor(.secondary)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Status: \(statusText)")
+                    .font(.headline)
+                Text("Mode: \(fullExitEnabled ? "Full Exit (0.0.0.0/0 & ::/0 + DNS)" : "Mesh Split Tunnel")")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                Text("Memory Target: <20 MiB RSS (iOS Jetsam limit: 50 MiB)")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(Color(.secondarySystemBackground))
+            .cornerRadius(10)
+
+            TextField("Join URI (veilmesh://join?...)", text: $joinUri)
+                .textFieldStyle(.roundedBorder)
+                .autocapitalization(.none)
+                .disableAutocorrection(true)
 
             TextField("Optional Exit Node ID (64-char hex)", text: $exitNodeHex)
                 .textFieldStyle(.roundedBorder)
                 .autocapitalization(.none)
                 .disableAutocorrection(true)
+
+            Toggle("Route all traffic via exit node", isOn: $fullExitEnabled)
 
             HStack(spacing: 12) {
                 Button("Connect") {
@@ -40,15 +60,17 @@ struct ContentView: View {
                 }
                 .buttonStyle(.bordered)
             }
-
-            Text("Memory Target: <20 MiB RSS (iOS Jetsam limit: 50 MiB)")
-                .font(.caption)
-                .foregroundColor(.secondary)
         }
         .padding(24)
     }
 
     private func connectTunnel() {
+        let trimmedJoin = joinUri.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedJoin.isEmpty && !trimmedJoin.hasPrefix("veilmesh://join?") {
+            statusText = "Invalid join URI (expected veilmesh://join?...)"
+            return
+        }
+
         NETunnelProviderManager.loadAllFromPreferences { managers, error in
             if let error = error {
                 statusText = "Error: \(error.localizedDescription)"
@@ -58,9 +80,19 @@ struct ContentView: View {
             let proto = (manager.protocolConfiguration as? NETunnelProviderProtocol) ?? NETunnelProviderProtocol()
             proto.providerBundleIdentifier = "dev.veilmesh.app.PacketTunnel"
             proto.serverAddress = "veilmesh.local"
-            if !exitNodeHex.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                proto.providerConfiguration = ["exit_node_hex": exitNodeHex.trimmingCharacters(in: .whitespacesAndNewlines)]
+
+            var providerCfg: [String: Any] = [
+                "full_exit_enabled": fullExitEnabled
+            ]
+            if !trimmedJoin.isEmpty {
+                providerCfg["join_uri"] = trimmedJoin
             }
+            let trimmedExit = exitNodeHex.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedExit.isEmpty {
+                providerCfg["exit_node_hex"] = trimmedExit
+            }
+            proto.providerConfiguration = providerCfg
+
             manager.protocolConfiguration = proto
             manager.localizedDescription = "VeilMesh"
             manager.isEnabled = true

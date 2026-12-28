@@ -1,6 +1,7 @@
 #!/bin/sh /etc/rc.common
-# VeilMesh procd init script for OpenWrt (/etc/init.d/veilmesh)
-# Compatible with fw4 (nftables) and OpenClash / PassWall / HomeProxy via SO_MARK.
+# VeilMesh procd init script for OpenWrt 23.05/24.10 (/etc/init.d/veilmesh)
+# Compatible with fw4 (nftables) and OpenClash / PassWall / HomeProxy via SO_MARK
+# plus /etc/openclash/custom/openclash_custom_firewall_rules.sh bypass hook.
 
 START=95
 STOP=10
@@ -8,7 +9,9 @@ USE_PROCD=1
 
 PROG=/usr/bin/veilmesh-daemon
 FW4_HELPER=/usr/libexec/veilmesh-fw4.sh
+OC_HOOK=/usr/libexec/openclash-bypass-hook.sh
 PANEL_DIR=/usr/share/veilmesh/panel-web
+CONFIG_DATA_DIR=/etc/veilmesh
 CONFIG_LISTEN_UDP="0.0.0.0:45821"
 CONFIG_API_LISTEN="127.0.0.1:18920"
 CONFIG_EXIT_MODE="openwrt-passthrough"
@@ -21,10 +24,18 @@ start_service() {
         return 1
     }
 
+    mkdir -p "$CONFIG_DATA_DIR"
+
     if [ -x "$FW4_HELPER" ]; then
-        "$FW4_HELPER" setup "$CONFIG_TUN_IFACE" "$CONFIG_SO_MARK" "$CONFIG_EXIT_MODE" || {
+        "$FW4_HELPER" up "$CONFIG_TUN_IFACE" "$CONFIG_SO_MARK" "$CONFIG_EXIT_MODE" || {
             logger -t veilmesh "Failed to apply fw4 ruleset"
             return 1
+        }
+    fi
+
+    if [ -x "$OC_HOOK" ]; then
+        "$OC_HOOK" "$CONFIG_SO_MARK" "$CONFIG_TUN_IFACE" || {
+            logger -t veilmesh "OpenClash bypass hook returned non-zero (continuing)"
         }
     fi
 
@@ -34,6 +45,9 @@ start_service() {
         --api-listen "$CONFIG_API_LISTEN" \
         --exit-mode "$CONFIG_EXIT_MODE" \
         --so-mark "$CONFIG_SO_MARK"
+    if "$PROG" --help 2>&1 | grep -q -- '--data-dir'; then
+        procd_append_param command --data-dir "$CONFIG_DATA_DIR"
+    fi
     [ -d "$PANEL_DIR" ] && procd_append_param command --panel-dir "$PANEL_DIR"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
@@ -43,7 +57,7 @@ start_service() {
 
 stop_service() {
     if [ -x "$FW4_HELPER" ]; then
-        "$FW4_HELPER" teardown || true
+        "$FW4_HELPER" down || true
     fi
 }
 

@@ -60,3 +60,50 @@ impl PaddingScheme {
         OsRng.gen_range(min_p..=self.pad_max)
     }
 }
+
+/// TLS 1.3 post-ServerHello middlebox-compatibility ChangeCipherSpec and
+/// encrypted handshake flight mimicry profile.
+#[derive(Debug, Clone)]
+pub struct MimicProfile {
+    /// Emit CCS + fake encrypted handshake flight after ServerHello.
+    pub enabled: bool,
+    /// Padding byte-length ranges `(min, max)` for each server fake handshake
+    /// record (`EncryptedExtensions`, `Certificate`, `CertificateVerify`, `Finished`).
+    pub server_flight_ranges: Vec<(usize, usize)>,
+    /// Padding byte-length range `(min, max)` for the client fake `Finished` record.
+    pub client_finished_range: (usize, usize),
+}
+
+impl Default for MimicProfile {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            server_flight_ranges: vec![
+                (120, 260),   // EncryptedExtensions
+                (2200, 3400), // Certificate chain
+                (240, 280),   // CertificateVerify
+                (48, 64),     // Finished
+            ],
+            client_finished_range: (48, 64),
+        }
+    }
+}
+
+impl MimicProfile {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            server_flight_ranges: Vec::new(),
+            client_finished_range: (0, 0),
+        }
+    }
+
+    pub fn sample_range(range: (usize, usize)) -> usize {
+        let (min_v, max_v) = (range.0.min(range.1), range.0.max(range.1));
+        if max_v == 0 {
+            0
+        } else {
+            OsRng.gen_range(min_v..=max_v)
+        }
+    }
+}

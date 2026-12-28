@@ -1,8 +1,15 @@
 [CmdletBinding()]
 param(
+    [ValidateSet("admin", "client")]
+    [string]$Mode = "admin",
     [int]$Port = 18920,
     [int]$ProbeTimeoutSec = 3,
     [string]$DataDir = "",
+    [string]$PanelDir = "",
+    [string]$ClientDir = "",
+    [ValidateSet("openwrt-passthrough", "builtin-split")]
+    [string]$ExitMode = "openwrt-passthrough",
+    [string]$SoMark = "0x564D",
     [switch]$DryRun,
     [switch]$NoLaunchDaemon
 )
@@ -13,9 +20,38 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ([string]::IsNullOrWhiteSpace($DataDir)) {
     $DataDir = Join-Path $ScriptDir "data"
 }
+if ([string]::IsNullOrWhiteSpace($PanelDir)) {
+    $defaultPanel = Join-Path (Split-Path -Parent $ScriptDir) "panel-web"
+    if (Test-Path -LiteralPath $defaultPanel -PathType Container) {
+        $PanelDir = (Resolve-Path -LiteralPath $defaultPanel).Path
+    }
+}
+if ([string]::IsNullOrWhiteSpace($ClientDir)) {
+    $defaultClient = Join-Path (Split-Path -Parent $ScriptDir) "client-web"
+    if (Test-Path -LiteralPath $defaultClient -PathType Container) {
+        $ClientDir = (Resolve-Path -LiteralPath $defaultClient).Path
+    }
+}
 $ProfileDir = Join-Path $DataDir "browser-profile"
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
-$AppUrl = "http://127.0.0.1:$Port"
+$AppUrl = if ($Mode -eq "client") {
+    "http://127.0.0.1:$Port/client/"
+} else {
+    "http://127.0.0.1:$Port/"
+}
+
+# Align strictly with crates/node-daemon/src/config.rs CLI flags.
+$DaemonArgs = @(
+    "--api-listen", "127.0.0.1:$Port",
+    "--exit-mode", $ExitMode,
+    "--so-mark", $SoMark
+)
+if (-not [string]::IsNullOrWhiteSpace($PanelDir) -and (Test-Path -LiteralPath $PanelDir -PathType Container)) {
+    $DaemonArgs += @("--panel-dir", $PanelDir)
+}
+if (-not [string]::IsNullOrWhiteSpace($ClientDir) -and (Test-Path -LiteralPath $ClientDir -PathType Container)) {
+    $DaemonArgs += @("--client-dir", $ClientDir)
+}
 
 function Test-VeilMeshHealth {
     param(
@@ -71,11 +107,15 @@ try {
     if ($DryRun) {
         $result = [pscustomobject]@{
             dry_run      = $true
+            mode         = $Mode
             script_dir   = $ScriptDir
             data_dir     = $DataDir
+            panel_dir    = $PanelDir
+            client_dir   = $ClientDir
             profile_dir  = $ProfileDir
             health_url   = $HealthUrl
             app_url      = $AppUrl
+            daemon_args  = $DaemonArgs
             browser_exe  = if ($browserExe) { $browserExe } else { "<default-browser-fallback>" }
             browser_args = $browserArgs
             window_style = "Normal (SW_SHOWNORMAL)"
@@ -97,7 +137,7 @@ try {
         if (Test-Path -LiteralPath $daemonExe -PathType Leaf) {
             # Start console daemon without a visible window; record PID for stop.ps1.
             $dProc = Start-Process -FilePath $daemonExe `
-                -ArgumentList @("--listen", "127.0.0.1:$Port", "--data-dir", $DataDir) `
+                -ArgumentList $DaemonArgs `
                 -WindowStyle Hidden `
                 -PassThru
             $pidFile = Join-Path $DataDir "daemon.pid"

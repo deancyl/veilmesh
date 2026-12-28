@@ -9,6 +9,26 @@ pub const DEFAULT_UDP_LISTEN: &str = "0.0.0.0:0";
 pub const DEFAULT_SO_MARK: u32 = 0x564D;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTunMode {
+    /// Run HTTP API & control plane only without spawning DaemonRuntime.
+    ApiOnly,
+    /// Spawn DaemonRuntime wired to a local MockTun pair and marked UDP socket.
+    Mock,
+    /// Attempt real OS TUN (Wintun / Linux TUN); honestly fall back to api-only if unavailable.
+    Auto,
+}
+
+impl CliTunMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CliTunMode::ApiOnly => "api-only",
+            CliTunMode::Mock => "mock",
+            CliTunMode::Auto => "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliExitMode {
     /// Decrypted exit traffic enters OpenWrt's normal LAN/FORWARD pipeline
     /// so OpenClash / PassWall / HomeProxy handle overseas proxying transparently.
@@ -55,6 +75,22 @@ pub struct DaemonConfig {
     #[arg(long)]
     pub panel_dir: Option<PathBuf>,
 
+    /// Optional directory containing static client web assets served under /client/.
+    #[arg(long)]
+    pub client_dir: Option<PathBuf>,
+
+    /// Optional persistent state directory storing identity.json, config.json, and policy.json.
+    #[arg(long)]
+    pub data_dir: Option<PathBuf>,
+
+    /// Virtual TUN interface name (used by OpenWrt fw4 doctor and adapter setup).
+    #[arg(long, default_value = "vm0")]
+    pub tun_name: String,
+
+    /// Data-plane TUN runtime mode: api-only (default), mock, or auto.
+    #[arg(long, value_enum, default_value_t = CliTunMode::ApiOnly)]
+    pub tun_mode: CliTunMode,
+
     /// Exit routing mode.
     #[arg(long, value_enum, default_value_t = CliExitMode::OpenwrtPassthrough)]
     pub exit_mode: CliExitMode,
@@ -67,6 +103,14 @@ pub struct DaemonConfig {
     #[arg(long, default_value_t = false)]
     pub dry_run_fw4: bool,
 
+    /// Run OpenWrt fw4 + OpenClash coexistence diagnostic checks, print JSON report, and exit.
+    #[arg(long, default_value_t = false)]
+    pub doctor_openwrt: bool,
+
+    /// Optional shared bearer token required on mutating HTTP API endpoints via X-VeilMesh-Token.
+    #[arg(long)]
+    pub api_token: Option<String>,
+
     /// Optional hex-encoded 32-byte Ed25519 network root public key for policy verification.
     #[arg(long)]
     pub root_pubkey_hex: Option<String>,
@@ -78,9 +122,15 @@ impl Default for DaemonConfig {
             listen_udp: DEFAULT_UDP_LISTEN.parse().expect("valid default udp"),
             api_listen: DEFAULT_API_LISTEN.parse().expect("valid default api"),
             panel_dir: None,
+            client_dir: None,
+            data_dir: None,
+            tun_name: "vm0".to_string(),
+            tun_mode: CliTunMode::ApiOnly,
             exit_mode: CliExitMode::OpenwrtPassthrough,
             so_mark: DEFAULT_SO_MARK,
             dry_run_fw4: false,
+            doctor_openwrt: false,
+            api_token: None,
             root_pubkey_hex: None,
         }
     }

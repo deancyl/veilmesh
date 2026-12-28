@@ -2,13 +2,19 @@
 // Pure ES module (zero dependencies, browser & Node.js >= 20 WebCrypto compatible).
 //
 // Schema strictly mirrors `crates/core-identity/src/policy.rs`:
-// PolicyDocument: { network_id, epoch, issued_at, nodes, revoked_nodes, exit_policy, dns_policy }
+// PolicyDocument: { network_id, epoch, issued_at, nodes, revoked_nodes, exit_policy, dns_policy, subnet_routes, split_rules }
 // SignedPolicyDocument: { document, signature }
 
 export const POLICY_DOMAIN = "veilmesh-policy-v1";
+export const INVITE_DOMAIN = "veilmesh-invite-v1";
+export const NETWORK_ID_DOMAIN = "veilmesh-network-id-v1";
+export const INVITE_URI_PREFIX = "veilmesh://join?";
 export const EXIT_MODES = Object.freeze(["openwrt_passthrough", "builtin_split"]);
 export const NODE_ROLES = Object.freeze(["client", "exit_node", "relay", "panel"]);
+export const SPLIT_MATCH_TYPES = Object.freeze(["exact_domain", "domain_suffix", "keyword", "cidr"]);
+export const SPLIT_ACTIONS = Object.freeze(["direct", "openwrt_exit", "stealth_outbound", "block"]);
 
+const HEX8_RE = /^[0-9a-fA-F]{16}$/;
 const HEX32_RE = /^[0-9a-fA-F]{64}$/;
 const HEX64_RE = /^[0-9a-fA-F]{128}$/;
 const textEncoder = new TextEncoder();
@@ -130,6 +136,87 @@ function normalizeNodeEntry(entry, index = 0) {
   };
 }
 
+function normalizeCidr(value, fieldName = "cidr") {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new Error(`${fieldName} 不能为空`);
+  }
+  const trimmed = value.trim();
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx === -1 || trimmed.indexOf("/", slashIdx + 1) !== -1) {
+    throw new Error(`${fieldName} 必须是有效的 CIDR 格式（如 192.168.10.0/24 或 fd00::/48）`);
+  }
+  const addr = trimmed.slice(0, slashIdx);
+  const prefixStr = trimmed.slice(slashIdx + 1);
+  if (!/^\d+$/.test(prefixStr)) {
+    throw new Error(`${fieldName} 掩码长度必须是非负整数`);
+  }
+  const prefix = Number(prefixStr);
+  const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(addr) && addr.split(".").every((o) => Number(o) >= 0 && Number(o) <= 255);
+  const isIpv6 = addr.includes(":") && /^[0-9a-fA-F:]+$/.test(addr);
+  if (isIpv4) {
+    if (prefix < 0 || prefix > 32) {
+      throw new Error(`${fieldName} IPv4 掩码长度必须在 0..32 之间`);
+    }
+    return `${addr}/${prefix}`;
+  }
+  if (isIpv6) {
+    if (prefix < 0 || prefix > 128) {
+      throw new Error(`${fieldName} IPv6 掩码长度必须在 0..128 之间`);
+    }
+    return `${addr.toLowerCase()}/${prefix}`;
+  }
+  throw new Error(`${fieldName} 不是有效的 IPv4/IPv6 CIDR: ${trimmed}`);
+}
+
+function normalizeSubnetRouteRule(rule, index = 0) {
+  if (!rule || typeof rule !== "object") {
+    throw new Error(`subnet_routes[${index}] 必须是对象`);
+  }
+  const cidr = normalizeCidr(rule.cidr, `subnet_routes[${index}].cidr`);
+  const via_node_id = normalizeHex32(rule.via_node_id, `subnet_routes[${index}].via_node_id`);
+  const comment =
+    rule.comment === null || rule.comment === undefined || String(rule.comment).trim() === ""
+      ? null
+      : String(rule.comment).trim();
+  // Exact field order matching Rust `SubnetRouteRule`
+  return {
+    cidr,
+    via_node_id,
+    comment,
+  };
+}
+
+function normalizeSplitRule(rule, index = 0) {
+  if (!rule || typeof rule !== "object") {
+    throw new Error(`split_rules[${index}] 必须是对象`);
+  }
+  const match_type = String(rule.match_type ?? "").trim();
+  if (!SPLIT_MATCH_TYPES.includes(match_type)) {
+    throw new Error(`split_rules[${index}].match_type 必须是 ${SPLIT_MATCH_TYPES.join(" / ")}`);
+  }
+  if (typeof rule.pattern !== "string" || rule.pattern.trim().length === 0) {
+    throw new Error(`split_rules[${index}].pattern 不能为空`);
+  }
+  const pattern = match_type === "cidr"
+    ? normalizeCidr(rule.pattern, `split_rules[${index}].pattern`)
+    : rule.pattern.trim();
+  const action = String(rule.action ?? "").trim();
+  if (!SPLIT_ACTIONS.includes(action)) {
+    throw new Error(`split_rules[${index}].action 必须是 ${SPLIT_ACTIONS.join(" / ")}`);
+  }
+  const priority = rule.priority ?? 100;
+  if (typeof priority !== "number" || !Number.isInteger(priority) || priority < 0 || priority > 65535) {
+    throw new Error(`split_rules[${index}].priority 必须是 0..65535 的整数`);
+  }
+  // Exact field order matching Rust `SplitRouteRule`
+  return {
+    match_type,
+    pattern,
+    action,
+    priority,
+  };
+}
+
 /**
  * Validate and canonicalize a PolicyDocument so field order, BTreeSet sorting,
  * and BTreeMap key sorting match Rust `serde_json::to_vec(&PolicyDocument)`.
@@ -189,6 +276,18 @@ export function canonicalizePolicyDocument(doc) {
       : String(rawDns.upstream_dns).trim();
   const follow_exit_dns = Boolean(rawDns.follow_exit_dns);
 
+  const rawSubnetRoutes = doc.subnet_routes ?? [];
+  if (!Array.isArray(rawSubnetRoutes)) {
+    throw new Error("subnet_routes 必须是数组");
+  }
+  const subnet_routes = rawSubnetRoutes.map((r, i) => normalizeSubnetRouteRule(r, i));
+
+  const rawSplitRules = doc.split_rules ?? [];
+  if (!Array.isArray(rawSplitRules)) {
+    throw new Error("split_rules 必须是数组");
+  }
+  const split_rules = rawSplitRules.map((r, i) => normalizeSplitRule(r, i));
+
   // Exact top-level and nested field order matching Rust `policy.rs`
   return {
     network_id,
@@ -205,6 +304,8 @@ export function canonicalizePolicyDocument(doc) {
       upstream_dns,
       follow_exit_dns,
     },
+    subnet_routes,
+    split_rules,
   };
 }
 
@@ -229,6 +330,8 @@ export function buildPolicyDocument({
   revoked_nodes = [],
   exit_policy = {},
   dns_policy = {},
+  subnet_routes = [],
+  split_rules = [],
 } = {}) {
   return canonicalizePolicyDocument({
     network_id,
@@ -238,6 +341,8 @@ export function buildPolicyDocument({
     revoked_nodes,
     exit_policy,
     dns_policy,
+    subnet_routes,
+    split_rules,
   });
 }
 
@@ -344,6 +449,65 @@ export function resolveExitFor(doc, nodeId) {
     return current.exit_policy.per_node_exit[key];
   }
   return current.exit_policy.default_exit_node;
+}
+
+export function addSubnetRoute(doc, rule) {
+  const current = canonicalizePolicyDocument(doc);
+  const normalized = normalizeSubnetRouteRule(rule, current.subnet_routes.length);
+  const nextRoutes = current.subnet_routes.slice();
+  const idx = nextRoutes.findIndex((r) => r.cidr === normalized.cidr);
+  if (idx >= 0) {
+    nextRoutes[idx] = normalized;
+  } else {
+    nextRoutes.push(normalized);
+  }
+  return canonicalizePolicyDocument({
+    ...current,
+    subnet_routes: nextRoutes,
+  });
+}
+
+export function removeSubnetRoute(doc, cidrOrIndex) {
+  const current = canonicalizePolicyDocument(doc);
+  const nextRoutes =
+    typeof cidrOrIndex === "number"
+      ? current.subnet_routes.filter((_, i) => i !== cidrOrIndex)
+      : current.subnet_routes.filter((r) => r.cidr !== String(cidrOrIndex).trim().toLowerCase());
+  return canonicalizePolicyDocument({
+    ...current,
+    subnet_routes: nextRoutes,
+  });
+}
+
+export function addSplitRule(doc, rule) {
+  const current = canonicalizePolicyDocument(doc);
+  const normalized = normalizeSplitRule(rule, current.split_rules.length);
+  const nextRules = current.split_rules.slice();
+  const idx = nextRules.findIndex(
+    (r) => r.match_type === normalized.match_type && r.pattern === normalized.pattern
+  );
+  if (idx >= 0) {
+    nextRules[idx] = normalized;
+  } else {
+    nextRules.push(normalized);
+  }
+  nextRules.sort((a, b) => a.priority - b.priority || a.pattern.localeCompare(b.pattern));
+  return canonicalizePolicyDocument({
+    ...current,
+    split_rules: nextRules,
+  });
+}
+
+export function removeSplitRule(doc, index) {
+  const current = canonicalizePolicyDocument(doc);
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= current.split_rules.length) {
+    throw new Error(`无效的分流规则索引: ${String(index)}`);
+  }
+  const nextRules = current.split_rules.filter((_, i) => i !== index);
+  return canonicalizePolicyDocument({
+    ...current,
+    split_rules: nextRules,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -793,4 +957,243 @@ export async function decryptPolicySnapshot(envelope, keyOrPassphrase) {
   }
 
   return JSON.parse(textDecoder.decode(new Uint8Array(plaintextBuf)));
+}
+
+// ---------------------------------------------------------------------------
+// 30-second Invite URI helpers (byte-for-byte parity with core-identity::invite)
+// ---------------------------------------------------------------------------
+
+export function normalizeHex8(value, fieldName = "short_id") {
+  if (typeof value !== "string" || !HEX8_RE.test(value)) {
+    throw new Error(`${fieldName} 必须是 16 位十六进制字符串 (8 字节)`);
+  }
+  return value.toLowerCase();
+}
+
+export function deriveNetworkIdFromRootPubHex(rootPubHex) {
+  const pubBytes = hexToBytes(normalizeHex32(rootPubHex, "root_pubkey"));
+  const domainBytes = textEncoder.encode(NETWORK_ID_DOMAIN);
+  const input = new Uint8Array(domainBytes.length + pubBytes.length);
+  input.set(domainBytes, 0);
+  input.set(pubBytes, domainBytes.length);
+  return bytesToHex(blake3(input));
+}
+
+export function rfc3986Encode(input) {
+  const bytes = textEncoder.encode(String(input));
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    const isUnreserved =
+      (b >= 0x41 && b <= 0x5a) || // A-Z
+      (b >= 0x61 && b <= 0x7a) || // a-z
+      (b >= 0x30 && b <= 0x39) || // 0-9
+      b === 0x2d || // -
+      b === 0x5f || // _
+      b === 0x2e || // .
+      b === 0x7e;   // ~
+    if (isUnreserved) {
+      out += String.fromCharCode(b);
+    } else {
+      out += "%" + b.toString(16).toUpperCase().padStart(2, "0");
+    }
+  }
+  return out;
+}
+
+export function rfc3986Decode(input) {
+  if (typeof input !== "string") {
+    throw new Error("无效的 percent-encoded 参数");
+  }
+  const out = [];
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (ch === "%") {
+      if (i + 2 >= input.length) {
+        throw new Error("邀请链接中存在截断的 percent-encoding");
+      }
+      const hexPair = input.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hexPair)) {
+        throw new Error("邀请链接中存在无效的 percent-encoding 转义");
+      }
+      out.push(parseInt(hexPair, 16));
+      i += 2;
+    } else {
+      const code = input.charCodeAt(i);
+      if (code > 0x7f) {
+        throw new Error("邀请链接参数包含未编码的非 ASCII 字符");
+      }
+      out.push(code);
+    }
+  }
+  return textDecoder.decode(new Uint8Array(out));
+}
+
+function normalizeInviteFields(invite) {
+  if (!invite || typeof invite !== "object") {
+    throw new Error("InviteUri 必须是对象");
+  }
+  const network_id = normalizeHex32(invite.network_id, "network_id");
+  const root_pubkey = normalizeHex32(invite.root_pubkey, "root_pubkey");
+  if (typeof invite.rendezvous_addr !== "string" || invite.rendezvous_addr.trim().length === 0) {
+    throw new Error("rendezvous_addr 不能为空");
+  }
+  const short_id = normalizeHex8(invite.short_id, "short_id");
+  assertNonNegativeSafeInt(invite.expiry_sec, "expiry_sec");
+  const network_name =
+    invite.network_name === null || invite.network_name === undefined || String(invite.network_name).length === 0
+      ? null
+      : String(invite.network_name);
+  return {
+    network_id,
+    root_pubkey,
+    rendezvous_addr: invite.rendezvous_addr,
+    short_id,
+    expiry_sec: invite.expiry_sec,
+    network_name,
+  };
+}
+
+export function computeInviteSigningDigest(invite) {
+  const f = normalizeInviteFields(invite);
+  const canonical = [
+    f.network_id,
+    f.root_pubkey,
+    rfc3986Encode(f.rendezvous_addr),
+    f.short_id,
+    String(f.expiry_sec),
+    f.network_name ? rfc3986Encode(f.network_name) : "",
+  ].join("\n");
+  const domainBytes = textEncoder.encode(INVITE_DOMAIN);
+  const bodyBytes = textEncoder.encode(canonical);
+  const input = new Uint8Array(domainBytes.length + bodyBytes.length);
+  input.set(domainBytes, 0);
+  input.set(bodyBytes, domainBytes.length);
+  return blake3(input);
+}
+
+export async function signInvite(
+  rootKeyPair,
+  { rendezvous_addr, short_id = null, expiry_sec = 0, network_name = null } = {}
+) {
+  if (!rootKeyPair?.privateKey || !rootKeyPair?.publicKeyHex) {
+    throw new Error("请先在浏览器内存中生成或导入 Ed25519 Root 密钥");
+  }
+  const root_pubkey = normalizeHex32(rootKeyPair.publicKeyHex, "root_pubkey");
+  const network_id = deriveNetworkIdFromRootPubHex(root_pubkey);
+  const resolvedShortId =
+    short_id === null || short_id === undefined || short_id === ""
+      ? bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))
+      : normalizeHex8(short_id, "short_id");
+  const fields = normalizeInviteFields({
+    network_id,
+    root_pubkey,
+    rendezvous_addr,
+    short_id: resolvedShortId,
+    expiry_sec,
+    network_name,
+  });
+  const digest = computeInviteSigningDigest(fields);
+  const sigBytes = await signBytes(rootKeyPair.privateKey, digest);
+  return {
+    ...fields,
+    signature: bytesToHex(sigBytes),
+  };
+}
+
+export function encodeInviteUri(invite) {
+  const f = normalizeInviteFields(invite);
+  const signature = normalizeHex64(invite.signature, "signature");
+  let uri =
+    `${INVITE_URI_PREFIX}net=${f.network_id}` +
+    `&rk=${f.root_pubkey}` +
+    `&rdv=${rfc3986Encode(f.rendezvous_addr)}` +
+    `&sid=${f.short_id}` +
+    `&exp=${f.expiry_sec}`;
+  if (f.network_name) {
+    uri += `&name=${rfc3986Encode(f.network_name)}`;
+  }
+  uri += `&sig=${signature}`;
+  return uri;
+}
+
+export function parseInviteUri(uriString) {
+  if (typeof uriString !== "string") {
+    throw new Error("邀请链接必须是字符串");
+  }
+  const trimmed = uriString.trim();
+  if (!trimmed.startsWith(INVITE_URI_PREFIX)) {
+    throw new Error("邀请链接必须以 veilmesh://join? 开头");
+  }
+  const query = trimmed.slice(INVITE_URI_PREFIX.length);
+  if (!query) {
+    throw new Error("邀请链接缺少查询参数");
+  }
+  const allowed = new Set(["net", "rk", "rdv", "sid", "exp", "name", "sig"]);
+  const params = {};
+  for (const pair of query.split("&")) {
+    if (!pair) {
+      throw new Error("邀请链接包含空查询参数");
+    }
+    const eqIdx = pair.indexOf("=");
+    if (eqIdx === -1) {
+      throw new Error(`邀请链接参数缺少 '=': ${pair}`);
+    }
+    const key = pair.slice(0, eqIdx);
+    const val = pair.slice(eqIdx + 1);
+    if (!allowed.has(key)) {
+      throw new Error(`邀请链接包含未知参数: ${key}`);
+    }
+    if (Object.prototype.hasOwnProperty.call(params, key)) {
+      throw new Error(`邀请链接包含重复参数: ${key}`);
+    }
+    params[key] = val;
+  }
+  for (const req of ["net", "rk", "rdv", "sid", "exp", "sig"]) {
+    if (!Object.prototype.hasOwnProperty.call(params, req)) {
+      throw new Error(`邀请链接缺少必需参数: ${req}`);
+    }
+  }
+  if (!/^\d+$/.test(params.exp)) {
+    throw new Error("邀请链接参数 exp 必须是非负整数");
+  }
+  const expiry_sec = Number(params.exp);
+  if (!Number.isSafeInteger(expiry_sec)) {
+    throw new Error("邀请链接参数 exp 超出安全整数范围");
+  }
+  const rendezvous_addr = rfc3986Decode(params.rdv);
+  if (!rendezvous_addr.trim()) {
+    throw new Error("邀请链接参数 rdv 不能为空");
+  }
+  const rawName = params.name !== undefined ? rfc3986Decode(params.name) : "";
+  const network_name = rawName.length > 0 ? rawName : null;
+
+  return {
+    network_id: normalizeHex32(params.net, "net"),
+    root_pubkey: normalizeHex32(params.rk, "rk"),
+    rendezvous_addr,
+    short_id: normalizeHex8(params.sid, "sid"),
+    expiry_sec,
+    network_name,
+    signature: normalizeHex64(params.sig, "sig"),
+  };
+}
+
+export async function verifyInvite(invite, nowSec = nowUnixSeconds()) {
+  const f = normalizeInviteFields(invite);
+  const signature = normalizeHex64(invite.signature, "signature");
+  const expectedNet = deriveNetworkIdFromRootPubHex(f.root_pubkey);
+  if (f.network_id !== expectedNet) {
+    throw new Error("NetworkMismatch：network_id 与 root_pubkey 派生值不匹配");
+  }
+  if (f.expiry_sec !== 0 && nowSec > f.expiry_sec) {
+    throw new Error(`InviteExpired：邀请链接已过期（expiry=${f.expiry_sec}, now=${nowSec}）`);
+  }
+  const pubKey = await importRootPublicKeyHex(f.root_pubkey);
+  const digest = computeInviteSigningDigest(f);
+  const ok = await verifyBytes(pubKey, hexToBytes(signature), digest);
+  if (!ok) {
+    throw new Error("InvalidSignature：Ed25519 邀请签名验证失败（内容可能已被篡改）");
+  }
+  return true;
 }

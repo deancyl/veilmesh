@@ -30,6 +30,10 @@ struct Args {
     /// Allow relaying domestic Mesh data (default false: hole-punch signaling & mailbox only).
     #[arg(long, default_value_t = false)]
     allow_mesh_relay: bool,
+
+    /// Enable optional split-outbound proxy envelope handling (default false).
+    #[arg(long, default_value_t = false)]
+    enable_split_outbound: bool,
 }
 
 #[tokio::main]
@@ -61,6 +65,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         listen = %args.listen,
         fallback = %args.fallback,
         allow_mesh_relay = args.allow_mesh_relay,
+        enable_split_outbound = args.enable_split_outbound,
         "VeilMesh rendezvous-server started"
     );
 
@@ -69,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         RendezvousConfig {
             stealth,
             allow_mesh_relay: args.allow_mesh_relay,
+            enable_split_outbound: args.enable_split_outbound,
         },
     )
     .await?;

@@ -43,3 +43,56 @@
     - `rendezvous-server` (`e2e_rendezvous.rs`): **1/1**
   - `node --test apps/panel-web/tests/panel.test.mjs`: **9/9 passed** (0 failed).
 
+
+## 2026-12-28 — Public Repository & Tag `v0.0.1`
+
+- Created public GitHub repository: `https://github.com/deancyl/veilmesh`
+- Aligned versions to `0.0.1` across `Cargo.toml`, `Cargo.lock`, `apps/android/build.gradle.kts`, and `apps/ios/PacketTunnel/Info.plist`; removed 5 redundant Wave-1 sub-crate `Cargo.lock` files; added MIT `LICENSE` and updated `README.md`.
+- Verified from detached ASCII staging directory:
+  - Privacy regex scan: `PRIVACY_HITS=0`.
+  - `cargo test --workspace`: 44/44 passed (exit 0).
+  - `node --test apps/panel-web/tests/panel.test.mjs`: 9/9 passed (exit 0).
+- Pushed `main` branch and annotated tag `v0.0.1` only (no GitHub Release created).
+
+
+## 2026-12-28 — Waves A, B & C Completed (Full Production Hardening & CI/CD)
+
+### Wave A (Core Runtime, Persistence & OpenWrt Coexistence)
+- Wired live `DaemonRuntime` (TUN <-> ObfUDP v2 <-> TUN) with endpoint-hijack-proof NAT roaming, overlapping zero-drop rekey, and domestic multi-hop relay (`loop6_live_daemon_runtime_roaming_rekey_and_relay`).
+- Added durable atomic persistence (`identity.json`, `config.json`, `policy.json`), `.corrupted` quarantine on invalid JSON, loopback `Origin` + `X-VeilMesh-Token` API hardening, and `openwrt` doctor report + `openclash-bypass-hook.sh`.
+
+### Wave B (StealthTLS v2, Deadlock-Free Netstack, NAT PunchExecutor & Zero-Knowledge Rendezvous)
+- `core-stealthtls`: cancel-safe `StealthStream::into_split()` (`OwnedReadHalf`/`OwnedWriteHalf`, zero `Mutex`), strict RFC 8446 `MAX_TLS_PLAINTEXT_LEN=16384` auto-chunking & oversized rejection, post-ServerHello middlebox CCS + encrypted mimicry flight (`KIND_HANDSHAKE_MIMIC=0x04`), Chrome 130+ ClientHello with valid FIPS 203 ML-KEM-768 `0x11EC` and Fisher-Yates extension permutation.
+- `core-netstack`: split `StealthRecordReader`/`StealthRecordWriter` removing mux deadlock, non-blocking `try_send` + `MuxFrameKind::Reset` slow-stream isolation, IPv6 + extension-header inspection, loop-safe RFC 1035 FakeIP DNS responder, and bounded `smoltcp` `UserNetstack`.
+- `core-nat` & `rendezvous-server`: real `PunchExecutor` (simultaneous UDP punch, symmetric predicted-port spray, relay-to-direct upgrade); cancel-safe `into_split()` rendezvous server with `same_channel` unregister guard, Ed25519 zero-knowledge `RegisterEndpoints` (±120s) & `PutPolicySnapshot` (`NetworkId`-bound), and default-off `--allow-mesh-relay=false` / `--enable-split-outbound=false`.
+
+### Wave C (Mobile Wiring, Invite URI, CI/CD & Privacy Gate)
+- `core-identity` & `apps/panel-web`: signed `veilmesh://join?...` invite URI support and OpenWrt doctor view.
+- `core-ffi`, `apps/android`, `apps/ios`: embedded Tokio runtime, bounded mobile C-ABI (`set_tun_fd`, `set_protect_callback`, `set_packet_flow_callback`, `push_inbound_packet`, `apply_policy_json`, `set_join_uri`), Android `VpnService` & iOS `NEPacketTunnelProvider` wiring.
+- `crates/node-daemon/tests/closed_loop_e2e.rs`: updated Loop 4 to split `StealthOutboundBridge::new(reader, writer)`, signed `RegisterEndpoints` & `PutPolicySnapshot`, and `enable_split_outbound: false`.
+- Added `.github/workflows/ci.yml` (`test-rust`, `test-panel`, `build-openwrt`, `build-android`, `build-ios`, `privacy-gate`), `openwrt/build-openwrt-ipk.sh` (POSIX `/bin/sh` with `--dry-run`), and `scripts/privacy-scan.ps1`.
+
+### Verification (`CARGO_TARGET_DIR=%LOCALAPPDATA%\veilmesh-target-ci`)
+- `cargo test --workspace`: **83/83 passed** (0 failed, 0 ignored):
+  - `veilmesh_ffi` (`core-ffi`): **7/7**
+  - `core-identity`: **7/7**
+  - `core-mesh` (`mesh_tests.rs`): **4/4**
+  - `core-nat` (`nat_tests.rs`): **8/8**
+  - `core-netstack`: **19/19**
+  - `core-obfudp`: **7/7**
+  - `core-stealthtls`: **6/6**
+  - `core-tun`: **12/12**
+  - `node-daemon` (lib unit): **5/5**
+  - `node-daemon` (`closed_loop_e2e.rs`): **7/7**
+  - `rendezvous-server` (`e2e_rendezvous.rs`): **1/1**
+- `scripts/privacy-scan.ps1`: `PS_PARSE_ERRORS=0`, `PRIVACY_HITS=0` (exit 0).
+- `openwrt/build-openwrt-ipk.sh`: `sh -n` exit 0, `--dry-run` exit 0.
+
+## 2026-12-28 — Sync `v0.1.0` (Kernel Sandbox, LuCI JS, Routing Console & Client Panel)
+
+- Extended `PolicyDocument` with backwards-compatible `subnet_routes` and `split_rules`; wired `DaemonRuntime` (`--tun-mode api-only|mock|auto`), `--client-dir` (`/client/`), `GET /api/doctor`, `GET /api/routes`, and `POST /api/client/join`.
+- Added OpenWrt 23.05/24.10 & iStoreOS modern JS LuCI package (`openwrt/luci-app-veilmesh/`) and `--include-luci` `.ipk` packaging in `openwrt/build-openwrt-ipk.sh`.
+- Upgraded Admin Console (`apps/panel-web/`, 11/11), added Client Panel (`apps/client-web/`, 5/5), added `-Mode admin|client` to `apps/desktop-win/run.ps1`, and documented `docs/CONSOLE_AND_CLIENTS_ARCHITECTURE.md`.
+- Executed real WSL2 Linux `6.6.87.2` kernel sandbox tests (`test-nat-netem-topology.sh` `PASS=9 FAIL=0`, `test-nftables-openclash.sh` `PASS=15 FAIL=0`), Windows live daemon probe (`PASS=12 FAIL=0`), and recorded honest readiness in `docs/VERIFICATION_MATRIX.md`.
+- Known non-blocking findings logged for next patch: `fib daddr type` vs `meta pkttype` on kernels without `CONFIG_NFT_FIB_IPV6`; loopback port spray flake in `nat_tests.rs` under parallel test threads (`--test-threads=1` passes 85/85).
+- Bumped version to `0.1.0` for `main` sync and annotated tag `v0.1.0` (tag only, no GitHub Release).

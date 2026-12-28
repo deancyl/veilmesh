@@ -1,0 +1,286 @@
+#!/bin/sh
+# POSIX /bin/sh rpcd ubus plugin for VeilMesh LuCI (luci.veilmesh).
+# Exposes: status, doctor, routes, fw4_apply, fw4_teardown, list.
+# Queries local daemon at 127.0.0.1:<api_port> (default 18920) and veilmesh-fw4.sh.
+
+set -u
+
+ACTION="${1:-}"
+METHOD="${2:-}"
+
+json_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/	/\\t/g' | tr '\r\n' '  '
+}
+
+get_uci() {
+    key="$1"
+    def="$2"
+    if command -v uci >/dev/null 2>&1; then
+        val="$(uci -q get "veilmesh.main.${key}" 2>/dev/null || true)"
+        if [ -n "$val" ]; then
+            printf '%s' "$val"
+            return 0
+        fi
+    fi
+    printf '%s' "$def"
+}
+
+find_fw4_script() {
+    for p in /usr/libexec/veilmesh/veilmesh-fw4.sh /usr/libexec/veilmesh-fw4.sh; do
+        if [ -x "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+find_openclash_hook() {
+    for p in \
+        /etc/openclash/custom/openclash_custom_firewall_rules.sh \
+        /usr/libexec/veilmesh/openclash-bypass-hook.sh \
+        /usr/libexec/openclash-bypass-hook.sh; do
+        if [ -f "$p" ]; then
+            printf '%s' "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+normalize_exit_mode() {
+    case "$1" in
+        openwrt_passthrough|openwrt-passthrough)
+            printf '%s' "openwrt-passthrough"
+            ;;
+        builtin_split|builtin-split)
+            printf '%s' "builtin-split"
+            ;;
+        *)
+            printf '%s' "openwrt-passthrough"
+            ;;
+    esac
+}
+
+http_get() {
+    url="$1"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS --max-time 2 "$url" 2>/dev/null
+        return $?
+    elif command -v uclient-fetch >/dev/null 2>&1; then
+        uclient-fetch -q -T 2 -O - "$url" 2>/dev/null
+        return $?
+    elif command -v wget >/dev/null 2>&1; then
+        wget -q -T 2 -O - "$url" 2>/dev/null
+        return $?
+    fi
+    return 127
+}
+
+sanitize_api_port() {
+    p="$(get_uci api_port 18920)"
+    case "$p" in
+        ''|*[!0-9]*)
+            printf '18920'
+            ;;
+        *)
+            printf '%s' "$p"
+            ;;
+    esac
+}
+
+emit_status() {
+    port="$(sanitize_api_port)"
+    tun="$(get_uci tun_name vm0)"
+    so_mark="$(get_uci so_mark 0x564D)"
+    exit_mode="$(get_uci exit_mode openwrt_passthrough)"
+    enabled="$(get_uci enabled 0)"
+
+    raw="$(http_get "http://127.0.0.1:${port}/api/status" || true)"
+    if [ -n "$raw" ]; then
+        printf '{"running":true,"api_port":%s,"uci_enabled":%s,"daemon":%s}\n' \
+            "$port" "$enabled" "$raw"
+    else
+        printf '{"running":false,"api_port":%s,"uci_enabled":%s,"tun_name":"%s","so_mark":"%s","exit_mode":"%s","error":"daemon_unreachable","daemon":null}\n' \
+            "$port" "$enabled" "$(json_escape "$tun")" "$(json_escape "$so_mark")" "$(json_escape "$exit_mode")"
+    fi
+}
+
+emit_routes() {
+    port="$(sanitize_api_port)"
+    routes_raw="$(http_get "http://127.0.0.1:${port}/api/routes" || true)"
+    if [ -n "$routes_raw" ]; then
+        printf '{"ok":true,"source":"routes","api_port":%s,"data":%s}\n' "$port" "$routes_raw"
+        return 0
+    fi
+
+    policy_raw="$(http_get "http://127.0.0.1:${port}/api/policy" || true)"
+    if [ -n "$policy_raw" ]; then
+        printf '{"ok":true,"source":"policy","api_port":%s,"data":%s}\n' "$port" "$policy_raw"
+        return 0
+    fi
+
+    printf '{"ok":false,"source":"offline","api_port":%s,"data":null,"error":"daemon_unreachable_or_no_routes"}\n' "$port"
+}
+
+emit_doctor() {
+    tun="$(get_uci tun_name vm0)"
+    so_mark="$(get_uci so_mark 0x564D)"
+    fw4_script="$(find_fw4_script || true)"
+    oc_hook_custom=0
+    if [ -f /etc/openclash/custom/openclash_custom_firewall_rules.sh ]; then
+        if grep -q "veilmesh" /etc/openclash/custom/openclash_custom_firewall_rules.sh 2>/dev/null; then
+            oc_hook_custom=1
+        fi
+    fi
+    oc_installed=0
+    [ -f /etc/config/openclash ] && oc_installed=1
+    passwall_installed=0
+    [ -f /etc/config/passwall ] || [ -f /etc/config/passwall2 ] && passwall_installed=1
+    homeproxy_installed=0
+    [ -f /etc/config/homeproxy ] && homeproxy_installed=1
+
+    fw4_table_active=0
+    if command -v nft >/dev/null 2>&1; then
+        if nft list table inet veilmesh >/dev/null 2>&1; then
+            fw4_table_active=1
+        fi
+    fi
+
+    hook_path="$(find_openclash_hook || true)"
+
+    if [ -n "$fw4_script" ]; then
+        raw_out="$("$fw4_script" doctor "$tun" "$so_mark" 2>&1 || true)"
+        rc=$?
+    else
+        raw_out="[fail] veilmesh-fw4.sh not found in /usr/libexec/veilmesh or /usr/libexec"
+        rc=1
+    fi
+
+    items_json=""
+    first=1
+    old_ifs="$IFS"
+    IFS='
+'
+    for line in $raw_out; do
+        status=""
+        msg=""
+        case "$line" in
+            \[ok\]\ *)
+                status="ok"
+                msg="${line#\[ok\] }"
+                ;;
+            \[warn\]\ *)
+                status="warn"
+                msg="${line#\[warn\] }"
+                ;;
+            \[fail\]\ *)
+                status="fail"
+                msg="${line#\[fail\] }"
+                ;;
+            \[skipped\]\ *)
+                status="skipped"
+                msg="${line#\[skipped\] }"
+                ;;
+            *)
+                continue
+                ;;
+        esac
+        if [ "$first" -eq 0 ]; then
+            items_json="${items_json},"
+        fi
+        first=0
+        items_json="${items_json}{\"status\":\"${status}\",\"message\":\"$(json_escape "$msg")\"}"
+    done
+    IFS="$old_ifs"
+
+    printf '{"ok":%s,"exit_code":%d,"tun_name":"%s","so_mark":"%s","fw4_script":"%s","fw4_table_active":%s,"openclash_installed":%s,"openclash_hook_installed":%s,"hook_path":"%s","passwall_installed":%s,"homeproxy_installed":%s,"items":[%s],"raw":"%s"}\n' \
+        "$([ "$rc" -eq 0 ] && printf 'true' || printf 'false')" \
+        "$rc" \
+        "$(json_escape "$tun")" \
+        "$(json_escape "$so_mark")" \
+        "$(json_escape "$fw4_script")" \
+        "$([ "$fw4_table_active" -eq 1 ] && printf 'true' || printf 'false')" \
+        "$([ "$oc_installed" -eq 1 ] && printf 'true' || printf 'false')" \
+        "$([ "$oc_hook_custom" -eq 1 ] && printf 'true' || printf 'false')" \
+        "$(json_escape "$hook_path")" \
+        "$([ "$passwall_installed" -eq 1 ] && printf 'true' || printf 'false')" \
+        "$([ "$homeproxy_installed" -eq 1 ] && printf 'true' || printf 'false')" \
+        "$items_json" \
+        "$(json_escape "$raw_out")"
+}
+
+do_fw4_apply() {
+    tun="$(get_uci tun_name vm0)"
+    so_mark="$(get_uci so_mark 0x564D)"
+    exit_mode="$(normalize_exit_mode "$(get_uci exit_mode openwrt_passthrough)")"
+    fw4_script="$(find_fw4_script || true)"
+
+    if [ -z "$fw4_script" ]; then
+        printf '{"ok":false,"error":"veilmesh-fw4.sh not found"}\n'
+        return 0
+    fi
+
+    out="$("$fw4_script" up "$tun" "$so_mark" "$exit_mode" 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        printf '{"ok":true,"action":"up","tun_name":"%s","so_mark":"%s","exit_mode":"%s","output":"%s"}\n' \
+            "$(json_escape "$tun")" "$(json_escape "$so_mark")" "$(json_escape "$exit_mode")" "$(json_escape "$out")"
+    else
+        printf '{"ok":false,"action":"up","exit_code":%d,"error":"%s"}\n' \
+            "$rc" "$(json_escape "$out")"
+    fi
+}
+
+do_fw4_teardown() {
+    fw4_script="$(find_fw4_script || true)"
+    if [ -z "$fw4_script" ]; then
+        printf '{"ok":false,"error":"veilmesh-fw4.sh not found"}\n'
+        return 0
+    fi
+
+    out="$("$fw4_script" down 2>&1)"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        printf '{"ok":true,"action":"down","output":"%s"}\n' "$(json_escape "$out")"
+    else
+        printf '{"ok":false,"action":"down","exit_code":%d,"error":"%s"}\n' \
+            "$rc" "$(json_escape "$out")"
+    fi
+}
+
+case "$ACTION" in
+    list)
+        cat <<'EOF'
+{"status":{},"doctor":{},"routes":{},"fw4_apply":{},"fw4_teardown":{}}
+EOF
+        ;;
+    call)
+        # All methods accept empty {} payloads; avoid blocking on stdin if a caller keeps it open.
+        case "$METHOD" in
+            status)
+                emit_status
+                ;;
+            doctor)
+                emit_doctor
+                ;;
+            routes)
+                emit_routes
+                ;;
+            fw4_apply)
+                do_fw4_apply
+                ;;
+            fw4_teardown)
+                do_fw4_teardown
+                ;;
+            *)
+                printf '{"error":"unknown method"}\n'
+                exit 1
+                ;;
+        esac
+        ;;
+    *)
+        printf '{"error":"usage: luci.veilmesh {list|call <method>}"}\n'
+        exit 1
+        ;;
+esac

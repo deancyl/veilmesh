@@ -1,0 +1,45 @@
+{
+	"admin/services/veilmesh": {
+		"title": "VeilMesh",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-veilmesh" ],
+			"uci": { "veilmesh": true }
+		}
+	},
+	"admin/services/veilmesh/overview": {
+		"title": "概览",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "veilmesh/overview"
+		}
+	},
+	"admin/services/veilmesh/config": {
+		"title": "基础配置",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "veilmesh/config"
+		}
+	},
+	"admin/services/veilmesh/routing": {
+		"title": "路由与出口",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "veilmesh/routing"
+		}
+	},
+	"admin/services/veilmesh/openclash": {
+		"title": "OpenClash 共存",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "veilmesh/openclash"
+		}
+	}
+}

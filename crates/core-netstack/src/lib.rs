@@ -1,15 +1,25 @@
+pub mod dns;
 pub mod fakeip;
 pub mod mux;
 pub mod packet;
 pub mod rules;
+pub mod tcp_stack;
 
+pub use dns::{
+    build_fakeip_a_response, handle_fakeip_dns_query, parse_dns_question, DnsQuestion,
+    DEFAULT_FAKEIP_DNS_TTL, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_TYPE_A, DNS_TYPE_AAAA,
+};
 pub use fakeip::{FakeIpPool, DEFAULT_FAKEIP_CAPACITY, FAKEIP_BASE, FAKEIP_MASK};
 pub use mux::{
-    MuxFrame, MuxFrameKind, MuxProto, OutboundMux, StealthOutboundBridge, StealthRecordTransport,
-    MAX_MUX_PAYLOAD, MUX_HEADER_LEN,
+    MuxFrame, MuxFrameKind, MuxProto, OutboundMux, StealthOutboundBridge, StealthRecordReader,
+    StealthRecordWriter, MAX_MUX_PAYLOAD, MUX_HEADER_LEN,
 };
-pub use packet::{inspect_ipv4, is_ipv4_packet, Ipv4PacketInfo, L4Protocol};
+pub use packet::{
+    inspect_ip, inspect_ipv4, inspect_ipv6, is_ipv4_packet, is_ipv6_packet, IpPacketInfo,
+    Ipv4PacketInfo, L4Protocol,
+};
 pub use rules::{Ipv4Cidr, Ipv6Cidr, RouteAction, RuleKind, SplitRule, SplitRuleSet};
+pub use tcp_stack::{L4Event, UserNetstack, UserNetstackConfig};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum NetstackError {
@@ -19,12 +29,14 @@ pub enum NetstackError {
     InvalidCidr(String),
     #[error("packet too short: got {len} bytes, need at least {min}")]
     PacketTooShort { len: usize, min: usize },
-    #[error("invalid IP version: expected 4, got {0}")]
+    #[error("invalid IP version: {0}")]
     InvalidIpVersion(u8),
-    #[error("invalid IPv4 header length (IHL): {0} bytes")]
+    #[error("invalid header length: {0} bytes")]
     InvalidHeaderLength(usize),
-    #[error("truncated IPv4/L4 packet: declared {declared} bytes, available {available}")]
+    #[error("truncated IP/L4 packet: declared {declared} bytes, available {available}")]
     TruncatedPacket { declared: usize, available: usize },
+    #[error("invalid DNS packet: {0}")]
+    InvalidDnsPacket(&'static str),
     #[error("invalid mux frame: {0}")]
     InvalidMuxFrame(&'static str),
     #[error("mux frame payload too large: {len} > {max}")]
@@ -33,6 +45,8 @@ pub enum NetstackError {
     MuxStreamLimitReached(usize),
     #[error("mux stream {0} not found or closed")]
     MuxStreamClosed(u32),
+    #[error("netstack queue full: max {0} packets")]
+    QueueFull(usize),
     #[error("transport I/O error: {0}")]
     Io(String),
 }

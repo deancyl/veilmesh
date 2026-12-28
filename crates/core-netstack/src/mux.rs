@@ -150,13 +150,14 @@ impl MuxFrame {
     }
 }
 
-/// Abstract record transport matching `core_stealthtls::StealthStream` (`send_data`/`recv_data`/`send_close`).
-///
-/// Keeping this trait decoupled allows `core-netstack` to build standalone while bridging directly
-/// onto `core_stealthtls::StealthStream` in the unified workspace.
-pub trait StealthRecordTransport: Send {
-    fn send_data(&mut self, data: &[u8]) -> impl Future<Output = Result<(), NetstackError>> + Send;
+/// Abstract inbound record reader matching `core_stealthtls::StealthReader` from `into_split()`.
+pub trait StealthRecordReader: Send {
     fn recv_data(&mut self) -> impl Future<Output = Result<Option<Vec<u8>>, NetstackError>> + Send;
+}
+
+/// Abstract outbound record writer matching `core_stealthtls::StealthWriter` from `into_split()`.
+pub trait StealthRecordWriter: Send {
+    fn send_data(&mut self, data: &[u8]) -> impl Future<Output = Result<(), NetstackError>> + Send;
     fn send_close(&mut self) -> impl Future<Output = Result<(), NetstackError>> + Send;
 }
 
@@ -182,25 +183,35 @@ pub trait OutboundMux: Send + Sync {
     fn shutdown(&self) -> impl Future<Output = Result<(), NetstackError>> + Send;
 }
 
-/// Multiplexes multiple logical TCP/UDP streams over a single framed `StealthRecordTransport`.
+/// Full-duplex multiplexer bridging logical TCP/UDP streams over split `StealthRecordReader`
+/// and `StealthRecordWriter` halves.
 ///
-/// Bounded stream count and per-stream queues keep memory usage strictly capped for mobile hosts.
-pub struct StealthOutboundBridge<T: StealthRecordTransport> {
-    transport: Arc<Mutex<T>>,
+/// Inbound reads and outbound writes use completely separate mutexes so a blocked `recv_data`
+/// can never deadlock or stall concurrent writes. Slow streams whose bounded queues fill up
+/// are reset individually (`try_send` + `MuxFrameKind::Reset`) instead of blocking siblings.
+pub struct StealthOutboundBridge<R: StealthRecordReader, W: StealthRecordWriter> {
+    reader: Arc<Mutex<R>>,
+    writer: Arc<Mutex<W>>,
     next_stream_id: AtomicU32,
     streams: Arc<Mutex<HashMap<u32, mpsc::Sender<MuxFrame>>>>,
     max_streams: usize,
     queue_depth: usize,
 }
 
-impl<T: StealthRecordTransport> StealthOutboundBridge<T> {
-    pub fn new(transport: T) -> Self {
-        Self::with_limits(transport, DEFAULT_MAX_STREAMS, DEFAULT_STREAM_QUEUE_DEPTH)
+impl<R: StealthRecordReader, W: StealthRecordWriter> StealthOutboundBridge<R, W> {
+    pub fn new(reader: R, writer: W) -> Self {
+        Self::with_limits(
+            reader,
+            writer,
+            DEFAULT_MAX_STREAMS,
+            DEFAULT_STREAM_QUEUE_DEPTH,
+        )
     }
 
-    pub fn with_limits(transport: T, max_streams: usize, queue_depth: usize) -> Self {
+    pub fn with_limits(reader: R, writer: W, max_streams: usize, queue_depth: usize) -> Self {
         Self {
-            transport: Arc::new(Mutex::new(transport)),
+            reader: Arc::new(Mutex::new(reader)),
+            writer: Arc::new(Mutex::new(writer)),
             next_stream_id: AtomicU32::new(1),
             streams: Arc::new(Mutex::new(HashMap::new())),
             max_streams: max_streams.max(1),
@@ -236,7 +247,9 @@ impl<T: StealthRecordTransport> StealthOutboundBridge<T> {
     }
 }
 
-impl<T: StealthRecordTransport> OutboundMux for StealthOutboundBridge<T> {
+impl<R: StealthRecordReader, W: StealthRecordWriter> OutboundMux
+    for StealthOutboundBridge<R, W>
+{
     async fn open_stream(
         &self,
         proto: MuxProto,
@@ -262,7 +275,7 @@ impl<T: StealthRecordTransport> OutboundMux for StealthOutboundBridge<T> {
             }
         };
 
-        let send_res = self.transport.lock().await.send_data(&encoded).await;
+        let send_res = self.writer.lock().await.send_data(&encoded).await;
         if let Err(e) = send_res {
             self.streams.lock().await.remove(&stream_id);
             return Err(e);
@@ -281,17 +294,21 @@ impl<T: StealthRecordTransport> OutboundMux for StealthOutboundBridge<T> {
             return Err(NetstackError::MuxStreamClosed(stream_id));
         }
         let encoded = MuxFrame::data(stream_id, proto, payload).encode()?;
-        self.transport.lock().await.send_data(&encoded).await
+        self.writer.lock().await.send_data(&encoded).await
     }
 
     async fn close_stream(&self, stream_id: u32, proto: MuxProto) -> Result<(), NetstackError> {
         self.streams.lock().await.remove(&stream_id);
         let encoded = MuxFrame::close(stream_id, proto).encode()?;
-        self.transport.lock().await.send_data(&encoded).await
+        self.writer.lock().await.send_data(&encoded).await
     }
 
     async fn pump_once(&self) -> Result<Option<MuxFrame>, NetstackError> {
-        let raw = self.transport.lock().await.recv_data().await?;
+        // Hold only the reader lock while waiting for inbound bytes.
+        let raw = {
+            let mut reader = self.reader.lock().await;
+            reader.recv_data().await?
+        };
         let Some(bytes) = raw else {
             self.streams.lock().await.clear();
             return Ok(None);
@@ -305,27 +322,54 @@ impl<T: StealthRecordTransport> OutboundMux for StealthOutboundBridge<T> {
             }
         };
         if let Some(sender) = tx {
-            let _ = sender.send(frame.clone()).await;
+            match sender.try_send(frame.clone()) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    // Isolate slow stream: evict and send Reset without stalling sibling streams.
+                    self.streams.lock().await.remove(&frame.stream_id);
+                    let reset = MuxFrame::reset(
+                        frame.stream_id,
+                        frame.proto,
+                        "stream receive queue full",
+                    );
+                    if let Ok(encoded) = reset.encode() {
+                        let _ = self.writer.lock().await.send_data(&encoded).await;
+                    }
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.streams.lock().await.remove(&frame.stream_id);
+                }
+            }
         }
         Ok(Some(frame))
     }
 
     async fn shutdown(&self) -> Result<(), NetstackError> {
         self.streams.lock().await.clear();
-        self.transport.lock().await.send_close().await
+        self.writer.lock().await.send_close().await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
-    struct MemoryStealthTransport {
-        tx: mpsc::Sender<Vec<u8>>,
+    struct MemoryReader {
         rx: mpsc::Receiver<Vec<u8>>,
     }
 
-    impl StealthRecordTransport for MemoryStealthTransport {
+    struct MemoryWriter {
+        tx: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl StealthRecordReader for MemoryReader {
+        async fn recv_data(&mut self) -> Result<Option<Vec<u8>>, NetstackError> {
+            Ok(self.rx.recv().await)
+        }
+    }
+
+    impl StealthRecordWriter for MemoryWriter {
         async fn send_data(&mut self, data: &[u8]) -> Result<(), NetstackError> {
             self.tx
                 .send(data.to_vec())
@@ -333,21 +377,17 @@ mod tests {
                 .map_err(|_| NetstackError::Io("peer closed".to_string()))
         }
 
-        async fn recv_data(&mut self) -> Result<Option<Vec<u8>>, NetstackError> {
-            Ok(self.rx.recv().await)
-        }
-
         async fn send_close(&mut self) -> Result<(), NetstackError> {
             Ok(())
         }
     }
 
-    fn memory_pair() -> (MemoryStealthTransport, MemoryStealthTransport) {
-        let (a_tx, a_rx) = mpsc::channel(32);
-        let (b_tx, b_rx) = mpsc::channel(32);
+    fn memory_pair() -> ((MemoryReader, MemoryWriter), (MemoryReader, MemoryWriter)) {
+        let (a_tx, a_rx) = mpsc::channel(128);
+        let (b_tx, b_rx) = mpsc::channel(128);
         (
-            MemoryStealthTransport { tx: a_tx, rx: b_rx },
-            MemoryStealthTransport { tx: b_tx, rx: a_rx },
+            (MemoryReader { rx: b_rx }, MemoryWriter { tx: a_tx }),
+            (MemoryReader { rx: a_rx }, MemoryWriter { tx: b_tx }),
         )
     }
 
@@ -366,12 +406,18 @@ mod tests {
 
     #[tokio::test]
     async fn multiplexed_tcp_and_udp_streams_round_trip() {
-        let (client_t, server_t) = memory_pair();
-        let client = StealthOutboundBridge::with_limits(client_t, 4, 8);
-        let server = StealthOutboundBridge::with_limits(server_t, 4, 8);
+        let ((c_r, c_w), (s_r, s_w)) = memory_pair();
+        let client = StealthOutboundBridge::with_limits(c_r, c_w, 4, 8);
+        let server = StealthOutboundBridge::with_limits(s_r, s_w, 4, 8);
 
-        let (tcp_id, mut tcp_rx) = client.open_stream(MuxProto::Tcp, "example.com:443").await.unwrap();
-        let (udp_id, mut udp_rx) = client.open_stream(MuxProto::Udp, "1.1.1.1:53").await.unwrap();
+        let (tcp_id, mut tcp_rx) = client
+            .open_stream(MuxProto::Tcp, "example.com:443")
+            .await
+            .unwrap();
+        let (udp_id, mut udp_rx) = client
+            .open_stream(MuxProto::Udp, "1.1.1.1:53")
+            .await
+            .unwrap();
         assert_ne!(tcp_id, udp_id);
         assert_eq!(client.active_stream_count().await, 2);
 
@@ -384,25 +430,28 @@ mod tests {
             .await
             .unwrap();
 
-        // Server receives both Open frames and registers them.
         let s_open_tcp = server.pump_once().await.unwrap().unwrap();
         assert_eq!(s_open_tcp.kind, MuxFrameKind::Open);
         assert_eq!(s_open_tcp.proto, MuxProto::Tcp);
         assert_eq!(s_open_tcp.payload, b"example.com:443");
-        let mut s_tcp_rx = server.register_inbound_stream(s_open_tcp.stream_id).await.unwrap();
+        let mut s_tcp_rx = server
+            .register_inbound_stream(s_open_tcp.stream_id)
+            .await
+            .unwrap();
 
         let s_open_udp = server.pump_once().await.unwrap().unwrap();
         assert_eq!(s_open_udp.kind, MuxFrameKind::Open);
         assert_eq!(s_open_udp.proto, MuxProto::Udp);
-        let mut s_udp_rx = server.register_inbound_stream(s_open_udp.stream_id).await.unwrap();
+        let mut s_udp_rx = server
+            .register_inbound_stream(s_open_udp.stream_id)
+            .await
+            .unwrap();
 
-        // Server pumps Data frames into their respective logical streams.
         server.pump_once().await.unwrap().unwrap();
         server.pump_once().await.unwrap().unwrap();
         assert_eq!(s_tcp_rx.recv().await.unwrap().payload, b"GET /");
         assert_eq!(s_udp_rx.recv().await.unwrap().payload, b"dns-q");
 
-        // Server responds on both logical streams and closes TCP.
         server
             .send_stream_data(tcp_id, MuxProto::Tcp, b"200 OK".to_vec())
             .await
@@ -428,10 +477,133 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_max_stream_limit() {
-        let (client_t, _server_t) = memory_pair();
-        let client = StealthOutboundBridge::with_limits(client_t, 1, 4);
-        client.open_stream(MuxProto::Tcp, "a.example:443").await.unwrap();
-        let err = client.open_stream(MuxProto::Tcp, "b.example:443").await.unwrap_err();
+        let ((c_r, c_w), _server) = memory_pair();
+        let client = StealthOutboundBridge::with_limits(c_r, c_w, 1, 4);
+        client
+            .open_stream(MuxProto::Tcp, "a.example:443")
+            .await
+            .unwrap();
+        let err = client
+            .open_stream(MuxProto::Tcp, "b.example:443")
+            .await
+            .unwrap_err();
         assert_eq!(err, NetstackError::MuxStreamLimitReached(1));
+    }
+
+    #[tokio::test]
+    async fn concurrent_full_duplex_does_not_deadlock() {
+        let ((c_r, c_w), (s_r, s_w)) = memory_pair();
+        let client = Arc::new(StealthOutboundBridge::with_limits(c_r, c_w, 16, 64));
+        let server = Arc::new(StealthOutboundBridge::with_limits(s_r, s_w, 16, 64));
+
+        let (stream_id, mut c_rx) = client
+            .open_stream(MuxProto::Tcp, "duplex.local:443")
+            .await
+            .unwrap();
+        let _s_open = server.pump_once().await.unwrap().unwrap();
+        let mut s_rx = server.register_inbound_stream(stream_id).await.unwrap();
+
+        // Start a blocked reader pump on the client while concurrently writing from client.
+        let c_pump_bridge = Arc::clone(&client);
+        let c_pump = tokio::spawn(async move {
+            for _ in 0..32 {
+                c_pump_bridge.pump_once().await.unwrap().unwrap();
+            }
+        });
+
+        let s_pump_bridge = Arc::clone(&server);
+        let s_pump = tokio::spawn(async move {
+            for _ in 0..32 {
+                s_pump_bridge.pump_once().await.unwrap().unwrap();
+            }
+        });
+
+        let c_send_bridge = Arc::clone(&client);
+        let c_send = tokio::spawn(async move {
+            for i in 0u32..32 {
+                c_send_bridge
+                    .send_stream_data(stream_id, MuxProto::Tcp, i.to_be_bytes().to_vec())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let s_send_bridge = Arc::clone(&server);
+        let s_send = tokio::spawn(async move {
+            for i in 0u32..32 {
+                s_send_bridge
+                    .send_stream_data(stream_id, MuxProto::Tcp, (i + 1000).to_be_bytes().to_vec())
+                    .await
+                    .unwrap();
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            c_send.await.unwrap();
+            s_send.await.unwrap();
+            c_pump.await.unwrap();
+            s_pump.await.unwrap();
+        })
+        .await
+        .expect("full-duplex mux must not deadlock");
+
+        for i in 0u32..32 {
+            assert_eq!(s_rx.recv().await.unwrap().payload, i.to_be_bytes());
+            assert_eq!(c_rx.recv().await.unwrap().payload, (i + 1000).to_be_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn slow_stream_is_isolated_with_reset_without_blocking_sibling() {
+        let ((c_r, c_w), (s_r, s_w)) = memory_pair();
+        // Queue depth of 2 so the slow stream overflows immediately on its 3rd frame.
+        let client = StealthOutboundBridge::with_limits(c_r, c_w, 8, 2);
+        let server = StealthOutboundBridge::with_limits(s_r, s_w, 8, 2);
+
+        let (slow_id, _slow_rx) = client
+            .open_stream(MuxProto::Tcp, "slow.local:443")
+            .await
+            .unwrap();
+        let (fast_id, mut fast_rx) = client
+            .open_stream(MuxProto::Tcp, "fast.local:443")
+            .await
+            .unwrap();
+
+        let _ = server.pump_once().await.unwrap().unwrap();
+        let _ = server.pump_once().await.unwrap().unwrap();
+        let _s_slow_rx = server.register_inbound_stream(slow_id).await.unwrap();
+        let _s_fast_rx = server.register_inbound_stream(fast_id).await.unwrap();
+
+        // Overflow slow stream (3 frames into queue_depth=2) then send healthy sibling frame.
+        for i in 0..3 {
+            server
+                .send_stream_data(slow_id, MuxProto::Tcp, vec![i])
+                .await
+                .unwrap();
+        }
+        server
+            .send_stream_data(fast_id, MuxProto::Tcp, b"healthy".to_vec())
+            .await
+            .unwrap();
+
+        // Pump all 4 frames without blocking; slow stream gets evicted and Reset is emitted.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            for _ in 0..4 {
+                client.pump_once().await.unwrap().unwrap();
+            }
+        })
+        .await
+        .expect("slow stream must not stall reader pump");
+
+        let fast_frame = fast_rx.recv().await.unwrap();
+        assert_eq!(fast_frame.stream_id, fast_id);
+        assert_eq!(fast_frame.payload, b"healthy");
+        assert_eq!(client.active_stream_count().await, 1);
+
+        // Server receives the Reset frame for the slow stream.
+        let reset_frame = server.pump_once().await.unwrap().unwrap();
+        assert_eq!(reset_frame.stream_id, slow_id);
+        assert_eq!(reset_frame.kind, MuxFrameKind::Reset);
+        assert_eq!(server.active_stream_count().await, 1);
     }
 }

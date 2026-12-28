@@ -1,6 +1,10 @@
+use core_identity::{verify_ed25519, NetworkId, NodeId};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+pub const RDV_REG_DOMAIN: &[u8] = b"veilmesh-rdv-reg-v1";
+pub const RDV_POL_DOMAIN: &[u8] = b"veilmesh-rdv-pol-v1";
+pub const MAX_REG_CLOCK_SKEW_SEC: u64 = 120;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -9,6 +13,8 @@ pub enum ClientMessage {
         node_id: String,
         e2ee_endpoints_blob: String,
         ttl_sec: u64,
+        timestamp_sec: u64,
+        signature_hex: String,
     },
     QueryPeer {
         target_node_id: String,
@@ -22,6 +28,8 @@ pub enum ClientMessage {
         network_id: String,
         epoch: u64,
         signed_e2ee_blob: String,
+        root_pubkey_hex: String,
+        signature_hex: String,
     },
     GetPolicySnapshot {
         network_id: String,
@@ -29,6 +37,10 @@ pub enum ClientMessage {
     MeshRelayRequest {
         target_node_id: String,
         payload: String,
+    },
+    SplitOutboundRequest {
+        request_id: String,
+        e2ee_envelope: String,
     },
 }
 
@@ -54,9 +66,100 @@ pub enum ServerMessage {
         current_epoch: u64,
     },
     RelayDisabled,
+    SplitOutboundDisabled,
     Error {
         message: String,
     },
+}
+
+/// Computes `BLAKE3("veilmesh-rdv-reg-v1" || node_id || ts || e2ee_endpoints_blob)`.
+pub fn registration_digest(
+    node_id: &NodeId,
+    timestamp_sec: u64,
+    e2ee_endpoints_blob: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RDV_REG_DOMAIN);
+    hasher.update(node_id.as_bytes());
+    hasher.update(&timestamp_sec.to_be_bytes());
+    hasher.update(e2ee_endpoints_blob.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+/// Computes `BLAKE3("veilmesh-rdv-pol-v1" || network_id || epoch || blake3(signed_e2ee_blob))`.
+pub fn policy_put_digest(network_id: &NetworkId, epoch: u64, signed_e2ee_blob: &str) -> [u8; 32] {
+    let blob_hash = blake3::hash(signed_e2ee_blob.as_bytes());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RDV_POL_DOMAIN);
+    hasher.update(network_id.as_bytes());
+    hasher.update(&epoch.to_be_bytes());
+    hasher.update(blob_hash.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+pub fn decode_sig64_hex(s: &str) -> Result<[u8; 64], String> {
+    let bytes = hex::decode(s).map_err(|_| "invalid signature hex".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "signature must be 64 bytes (128 hex chars)".to_string())
+}
+
+pub fn decode_key32_hex(s: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(s).map_err(|_| "invalid pubkey hex".to_string())?;
+    bytes
+        .try_into()
+        .map_err(|_| "pubkey must be 32 bytes (64 hex chars)".to_string())
+}
+
+pub fn current_unix_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Verifies an authenticated `RegisterEndpoints` request while keeping the server
+/// completely blind to the endpoint plaintext.
+pub fn verify_registration(
+    node_id_hex: &str,
+    e2ee_endpoints_blob: &str,
+    timestamp_sec: u64,
+    signature_hex: &str,
+    now_sec: u64,
+) -> Result<(), String> {
+    let skew = now_sec.abs_diff(timestamp_sec);
+    if skew > MAX_REG_CLOCK_SKEW_SEC {
+        return Err(format!(
+            "registration timestamp outside ±{MAX_REG_CLOCK_SKEW_SEC}s window (skew={skew}s)"
+        ));
+    }
+    let node_id = NodeId::from_hex(node_id_hex).map_err(|e| format!("invalid node_id: {e}"))?;
+    let sig = decode_sig64_hex(signature_hex)?;
+    let digest = registration_digest(&node_id, timestamp_sec, e2ee_endpoints_blob);
+    verify_ed25519(node_id.as_bytes(), &digest, &sig)
+        .map_err(|_| "invalid registration signature".to_string())
+}
+
+/// Verifies an authenticated `PutPolicySnapshot` request by checking
+/// `NetworkId::from_root_public_key(&root_pubkey) == network_id` and the Ed25519
+/// signature over `policy_put_digest`, without inspecting policy plaintext.
+pub fn verify_policy_put(
+    network_id_hex: &str,
+    epoch: u64,
+    signed_e2ee_blob: &str,
+    root_pubkey_hex: &str,
+    signature_hex: &str,
+) -> Result<(), String> {
+    let network_id =
+        NetworkId::from_hex(network_id_hex).map_err(|e| format!("invalid network_id: {e}"))?;
+    let root_pubkey = decode_key32_hex(root_pubkey_hex)?;
+    if NetworkId::from_root_public_key(&root_pubkey) != network_id {
+        return Err("root_pubkey does not match network_id".to_string());
+    }
+    let sig = decode_sig64_hex(signature_hex)?;
+    let digest = policy_put_digest(&network_id, epoch, signed_e2ee_blob);
+    verify_ed25519(&root_pubkey, &digest, &sig)
+        .map_err(|_| "invalid policy signature".to_string())
 }
 
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {

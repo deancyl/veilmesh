@@ -13,7 +13,9 @@ name = "rendezvous-server"
 path = "src/main.rs"
 
 [dependencies]
+blake3.workspace = true
 clap.workspace = true
+core-identity = { path = "../core-identity" }
 core-stealthtls = { path = "../core-stealthtls" }
 hex.workspace = true
 serde.workspace = true

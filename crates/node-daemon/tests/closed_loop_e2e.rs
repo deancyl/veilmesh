@@ -18,25 +18,29 @@ use veilmesh_ffi::{
     vm_engine_start, vm_engine_status_json, vm_engine_stop, vm_string_free, VmMemoryStats, VM_OK,
 };
 use core_identity::{
-    ExitMode, NodeEntry, NodeKeyPair, NodeRole, PolicyDocument, RootKeyPair, VirtualAddrs,
+    sign_invite, ExitMode, NodeEntry, NodeKeyPair, NodeRole, PolicyDocument, RootKeyPair,
+    SplitRouteRule, SubnetRouteRule, VirtualAddrs,
 };
 use core_mesh::{LinkMetrics, MeshRouter, NodeClass};
 use core_nat::{probe_dual_port_reflector, DualPortReflector, NatType, PunchCapabilities, PunchStateMachine};
 use core_netstack::{
     FakeIpPool, MuxFrame, MuxFrameKind, MuxProto, NetstackError, OutboundMux, RouteAction,
-    SplitRuleSet, StealthOutboundBridge, StealthRecordTransport,
+    SplitRuleSet, StealthOutboundBridge, StealthRecordReader, StealthRecordWriter,
 };
-use core_obfudp::{respond_handshake, FrameType, InitiatorHandshake, ObfConfig, ObfUdpError};
+use core_obfudp::{respond_handshake, FrameType, InitiatorHandshake, ObfConfig, ObfUdpError, SessionTable};
 use core_stealthtls::{
-    AcceptOutcome, PaddingScheme, StealthClientConfig, StealthServerConfig, StealthStream,
+    AcceptOutcome, PaddingScheme, StealthClientConfig, StealthReader, StealthServerConfig,
+    StealthStream, StealthWriter,
 };
-use core_tun::{mock_tun_pair, TunConfig, TunDevice};
+use core_tun::{create_marked_udp_socket, mock_tun_pair, TunConfig, TunDevice};
 use node_daemon::{
-    generate_fw4_ruleset, generate_fw4_teardown, serve_http, DaemonConfig, DaemonState, Fw4Config,
+    generate_fw4_ruleset, generate_fw4_teardown, run_openwrt_doctor, serve_http, DaemonConfig,
+    DaemonRuntime, DaemonState, DoctorStatus, Fw4Config, RuntimeMetrics,
 };
 use rand::rngs::OsRng;
 use rendezvous_server::{
-    decode_frame, encode_frame, run_server, ClientMessage, RendezvousConfig, ServerMessage,
+    current_unix_sec, decode_frame, encode_frame, policy_put_digest, registration_digest,
+    run_server, ClientMessage, RendezvousConfig, ServerMessage,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -97,14 +101,14 @@ async fn spawn_mock_real_site() -> SocketAddr {
     addr
 }
 
-struct StealthStreamAdapter {
-    inner: StealthStream,
+struct StealthReaderAdapter {
+    inner: StealthReader,
     /// Buffers raw bytes across AnyTLS chunks so `MuxFrame` decoding never sees partial records.
     buf: Vec<u8>,
 }
 
-impl StealthStreamAdapter {
-    fn new(inner: StealthStream) -> Self {
+impl StealthReaderAdapter {
+    fn new(inner: StealthReader) -> Self {
         Self {
             inner,
             buf: Vec::new(),
@@ -112,14 +116,7 @@ impl StealthStreamAdapter {
     }
 }
 
-impl StealthRecordTransport for StealthStreamAdapter {
-    async fn send_data(&mut self, data: &[u8]) -> Result<(), NetstackError> {
-        self.inner
-            .send_data(data)
-            .await
-            .map_err(|e| NetstackError::Io(e.to_string()))
-    }
-
+impl StealthRecordReader for StealthReaderAdapter {
     async fn recv_data(&mut self) -> Result<Option<Vec<u8>>, NetstackError> {
         loop {
             if self.buf.len() >= core_netstack::MUX_HEADER_LEN {
@@ -140,6 +137,25 @@ impl StealthRecordTransport for StealthStreamAdapter {
                 None => return Ok(None),
             }
         }
+    }
+}
+
+struct StealthWriterAdapter {
+    inner: StealthWriter,
+}
+
+impl StealthWriterAdapter {
+    fn new(inner: StealthWriter) -> Self {
+        Self { inner }
+    }
+}
+
+impl StealthRecordWriter for StealthWriterAdapter {
+    async fn send_data(&mut self, data: &[u8]) -> Result<(), NetstackError> {
+        self.inner
+            .send_data(data)
+            .await
+            .map_err(|e| NetstackError::Io(e.to_string()))
     }
 
     async fn send_close(&mut self) -> Result<(), NetstackError> {
@@ -194,7 +210,7 @@ async fn loop1_domestic_p2p_reflector_and_obfudp_replay_protection() {
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
             if n >= 4 && buf[..4] == srv_cfg.h1 {
                 let (msg2, mut sess, _) =
-                    respond_handshake(srv_cfg.clone(), psk, s_r_sk, &buf[..n]).expect("respond");
+                    respond_handshake(srv_cfg.clone(), psk, s_r_sk, 42, &buf[..n]).expect("respond");
                 server.send_to(&msg2, peer).await.unwrap();
 
                 let (n2, _) = server.recv_from(&mut buf).await.unwrap();
@@ -215,7 +231,7 @@ async fn loop1_domestic_p2p_reflector_and_obfudp_replay_protection() {
     for junk in cfg.generate_junk_packets() {
         client.send_to(&junk, server_addr).await.unwrap();
     }
-    let (init, msg1) = InitiatorHandshake::initiate(cfg, psk, s_i_sk, s_r_pk).unwrap();
+    let (init, msg1) = InitiatorHandshake::initiate(cfg, psk, s_i_sk, s_r_pk, 7).unwrap();
     client.send_to(&msg1, server_addr).await.unwrap();
     let mut buf = vec![0u8; 2048];
     let (n, _) = client.recv_from(&mut buf).await.unwrap();
@@ -473,6 +489,7 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
     let rdv_cfg = RendezvousConfig {
         stealth: StealthServerConfig::new(srv_sk, short_id, real_site),
         allow_mesh_relay: false,
+        enable_split_outbound: false,
     };
     tokio::spawn(async move {
         let _ = run_server(rdv_listener, rdv_cfg).await;
@@ -487,16 +504,40 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
     };
     let cli_tcp = TcpStream::connect(rdv_addr).await.unwrap();
     let mut cli_stream = StealthStream::connect(cli_tcp, &cli_cfg).await.unwrap();
+    let peer_key = NodeKeyPair::generate();
+    let peer_id = peer_key.node_id();
+    let reg_ts = current_unix_sec();
+    let reg_blob = "blob";
+    let reg_sig = peer_key.sign(&registration_digest(&peer_id, reg_ts, reg_blob));
     let reg = encode_frame(&ClientMessage::RegisterEndpoints {
-        node_id: "node-loop4".into(),
-        e2ee_endpoints_blob: "blob".into(),
+        node_id: peer_id.to_hex(),
+        e2ee_endpoints_blob: reg_blob.into(),
         ttl_sec: 60,
+        timestamp_sec: reg_ts,
+        signature_hex: hex::encode(reg_sig),
     })
     .unwrap();
     cli_stream.send_data(&reg).await.unwrap();
     let resp_raw = cli_stream.recv_data().await.unwrap().expect("rdv response");
     let resp: ServerMessage = decode_frame(&resp_raw).unwrap();
     assert!(matches!(resp, ServerMessage::Ack));
+
+    let root_key = RootKeyPair::generate();
+    let net_id = root_key.network_id();
+    let pol_blob = "e2ee-policy-epoch-1";
+    let pol_sig = root_key.sign(&policy_put_digest(&net_id, 1, pol_blob));
+    let pol_put = encode_frame(&ClientMessage::PutPolicySnapshot {
+        network_id: net_id.to_hex(),
+        epoch: 1,
+        signed_e2ee_blob: pol_blob.into(),
+        root_pubkey_hex: hex::encode(root_key.public_key()),
+        signature_hex: hex::encode(pol_sig),
+    })
+    .unwrap();
+    cli_stream.send_data(&pol_put).await.unwrap();
+    let pol_resp_raw = cli_stream.recv_data().await.unwrap().expect("policy put response");
+    let pol_resp: ServerMessage = decode_frame(&pol_resp_raw).unwrap();
+    assert!(matches!(pol_resp, ServerMessage::Ack));
     let _ = cli_stream.send_close().await;
 
     // Concurrent plain HTTP active probe MUST transparently receive the mock real site!
@@ -508,7 +549,7 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
     assert_eq!(code, 200);
     assert!(body.starts_with("MOCK-REAL-WEBSITE-OK:"));
 
-    // 4. L4 StealthOutboundBridge mux round-trip over a real StealthStream
+    // 4. L4 StealthOutboundBridge mux round-trip over a real split StealthStream
     let (mux_sk, mux_pk) = gen_x25519();
     let mux_srv_cfg = StealthServerConfig::new(mux_sk, short_id, real_site);
     let mux_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -523,21 +564,23 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
         else {
             panic!("expected authenticated mux stream");
         };
-        let mut adapter = StealthStreamAdapter::new(stream);
-        let open_raw = adapter.recv_data().await.unwrap().expect("open frame");
+        let (srv_reader, srv_writer) = stream.into_split();
+        let mut reader = StealthReaderAdapter::new(srv_reader);
+        let mut writer = StealthWriterAdapter::new(srv_writer);
+        let open_raw = reader.recv_data().await.unwrap().expect("open frame");
         let open = MuxFrame::decode(&open_raw).unwrap();
         assert_eq!(open.kind, MuxFrameKind::Open);
         assert_eq!(open.proto, MuxProto::Tcp);
         assert_eq!(open.payload, b"www.google.com:443");
 
-        let data_raw = adapter.recv_data().await.unwrap().expect("data frame");
+        let data_raw = reader.recv_data().await.unwrap().expect("data frame");
         let data = MuxFrame::decode(&data_raw).unwrap();
         assert_eq!(data.kind, MuxFrameKind::Data);
         assert_eq!(data.payload, b"mux-ping-payload");
 
         let reply = MuxFrame::data(data.stream_id, MuxProto::Tcp, b"mux-pong-payload".to_vec());
-        adapter.send_data(&reply.encode().unwrap()).await.unwrap();
-        let _ = adapter.send_close().await;
+        writer.send_data(&reply.encode().unwrap()).await.unwrap();
+        let _ = writer.send_close().await;
     });
 
     let mux_cli_cfg = StealthClientConfig {
@@ -550,7 +593,11 @@ async fn loop4_split_routing_stealth_mux_and_active_probe_fallback() {
     let mux_cli_stream = StealthStream::connect(mux_cli_tcp, &mux_cli_cfg)
         .await
         .unwrap();
-    let bridge = StealthOutboundBridge::new(StealthStreamAdapter::new(mux_cli_stream));
+    let (cli_reader, cli_writer) = mux_cli_stream.into_split();
+    let bridge = StealthOutboundBridge::new(
+        StealthReaderAdapter::new(cli_reader),
+        StealthWriterAdapter::new(cli_writer),
+    );
 
     let (stream_id, mut rx) = bridge
         .open_stream(MuxProto::Tcp, "www.google.com:443")
@@ -632,4 +679,697 @@ async fn loop5_ffi_lifecycle_and_mock_tun_dual_stack_parity() {
 
     tun_a.shutdown().await.unwrap();
     assert!(tun_b.read_packet(&mut rx_buf).await.is_err());
+}
+
+// ============================================================================
+// Helper: Establish a paired v2 ObfUDP TransportSession over memory
+// ============================================================================
+fn establish_v2_pair(
+    cfg: &ObfConfig,
+    psk: [u8; 32],
+    idx_a: u32,
+    idx_b: u32,
+) -> (core_obfudp::TransportSession, core_obfudp::TransportSession) {
+    let (a_sk, _a_pk) = gen_x25519();
+    let (b_sk, b_pk) = gen_x25519();
+    let (init, msg1) =
+        InitiatorHandshake::initiate(cfg.clone(), psk, a_sk, b_pk, idx_a).expect("initiate v2");
+    let (msg2, sess_b, _) =
+        respond_handshake(cfg.clone(), psk, b_sk, idx_b, &msg1).expect("respond v2");
+    let sess_a = init.finish(&msg2).expect("finish v2");
+    (sess_a, sess_b)
+}
+
+fn make_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
+    let total_len = 20 + payload.len();
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45; // IPv4, IHL=5 (20B)
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    pkt[20..].copy_from_slice(payload);
+    pkt
+}
+
+// ============================================================================
+// Persistence, Quarantine, API Security Hardening, and OpenWrt Doctor CLI
+// ============================================================================
+#[tokio::test]
+async fn persistence_quarantine_api_origin_token_and_doctor_cli() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let data_dir = std::env::temp_dir().join(format!("veilmesh-daemon-persist-{:x}", hasher.finish()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let exit_node = NodeKeyPair::generate();
+
+    let cfg = DaemonConfig {
+        data_dir: Some(data_dir.clone()),
+        root_pubkey_hex: Some(hex::encode(root.public_key())),
+        api_token: Some("secret-token-123".to_string()),
+        so_mark: 0x564D,
+        dry_run_fw4: true,
+        ..DaemonConfig::default()
+    };
+
+    let state1 = DaemonState::from_config(&cfg).expect("init persisted state");
+    let status1 = state1.status().await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state1.clone(), shutdown_rx));
+
+    // Build signed policy epoch 1.
+    let mut doc1 = PolicyDocument::new(net_id, 1, 1_700_000_100);
+    doc1.nodes.push(NodeEntry {
+        node_id: exit_node.node_id(),
+        x25519_pub: exit_node.x25519_public(),
+        name: "relay-openwrt".into(),
+        roles: vec![NodeRole::ExitNode, NodeRole::Relay],
+    });
+    doc1.exit_policy.default_exit_node = Some(exit_node.node_id());
+    doc1.exit_policy.exit_mode = ExitMode::OpenwrtPassthrough;
+    let payload1 = serde_json::to_string(&doc1.sign(&root).unwrap()).unwrap();
+
+    // 1. Foreign Origin must be rejected with 403 Forbidden and no wildcard CORS header.
+    let (code, hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: https://evil.example\r\nX-VeilMesh-Token: secret-token-123\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload1.len(),
+            payload1
+        ),
+    )
+    .await;
+    assert_eq!(code, 403, "foreign origin must be blocked");
+    assert!(!hdr.contains("Access-Control-Allow-Origin: *"));
+
+    // 2. Missing X-VeilMesh-Token must return 401 Unauthorized.
+    let (code, _hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload1.len(),
+            payload1
+        ),
+    )
+    .await;
+    assert_eq!(code, 401, "missing api token must return 401");
+
+    // 3. Same-origin loopback with valid token succeeds (200 OK).
+    let (code, hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: secret-token-123\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload1.len(),
+            payload1
+        ),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(hdr.contains("Access-Control-Allow-Origin: http://127.0.0.1:18920"));
+    assert!(!hdr.contains("Access-Control-Allow-Origin: *"));
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+
+    // 4. Restart preserves NodeId, derived IPs, and monotonic epoch.
+    assert!(data_dir.join("identity.json").exists());
+    assert!(data_dir.join("config.json").exists());
+    assert!(data_dir.join("policy.json").exists());
+
+    let state2 = DaemonState::from_config(&cfg).expect("reload persisted state");
+    let status2 = state2.status().await;
+    assert_eq!(status2.node_id, status1.node_id);
+    assert_eq!(status2.virtual_ipv4, status1.virtual_ipv4);
+    assert_eq!(status2.virtual_ipv6, status1.virtual_ipv6);
+    assert_eq!(status2.epoch, 1);
+
+    // 5. Corrupt policy.json is quarantined to policy.json.corrupted (never silently overwritten).
+    std::fs::write(data_dir.join("policy.json"), "{ not-valid-json").unwrap();
+    let state3 = DaemonState::from_config(&cfg).expect("reload with corrupt policy");
+    assert_eq!(state3.status().await.epoch, 0);
+    assert!(data_dir.join("policy.json.corrupted").exists());
+    let backup_text = std::fs::read_to_string(data_dir.join("policy.json.corrupted")).unwrap();
+    assert_eq!(backup_text, "{ not-valid-json");
+
+    // 6. Doctor report helper returns honest structured JSON.
+    let report = run_openwrt_doctor("vm0", 0x564D, true);
+    assert_eq!(report.tun_name, "vm0");
+    assert!(report.checks.iter().all(|c| c.status == DoctorStatus::Skipped));
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+// ============================================================================
+// Loop 6: Live DaemonRuntime (TUN -> ObfUDP v2 -> TUN, Roaming, Rekey, Relay)
+// ============================================================================
+#[tokio::test]
+async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::{Mutex, RwLock};
+
+    let psk = [0xA7u8; 32];
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let id_a = NodeKeyPair::generate().node_id();
+    let id_b = NodeKeyPair::generate().node_id();
+    let id_relay = NodeKeyPair::generate().node_id();
+    let id_c = NodeKeyPair::generate().node_id();
+
+    let ip_a = Ipv4Addr::new(100, 64, 0, 1);
+    let ip_b = Ipv4Addr::new(100, 64, 0, 2);
+    let ip_c = Ipv4Addr::new(100, 64, 0, 3);
+
+    let mut ip_map = HashMap::new();
+    ip_map.insert(IpAddr::V4(ip_a), id_a);
+    ip_map.insert(IpAddr::V4(ip_b), id_b);
+    ip_map.insert(IpAddr::V4(ip_c), id_c);
+
+    // Real marked UDP sockets bound on loopback.
+    let sock_a = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp A"),
+    );
+    let sock_b = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp B"),
+    );
+    let sock_relay = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp Relay"),
+    );
+    let sock_c = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp C"),
+    );
+
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+    let addr_relay = sock_relay.local_addr().unwrap();
+    let addr_c = sock_c.local_addr().unwrap();
+
+    // SessionTables for A, B, Relay, C.
+    let mut table_a = SessionTable::new(obf_cfg.clone());
+    let mut table_b = SessionTable::new(obf_cfg.clone());
+    let mut table_relay = SessionTable::new(obf_cfg.clone());
+    let mut table_c = SessionTable::new(obf_cfg.clone());
+
+    // Direct pair A <-> B.
+    let (ab_a, ab_b) = establish_v2_pair(&obf_cfg, psk, 101, 201);
+    table_a.insert_session(*id_b.as_bytes(), addr_b, ab_a);
+    table_b.insert_session(*id_a.as_bytes(), addr_a, ab_b);
+
+    // Relay chain A <-> Relay <-> C.
+    let (ar_a, ar_r) = establish_v2_pair(&obf_cfg, psk, 102, 301);
+    table_a.insert_session(*id_relay.as_bytes(), addr_relay, ar_a);
+    table_relay.insert_session(*id_a.as_bytes(), addr_a, ar_r);
+
+    let (rc_r, rc_c) = establish_v2_pair(&obf_cfg, psk, 302, 401);
+    table_relay.insert_session(*id_c.as_bytes(), addr_c, rc_r);
+    table_c.insert_session(*id_relay.as_bytes(), addr_relay, rc_c);
+
+    // MeshRouters: A->B direct; A->Relay->C multi-hop (OverseasRendezvous never used).
+    let overseas = NodeKeyPair::generate().node_id();
+    let mut router_a = MeshRouter::new(id_a);
+    router_a.set_node_class(id_relay, core_mesh::NodeClass::DomesticRelay);
+    router_a.set_node_class(overseas, core_mesh::NodeClass::OverseasRendezvous);
+    router_a.upsert_bidirectional_link(id_a, id_b, LinkMetrics::direct(10));
+    router_a.upsert_bidirectional_link(id_a, id_relay, LinkMetrics::relay(12, 0));
+    router_a.upsert_bidirectional_link(id_relay, id_c, LinkMetrics::relay(15, 0));
+    router_a.upsert_bidirectional_link(id_a, overseas, LinkMetrics::relay(1, 0));
+    router_a.upsert_bidirectional_link(overseas, id_c, LinkMetrics::relay(1, 0));
+
+    let mut router_b = MeshRouter::new(id_b);
+    router_b.upsert_bidirectional_link(id_b, id_a, LinkMetrics::direct(10));
+
+    let mut router_relay = MeshRouter::new(id_relay);
+    router_relay.set_node_class(id_relay, core_mesh::NodeClass::DomesticRelay);
+    router_relay.set_node_class(overseas, core_mesh::NodeClass::OverseasRendezvous);
+    router_relay.upsert_bidirectional_link(id_relay, id_a, LinkMetrics::relay(12, 0));
+    router_relay.upsert_bidirectional_link(id_relay, id_c, LinkMetrics::relay(15, 0));
+    router_relay.upsert_bidirectional_link(id_relay, overseas, LinkMetrics::relay(1, 0));
+    router_relay.upsert_bidirectional_link(overseas, id_c, LinkMetrics::relay(1, 0));
+
+    let mut router_c = MeshRouter::new(id_c);
+    router_c.set_node_class(id_relay, core_mesh::NodeClass::DomesticRelay);
+    router_c.upsert_bidirectional_link(id_c, id_relay, LinkMetrics::relay(15, 0));
+    router_c.upsert_bidirectional_link(id_relay, id_a, LinkMetrics::relay(12, 0));
+
+    // MockTun pairs: (app_X, runtime_X).
+    let (mut app_a, tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-a", ip_a, 10, "fd00::1".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-a", ip_a, 10, "fd00::1".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-b", ip_b, 10, "fd00::2".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-b", ip_b, 10, "fd00::2".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+    let (_app_relay, tun_relay) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-r", Ipv4Addr::new(100, 64, 0, 254), 10, "fd00::fe".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-r", Ipv4Addr::new(100, 64, 0, 254), 10, "fd00::fe".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+    let (mut app_c, tun_c) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-c", ip_c, 10, "fd00::3".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-c", ip_c, 10, "fd00::3".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+
+    let metrics_a = Arc::new(RuntimeMetrics::new());
+    let metrics_b = Arc::new(RuntimeMetrics::new());
+    let metrics_relay = Arc::new(RuntimeMetrics::new());
+    let metrics_c = Arc::new(RuntimeMetrics::new());
+
+    let sessions_a = Arc::new(Mutex::new(table_a));
+    let sessions_b = Arc::new(Mutex::new(table_b));
+    let sessions_relay = Arc::new(Mutex::new(table_relay));
+    let sessions_c = Arc::new(Mutex::new(table_c));
+
+    let mut rt_a = DaemonRuntime::start(
+        tun_a,
+        sock_a.clone(),
+        id_a,
+        sessions_a.clone(),
+        Arc::new(RwLock::new(router_a)),
+        Arc::new(RwLock::new(ip_map.clone())),
+        metrics_a.clone(),
+    );
+    let mut rt_b = DaemonRuntime::start(
+        tun_b,
+        sock_b.clone(),
+        id_b,
+        sessions_b.clone(),
+        Arc::new(RwLock::new(router_b)),
+        Arc::new(RwLock::new(ip_map.clone())),
+        metrics_b.clone(),
+    );
+    let mut rt_relay = DaemonRuntime::start(
+        tun_relay,
+        sock_relay.clone(),
+        id_relay,
+        sessions_relay.clone(),
+        Arc::new(RwLock::new(router_relay)),
+        Arc::new(RwLock::new(ip_map.clone())),
+        metrics_relay.clone(),
+    );
+    let mut rt_c = DaemonRuntime::start(
+        tun_c,
+        sock_c.clone(),
+        id_c,
+        sessions_c.clone(),
+        Arc::new(RwLock::new(router_c)),
+        Arc::new(RwLock::new(ip_map.clone())),
+        metrics_c.clone(),
+    );
+
+    // 1. Live direct delivery: TUN_A -> ObfUDP v2 -> TUN_B.
+    let direct_pkt = make_ipv4_packet(ip_a, ip_b, b"loop6-direct-a-to-b");
+    app_a.write_packet(&direct_pkt).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for direct packet on TUN_B")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], direct_pkt.as_slice());
+    assert!(metrics_a.snapshot().tx_packets >= 1);
+    assert!(metrics_b.snapshot().rx_packets >= 1);
+
+    // 2. Spoofed packet MUST NOT hijack peer B's endpoint on A.
+    let attacker_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut forged = vec![0u8; 48];
+    forged[0..4].copy_from_slice(&obf_cfg.h3);
+    forged[4..8].copy_from_slice(&101u32.to_le_bytes()); // A's active receiver_index for B
+    attacker_sock.send_to(&forged, addr_a).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(metrics_a.snapshot().roamed_events, 0);
+    assert_eq!(
+        sessions_a.lock().await.peer_addr(id_b.as_bytes()),
+        Some(addr_b),
+        "spoofed packet must not hijack peer B endpoint"
+    );
+
+    // 3. Authenticated NAT roaming: B sends a valid encrypted frame from a new UDP port.
+    let new_b_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let new_b_addr = new_b_sock.local_addr().unwrap();
+    let roam_pkt = make_ipv4_packet(ip_b, ip_a, b"loop6-roamed-from-new-port");
+    let (_, roam_frame) = sessions_b
+        .lock()
+        .await
+        .encrypt_for_peer(id_a.as_bytes(), FrameType::IpPacket, &roam_pkt)
+        .unwrap();
+    new_b_sock.send_to(&roam_frame, addr_a).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), app_a.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for roamed packet on TUN_A")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], roam_pkt.as_slice());
+    assert_eq!(metrics_a.snapshot().roamed_events, 1);
+    assert_eq!(
+        sessions_a.lock().await.peer_addr(id_b.as_bytes()),
+        Some(new_b_addr)
+    );
+
+    // Subsequent packet from A routes to B's new UDP port.
+    let post_roam_pkt = make_ipv4_packet(ip_a, ip_b, b"loop6-routed-to-new-port");
+    app_a.write_packet(&post_roam_pkt).await.unwrap();
+    let (wire_n, from_addr) = tokio::time::timeout(Duration::from_secs(2), new_b_sock.recv_from(&mut rx_buf))
+        .await
+        .expect("timeout waiting for packet at B's new roamed port")
+        .unwrap();
+    assert_eq!(from_addr, addr_a);
+    let dec = sessions_b
+        .lock()
+        .await
+        .decrypt_from_addr(&rx_buf[..wire_n], from_addr)
+        .expect("B decrypts packet sent to roamed port");
+    assert_eq!(dec.payload, post_roam_pkt);
+
+    // 4. Overlapping zero-drop Rekey: rotate A<->B session while an old-key packet is in flight.
+    let old_inflight_pkt = make_ipv4_packet(ip_b, ip_a, b"loop6-inflight-old-key");
+    let (_, old_inflight_frame) = sessions_b
+        .lock()
+        .await
+        .encrypt_for_peer(id_a.as_bytes(), FrameType::IpPacket, &old_inflight_pkt)
+        .unwrap();
+    let (new_ab_a, new_ab_b) = establish_v2_pair(&obf_cfg, psk, 111, 211);
+    let prev_idx_a = sessions_a.lock().await.rotate_session(*id_b.as_bytes(), new_ab_a);
+    let prev_idx_b = sessions_b.lock().await.rotate_session(*id_a.as_bytes(), new_ab_b);
+    assert_eq!(prev_idx_a, Some(101));
+    assert_eq!(prev_idx_b, Some(201));
+
+    // Deliver the in-flight frame encrypted with the OLD key -> MUST still decrypt cleanly!
+    new_b_sock.send_to(&old_inflight_frame, addr_a).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), app_a.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for in-flight old-key packet after rekey")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], old_inflight_pkt.as_slice());
+
+    // 5. Domestic RelayForward multi-hop: A -> OpenWrt Relay -> C.
+    let relay_pkt = make_ipv4_packet(ip_a, ip_c, b"loop6-domestic-relay-a-to-c");
+    app_a.write_packet(&relay_pkt).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), app_c.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for relayed packet on TUN_C")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], relay_pkt.as_slice());
+    assert!(metrics_relay.snapshot().relayed_packets >= 1);
+
+    // 6. Verify live metrics flow into GET /api/status.
+    let api_state = DaemonState::new_with_root(&DaemonConfig::default(), RootKeyPair::generate().public_key());
+    api_state.set_runtime_metrics(metrics_a.clone()).await;
+    let st = api_state.status().await;
+    assert_eq!(st.tx_packets, metrics_a.snapshot().tx_packets);
+    assert_eq!(st.rx_packets, metrics_a.snapshot().rx_packets);
+    assert_eq!(st.roamed_events, 1);
+    assert!(st.active_sessions >= 2);
+
+    // Clean shutdown with zero orphan tasks.
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+    rt_relay.shutdown().await;
+    rt_c.shutdown().await;
+}
+
+// ============================================================================
+// Loop 7: /api/doctor, /api/routes, /api/client/join, /client/ static jail
+// ============================================================================
+#[tokio::test]
+async fn loop7_doctor_routes_client_join_and_client_static_jail() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let base_dir = std::env::temp_dir().join(format!("veilmesh-loop7-{:x}", hasher.finish()));
+    let data_dir = base_dir.join("data");
+    let client_dir = base_dir.join("client");
+    let _ = std::fs::remove_dir_all(&base_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&client_dir).unwrap();
+    std::fs::write(
+        client_dir.join("index.html"),
+        "<!doctype html><html><body>VeilMesh Client UI</body></html>",
+    )
+    .unwrap();
+    std::fs::write(base_dir.join("secret.txt"), "top-secret").unwrap();
+
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let exit_node = NodeKeyPair::generate();
+    let cfg = DaemonConfig {
+        data_dir: Some(data_dir.clone()),
+        client_dir: Some(client_dir.clone()),
+        root_pubkey_hex: Some(hex::encode(root.public_key())),
+        api_token: Some("loop7-token".to_string()),
+        so_mark: 0x564D,
+        dry_run_fw4: true,
+        tun_name: "vm7".to_string(),
+        ..DaemonConfig::default()
+    };
+    let state = DaemonState::from_config(&cfg).expect("init loop7 state");
+    state.set_tun_status("mock".to_string(), true).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state.clone(), shutdown_rx));
+
+    // 1. GET /api/status exposes tun_mode and tun_active
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let status_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(status_val["tun_mode"], "mock");
+    assert_eq!(status_val["tun_active"], true);
+
+    // 2. GET /api/doctor returns live structured OpenWrtDoctorReport
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/doctor HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let doc_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(doc_val["tun_name"], "vm7");
+    assert_eq!(doc_val["dry_run"], true);
+    assert_eq!(doc_val["so_mark"], "0x564d");
+    assert!(doc_val["checks"].is_array());
+
+    // 3. GET /api/routes before policy loaded returns empty arrays
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/routes HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let routes0: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(routes0["epoch"], 0);
+    assert_eq!(routes0["subnet_routes"], serde_json::json!([]));
+    assert_eq!(routes0["split_rules"], serde_json::json!([]));
+
+    // 4. Apply signed PolicyDocument with subnet_routes and split_rules, verify /api/routes
+    let mut pol = PolicyDocument::new(net_id, 1, 1_700_000_200);
+    pol.nodes.push(NodeEntry {
+        node_id: exit_node.node_id(),
+        x25519_pub: exit_node.x25519_public(),
+        name: "openwrt-exit".into(),
+        roles: vec![NodeRole::ExitNode, NodeRole::Relay],
+    });
+    pol.exit_policy.default_exit_node = Some(exit_node.node_id());
+    pol.exit_policy.per_node_exit.insert(exit_node.node_id().to_hex(), exit_node.node_id());
+    pol.exit_policy.exit_mode = ExitMode::OpenwrtPassthrough;
+    pol.dns_policy.upstream_dns = Some("100.64.0.1:53".into());
+    pol.dns_policy.follow_exit_dns = true;
+    pol.subnet_routes.push(SubnetRouteRule {
+        cidr: "192.168.50.0/24".into(),
+        via_node_id: exit_node.node_id(),
+        comment: Some("office-lan".into()),
+    });
+    pol.split_rules.push(SplitRouteRule {
+        match_type: "domain_suffix".into(),
+        pattern: "google.com".into(),
+        action: "stealth_outbound".into(),
+        priority: 10,
+    });
+    let pol_body = serde_json::to_string(&pol.sign(&root).unwrap()).unwrap();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nX-VeilMesh-Token: loop7-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            pol_body.len(),
+            pol_body
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "policy apply failed: {body}");
+
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/routes HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let routes1: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(routes1["epoch"], 1);
+    assert_eq!(routes1["exit_mode"], "openwrt_passthrough");
+    assert_eq!(routes1["default_exit_node"], exit_node.node_id().to_hex());
+    assert_eq!(routes1["dns_policy"]["follow_exit_dns"], true);
+    assert_eq!(routes1["subnet_routes"][0]["cidr"], "192.168.50.0/24");
+    assert_eq!(routes1["subnet_routes"][0]["comment"], "office-lan");
+    assert_eq!(routes1["split_rules"][0]["pattern"], "google.com");
+    assert_eq!(routes1["split_rules"][0]["priority"], 10);
+
+    // 5. POST /api/client/join tests
+    let now_sec = current_unix_sec();
+    let valid_invite = sign_invite(
+        &root,
+        "rdv.veilmesh.local:8443",
+        [0x11; 8],
+        now_sec + 3600,
+        Some("Home Mesh".into()),
+    )
+    .unwrap();
+    let valid_payload = serde_json::json!({ "join_uri": valid_invite.to_uri() }).to_string();
+
+    // 5a. Foreign origin -> 403 Forbidden
+    let (code, _hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: https://evil.example\r\nX-VeilMesh-Token: loop7-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            valid_payload.len(),
+            valid_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 403, "foreign origin must be rejected on /api/client/join");
+
+    // 5b. Missing token -> 401 Unauthorized
+    let (code, _hdr, _body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            valid_payload.len(),
+            valid_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 401, "missing token must be rejected on /api/client/join");
+
+    // 5c. Expired invite -> 400 Bad Request
+    let expired_invite = sign_invite(
+        &root,
+        "rdv.veilmesh.local:8443",
+        [0x22; 8],
+        now_sec.saturating_sub(60),
+        Some("Expired Mesh".into()),
+    )
+    .unwrap();
+    let expired_payload = serde_json::json!({ "join_uri": expired_invite.to_uri() }).to_string();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: loop7-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            expired_payload.len(),
+            expired_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 400, "expired invite must return 400: {body}");
+
+    // 5d. Tampered invite -> 400 Bad Request
+    let mut tampered_invite = valid_invite.clone();
+    tampered_invite.rendezvous_addr = "evil.example:443".into();
+    let tampered_payload = serde_json::json!({ "join_uri": tampered_invite.to_uri() }).to_string();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nX-VeilMesh-Token: loop7-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            tampered_payload.len(),
+            tampered_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 400, "tampered invite must return 400: {body}");
+
+    // 5e. Valid invite -> 200 OK & persisted atomically into data_dir/config.json
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nOrigin: http://127.0.0.1:18920\r\nX-VeilMesh-Token: loop7-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            valid_payload.len(),
+            valid_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "valid invite join failed: {body}");
+    let join_val: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(join_val["ok"], true);
+    assert_eq!(join_val["network_id"], net_id.to_hex());
+    assert_eq!(join_val["rendezvous_addr"], "rdv.veilmesh.local:8443");
+    assert_eq!(join_val["expiry_sec"], now_sec + 3600);
+    assert_eq!(join_val["network_name"], "Home Mesh");
+
+    let persisted_cfg_raw = std::fs::read_to_string(data_dir.join("config.json")).unwrap();
+    let persisted_cfg: serde_json::Value = serde_json::from_str(&persisted_cfg_raw).unwrap();
+    assert_eq!(persisted_cfg["join_network_id"], net_id.to_hex());
+    assert_eq!(persisted_cfg["join_rendezvous_addr"], "rdv.veilmesh.local:8443");
+    assert_eq!(persisted_cfg["join_network_name"], "Home Mesh");
+
+    // 6. Static serving under /client/ & path traversal rejection
+    let (code, hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /client/ HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    assert!(hdr.to_ascii_lowercase().contains("text/html"));
+    assert!(body.contains("VeilMesh Client UI"));
+
+    for bad_path in [
+        "/client/../secret.txt",
+        "/client/%2e%2e/secret.txt",
+        "/client/..\\secret.txt",
+    ] {
+        let (code, _hdr, _body) = http_exchange(
+            api_addr,
+            &format!("GET {bad_path} HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+        )
+        .await;
+        assert_eq!(code, 403, "expected 403 for traversal path {bad_path}");
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

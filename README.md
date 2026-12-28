@@ -2,71 +2,79 @@
 
 Clean-room, decentralized, censorship-resistant Mesh VPN written in Rust.
 
-**Current version:** `v0.0.1` (Phase 0–4 architecture & automated 5-loop E2E complete)
+**Current version:** `v0.1.0` (Real dataplane, `ObfUDP v2`, `StealthTLS v2`, `smoltcp` netstack, OpenWrt/iStoreOS LuCI JS app, Admin Routing Console, Client Panel, CI/CD, and WSL2 Linux 6.6 kernel sandbox verification)
 
 ## Design Goals
 
-1. **Decentralized Mesh**: No central control plane or user accounts. An overseas node serves only as an encrypted rendezvous beacon (`--allow-mesh-relay=false` by default).
-2. **Domestic Management Panel**: Supports Mesh-internal deployment first, plus Zero-Knowledge public hosting (pure WebCrypto client-side BLAKE3-256 + Ed25519 signing and AES-256-GCM snapshot encryption).
-3. **OpenWrt Exit Node & OpenClash/PassWall Interop**: Decrypted exit traffic enters OpenWrt's normal LAN/FORWARD pipeline so OpenClash / PassWall / HomeProxy transparently handle overseas traffic, while daemon outbound sockets set `SO_MARK` (`0x564D` by default) to bypass policy routing and prevent loops.
-4. **Censorship Resistance**: Dual data plane separating domestic L3 `ObfUDP` (Noise-IK-style handshake + PSK-derived dynamic headers + junk init packets + random padding) from cross-border L4/L5 `StealthTLS` (pure-Rust Chrome-like TLS 1.3 ClientHello + REALITY-style auth & transparent fallback + AnyTLS-style initial record padding).
-5. **Cross-Platform**: Windows, Linux/OpenWrt (`x86_64` / `ARM64` priority), Android (`VpnService` + JNI), and iOS (`NEPacketTunnelProvider` skeleton + `UniFFI`/C-ABI static library with bounded memory pools).
-
-## Architecture Overview
-
-```text
-Overseas Rendezvous Node (TCP:443 StealthTLS)
-  - Blind E2EE endpoint registry, PunchSync, monotonic epoch policy mailbox
-  - Default --allow-mesh-relay=false (active probes splice transparently to fallback site)
-
-Domestic Mesh (IPv6 Direct / ObfUDP + Domestic Multi-Hop Relay)
-  - OpenWrt Exit Gateway: fw4 (nftables) table inet veilmesh + SO_MARK (0x564D) loop bypass
-  - Clients: Windows / Linux / Android / iOS (deterministic 100.64.0.0/10 + fd00::/8)
-  - Management Panel (apps/panel-web): Mesh-internal HTTP or Zero-Knowledge WebCrypto mode
-```
+1. **Decentralized Mesh**: No central control plane or user accounts. An overseas node serves only as an encrypted rendezvous beacon (`--allow-mesh-relay=false` and `--enable-split-outbound=false` by default).
+2. **Domestic Management Console & Client Panels**: Supports Mesh-internal deployment and Zero-Knowledge public hosting (pure WebCrypto client-side BLAKE3-256 + Ed25519 signing and AES-256-GCM snapshot encryption), plus a dedicated minimal end-user client panel (`apps/client-web/`) and OpenWrt/iStoreOS LuCI JS app.
+3. **OpenWrt Exit Node & OpenClash/PassWall Interop**: Decrypted exit traffic enters OpenWrt's normal LAN/FORWARD pipeline so OpenClash / PassWall / HomeProxy transparently handle overseas traffic, while daemon outbound sockets set `SO_MARK` (`0x564D` by default) and inject OpenClash custom hook bypass rules to prevent loops.
+4. **Censorship Resistance**: Dual data plane separating domestic L3 `ObfUDP v2` (Noise-IK-style handshake + 4B `receiver_index` + dynamic headers + junk init packets + random padding) from cross-border L4/L5 `StealthTLS v2` (pure-Rust Chrome 130+ TLS 1.3 ClientHello with valid FIPS 203 `X25519MLKEM768` + extension permutation + post-ServerHello mimicry flight + REALITY-style transparent fallback + AnyTLS-style initial record padding).
+5. **Cross-Platform**: Windows, Linux/OpenWrt (`x86_64` / `ARM64` priority), Android (`VpnService` + JNI), and iOS (`NEPacketTunnelProvider` skeleton + C-ABI static library with bounded `<20 MiB` RSS packet pools).
 
 ## Repository Layout
 
 ### Rust Workspace Crates (10 Crates)
 
-- `crates/core-identity`: Ed25519/X25519 identities, deterministic dual-stack IP derivation, signed `PolicyDocument` with monotonic epoch anti-rollback, `ExitMode` (`openwrt_passthrough` / `builtin_split`).
-- `crates/core-obfudp`: Domestic P2P Noise-IK-style 2-message handshake, PSK-derived randomized magic headers, junk init packets, ChaCha20-Poly1305 AEAD framing with random padding, and 64-bit sliding anti-replay window.
-- `crates/core-stealthtls`: Pure-Rust Chrome 130+-style TLS 1.3 `ClientHello`/`ServerHello` framer with GREASE, REALITY-style time-windowed `SessionID` auth with replay cache, transparent fallback TCP splice, and AnyTLS-style initial record fragmentation/padding.
-- `crates/core-nat`: IPv6 global-address priority probe, RFC 5389/5780 STUN codec & NAT classifier, decoupled `DualPortReflector`, and graded hole-punching state machine.
-- `crates/core-mesh`: Ed25519 + monotonic epoch policy gossip sync, Dijkstra SPF latency-weighted domestic multi-hop routing (excluding overseas rendezvous by default), and exit/subnet route resolver.
-- `crates/core-netstack`: Bounded LRU `FakeIpPool` (`198.18.0.0/15`), domain/CIDR `SplitRuleSet`, minimal IPv4 packet inspector, and L4 multiplexed `StealthOutboundBridge`.
-- `crates/core-tun`: Cross-platform `TunDevice` trait, `TunConfig` (`so_mark` support), deterministic `mock_tun_pair()`, and `#[cfg]`-guarded OS adapter stubs.
-- `crates/core-ffi`: Handle-registry C-ABI (`veilmesh_ffi`) + `include/veilmesh.h` with bounded packet pools targeting `<20 MiB` RSS on iOS.
-- `crates/rendezvous-server`: Minimal overseas rendezvous server over `StealthTLS`.
-- `crates/node-daemon`: Pure-Tokio HTTP/1.1 API (`/api/health`, `/api/status`, `GET/POST /api/policy`), canonical-jailed static hosting for `apps/panel-web`, OpenWrt `fw4` ruleset generator, and 5-loop E2E test suite (`tests/closed_loop_e2e.rs`).
+- `crates/core-identity`: Ed25519/X25519 identities, deterministic dual-stack IP derivation (`100.64.0.0/10` + `fd00::/8`), `PolicyDocument` (monotonic epoch anti-rollback, `ExitMode`, `subnet_routes`, `split_rules`), and Ed25519-signed `veilmesh://join?...` `InviteUri`.
+- `crates/core-obfudp`: Domestic P2P `ObfUDP v2` (4B `receiver_index` + 16B header AAD), O(1) `SessionTable`, authenticated-only NAT roaming, zero-drop overlapping rekey, and `FrameType::RelayForward` domestic multi-hop relay.
+- `crates/core-stealthtls`: `StealthTLS v2` with cancel-safe `into_split()`, strict RFC 8446 `<= 16384B` fragmentation, post-ServerHello TLS 1.3 mimicry flight, valid FIPS 203 `X25519MLKEM768`, extension permutation, and transparent active-probe fallback.
+- `crates/core-nat`: IPv6 priority probe, RFC 5389/5780 STUN codec & NAT classifier, decoupled `DualPortReflector`, graded hole-punching state machine, and real `PunchExecutor` with background relay-to-direct upgrade.
+- `crates/core-mesh`: Ed25519 + monotonic epoch gossip sync, Dijkstra SPF latency-weighted domestic multi-hop routing with live `LinkStats` (excluding `OverseasRendezvous` by default), and exit/subnet route resolver.
+- `crates/core-netstack`: Split-duplex deadlock-free & HoL-isolated `StealthOutboundBridge`, bounded LRU `FakeIpPool` (`198.18.0.0/15`), IPv4/IPv6 inspection, RFC 1035 FakeIP DNS responder, and `smoltcp` `UserNetstack`.
+- `crates/core-tun`: `TunDevice` trait, `MockTun` / `mock_tun_pair()`, `libloading` Windows `wintun.dll` loader, Linux `/dev/net/tun` (`IFF_TUN | IFF_NO_PI` + `AsyncFd`), and `SO_MARK` socket helpers.
+- `crates/core-ffi`: Embedded lightweight Tokio runtime, handle-registry C-ABI (`veilmesh_ffi`) + `include/veilmesh.h` + Android JNI skeleton with bounded packet pools (`<20 MiB` target / `50 MiB` iOS Jetsam).
+- `crates/rendezvous-server`: Cancel-safe split-duplex `StealthTLS` server, Ed25519 zero-knowledge registration & policy-mailbox auth, `--allow-mesh-relay=false` and `--enable-split-outbound=false` defaults.
+- `crates/node-daemon`: Live `DaemonRuntime`, `--tun-mode` (`api-only|mock|auto`), `--data-dir` atomic persistence with `.corrupted` quarantine, `--doctor-openwrt`, strict same-origin/token API (`/api/health`, `/api/status`, `/api/policy`, `/api/routes`, `/api/doctor`, `/api/client/join`), canonical-jailed static serving for `/` (`panel-web`) and `/client/` (`client-web`), and 8-loop E2E tests (`tests/closed_loop_e2e.rs`).
 
-### Apps & Platform Scripts
+### Consoles, Client Apps, OpenWrt & Sandbox
 
-- `apps/panel-web`: Zero-build Simplified Chinese WebUI (`index.html`, `styles.css`, `app.mjs`, `crypto.mjs`) + Node.js unit tests (`tests/panel.test.mjs`).
-- `apps/desktop-win`: Pure-ASCII `run-gui.vbs` launcher, `run.ps1` (`/api/health` probe + isolated browser profile), and `stop.ps1`.
-- `apps/android`: Kotlin `VpnService` + JNI skeleton and `scripts/build-android-rust.ps1`.
-- `apps/ios`: SwiftUI + `NEPacketTunnelProvider` skeleton, bridging header, memory budget notes, and `scripts/build-xcframework.sh`.
-- `openwrt`: `veilmesh.init` (`procd`), `veilmesh-fw4.sh` (`nftables` + `--dry-run`), and `build-openwrt-musl.sh`.
+- `apps/panel-web`: Admin Routing Console (zero-build Simplified Chinese WebUI: `subnet_routes`/`split_rules` CRUD, `InviteUri`, OpenWrt 7-check doctor view, pure-JS BLAKE3-256 + WebCrypto Ed25519/AES-256-GCM).
+- `apps/client-web`: Minimal end-user Client Panel (`veilmesh://join?...` onboarding, dual-stack/TUN/RTT status, exit selector, honest verification badges).
+- `apps/desktop-win`: Pure-ASCII `run-gui.vbs`, `run.ps1 -Mode admin|client` (`/api/health` probe + isolated browser profile), and `stop.ps1`.
+- `apps/android`: Kotlin `VpnService` (`protect` + `detachFd` + default exit routes/DNS) + JNI skeleton + `scripts/build-android-rust.ps1`.
+- `apps/ios`: SwiftUI + `NEPacketTunnelProvider` (`packetFlow` read/write pump + `<20 MiB` RSS monitor) + `scripts/build-xcframework.sh`.
+- `openwrt`: `luci-app-veilmesh/` (OpenWrt 23.05/24.10 & iStoreOS modern JS LuCI UI), `veilmesh.init`, `veilmesh-fw4.sh`, `openclash-bypass-hook.sh`, `build-openwrt-musl.sh`, and `build-openwrt-ipk.sh --include-luci`.
+- `sandbox`: Real WSL2 Linux 6.6 `ip netns` + `nftables` + OpenClash coexistence test, dual-NAT + `tc netem` topology test, and Windows live `veilmesh-daemon.exe` HTTP probe.
+- `.github/workflows/ci.yml`: Automated Ubuntu/Windows Rust tests, Panel/Client tests, OpenWrt `musl`/`.ipk`, Android NDK arm64, macOS unsigned iOS `.xcframework`, and privacy gate.
 
 ## Build & Verification
 
 ```bash
-# Rust workspace (10 crates including 5-loop closed_loop_e2e.rs)
-cargo test --workspace
+# Rust workspace (10 crates, single-threaded for deterministic loopback port tests)
+cargo test --workspace -- --test-threads=1
 
-# Management panel WebCrypto / BLAKE3 / PolicyDocument tests
+# Web UI tests
 node --test apps/panel-web/tests/panel.test.mjs
+node --test apps/client-web/tests/client.test.mjs
+
+# Real kernel/OS sandbox tests (requires WSL2 Debian / Windows PowerShell)
+wsl -d Debian -- sh sandbox/test-nat-netem-topology.sh
+wsl -d Debian -- sh sandbox/test-nftables-openclash.sh
+pwsh -File sandbox/test-windows-daemon-live.ps1
 ```
 
-> **Note (Windows non-ASCII paths):** If your local MinGW linker does not support non-ASCII paths, set `CARGO_TARGET_DIR` to a pure-ASCII directory before running `cargo test --workspace`.
+## Verification Status (`v0.1.0`)
 
-## Status & Roadmap (`v0.0.1`)
+See [VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md) for strict classification:
 
-- **Verified (automated):** 10/10 Rust crates (`44/44` tests including 5-loop loopback E2E covering P2P reflector + `ObfUDP`, symmetric NAT4 domestic OpenWrt relay, panel API + signed policy switch + `409` anti-rollback + `fw4` ruleset check, FakeIP/split-rule + `StealthTLS` mux + active-probe transparent fallback, and `core-ffi`/`MockTun` parity) and `panel-web` (`9/9` tests).
-- **Pending external/hardware environments:** OpenWrt `musl` router deployment test, Android APK compilation with configured NDK, and iOS `NEPacketTunnelProvider` signing with an Apple Developer account.
+- **Sandbox / Automated Verified:**
+  - Rust workspace (`10` crates): `85/85` passed (including `closed_loop_e2e.rs` `8/8`)
+  - Web panels: `panel-web` `11/11`, `client-web` `5/5`
+  - WSL2 Linux `6.6.87.2` dual-NAT + `tc netem` + `fwmark` + `/dev/net/tun`: `PASS=9 FAIL=0`
+  - WSL2 Linux `6.6.87.2` `nftables` + OpenClash coexistence: `PASS=15 FAIL=0`
+  - Windows live `veilmesh-daemon.exe` HTTP/security probe: `PASS=12 FAIL=0`
+  - Privacy scan (`scripts/privacy-scan.ps1`): `PRIVACY_HITS=0`
+- **Experimental / Pending Hardware (NOT marked production-ready):**
+  - Physical OpenWrt / iStoreOS router (`musl` binary + LuCI runtime + real OpenClash traffic)
+  - Windows Administrator real `wintun.dll` forwarding
+  - Real cross-border VPS / GFW packet capture & JA4 inspection
+  - Android NDK APK device test & Apple-signed iOS `NEPacketTunnelProvider` device test
 
 ## Documentation
 
+- [Verification Matrix](docs/VERIFICATION_MATRIX.md)
+- [Console & Clients Architecture](docs/CONSOLE_AND_CLIENTS_ARCHITECTURE.md)
 - [Wire Protocol Specification v1](docs/wire-protocol-v1.md)
 - [Iteration Log](ITERATION_LOG.md)
 

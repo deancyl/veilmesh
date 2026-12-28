@@ -1,0 +1,182 @@
+name: VeilMesh CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-rust:
+    name: Rust Workspace Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace
+
+  test-panel:
+    name: Panel Web Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run panel-web node tests
+        run: node --test apps/panel-web/tests/panel.test.mjs
+
+  build-openwrt:
+    name: Build OpenWrt Static musl & IPK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install musl cross-compilers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+
+      - name: Install Rust stable with musl targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static musl binaries
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+          TARGETS: "x86_64-unknown-linux-musl aarch64-unknown-linux-musl"
+        run: sh openwrt/build-openwrt-musl.sh
+
+      - name: Package OpenWrt .ipk artifacts
+        run: |
+          sh -n openwrt/build-openwrt-ipk.sh
+          sh openwrt/build-openwrt-ipk.sh --version "${GITHUB_REF_NAME#v}" --arch x86_64 --bin dist/openwrt/veilmesh-daemon-x86_64-unknown-linux-musl
+          sh openwrt/build-openwrt-ipk.sh --version "${GITHUB_REF_NAME#v}" --arch aarch64_generic --bin dist/openwrt/veilmesh-daemon-aarch64-unknown-linux-musl
+
+      - name: Upload OpenWrt artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilmesh-openwrt-ipk
+          path: dist/openwrt/*
+
+  build-android:
+    name: Build Android core-ffi (arm64-v8a)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with Android arm64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+
+      - name: Build core-ffi for aarch64-linux-android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --manifest-path crates/core-ffi/Cargo.toml --target aarch64-linux-android --release
+
+      - name: Upload Android native library
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilmesh-android-arm64
+          path: target/aarch64-linux-android/release/libveilmesh_ffi.so
+
+  build-ios:
+    name: Build iOS XCFramework (unsigned)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build unsigned VeilMeshFFI.xcframework
+        run: sh apps/ios/scripts/build-xcframework.sh
+
+      - name: Upload unsigned XCFramework artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: veilmesh-ios-xcframework-unsigned
+          path: apps/ios/Frameworks/VeilMeshFFI.xcframework
+
+  privacy-gate:
+    name: Privacy & Secret Leak Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run automated privacy scan
+        shell: bash
+        run: |
+          set -euo pipefail
+          hits=0
+          pattern='([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|([A-Za-z]:\\Users\\[^\\/:*?"<>|]+)|(/Users/[A-Za-z0-9._-]+/)|(/home/[A-Za-z0-9._-]+/)|(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)|(gh[pousr]_[A-Za-z0-9_]{36,})|(github_pat_[A-Za-z0-9_]{22,})|(AKIA[0-9A-Z]{16})|(AIza[0-9A-Za-z\-_]{35})'
+          # Exclude CI workflow itself, privacy scanner script, lockfiles, and binary assets
+          if grep -rnE --binary-files=without-match \
+            --exclude-dir=.git \
+            --exclude-dir=target \
+            --exclude-dir=dist \
+            --exclude-dir=node_modules \
+            --exclude-dir=.venv \
+            --exclude='privacy-scan.ps1' \
+            --exclude='ci.yml' \
+            --exclude='Cargo.lock' \
+            "$pattern" . ; then
+            echo "ERROR: Privacy scan detected potential sensitive data above."
+            hits=1
+          fi
+          if [ "$hits" -ne 0 ]; then
+            exit 1
+          fi
+          echo "PRIVACY_HITS=0"

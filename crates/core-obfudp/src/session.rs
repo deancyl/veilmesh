@@ -8,6 +8,13 @@ use crate::config::ObfConfig;
 use crate::replay::ReplayWindow;
 use crate::ObfUdpError;
 
+/// Length of the authenticated transport frame header:
+/// `H3 (4B) || receiver_index (4B LE) || counter (8B LE)`.
+pub const TRANSPORT_HEADER_LEN: usize = 16;
+
+/// Minimum wire length of a `RelayPacket`: `target_node_id (32B) || ttl (1B)`.
+pub const RELAY_HEADER_LEN: usize = 33;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FrameType {
@@ -15,6 +22,7 @@ pub enum FrameType {
     Keepalive = 0x02,
     Control = 0x03,
     ReflectProbe = 0x04,
+    RelayForward = 0x05,
 }
 
 impl FrameType {
@@ -24,16 +32,101 @@ impl FrameType {
             0x02 => Ok(Self::Keepalive),
             0x03 => Ok(Self::Control),
             0x04 => Ok(Self::ReflectProbe),
+            0x05 => Ok(Self::RelayForward),
             _ => Err(ObfUdpError::MalformedPacket),
         }
     }
 }
 
-/// Encrypted bidirectional transport session for domestic ObfUDP.
+/// Inner payload codec for `FrameType::RelayForward` (domestic OpenWrt multi-hop relay).
+///
+/// Wire layout: `target_node_id (32B) || ttl (1B) || payload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayPacket {
+    pub target_node_id: [u8; 32],
+    pub ttl: u8,
+    pub payload: Vec<u8>,
+}
+
+impl RelayPacket {
+    pub fn new(target_node_id: [u8; 32], ttl: u8, payload: Vec<u8>) -> Self {
+        Self {
+            target_node_id,
+            ttl,
+            payload,
+        }
+    }
+
+    /// Encode the relay packet, enforcing `ttl > 0` and frame payload size limits.
+    pub fn encode(&self) -> Result<Vec<u8>, ObfUdpError> {
+        if self.ttl == 0 {
+            return Err(ObfUdpError::TtlExhausted);
+        }
+        let total_len = RELAY_HEADER_LEN
+            .checked_add(self.payload.len())
+            .ok_or(ObfUdpError::PayloadTooLarge)?;
+        if total_len > u16::MAX as usize {
+            return Err(ObfUdpError::PayloadTooLarge);
+        }
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&self.target_node_id);
+        out.push(self.ttl);
+        out.extend_from_slice(&self.payload);
+        Ok(out)
+    }
+
+    /// Decode a `RelayPacket` payload, rejecting truncated buffers or `ttl == 0`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ObfUdpError> {
+        if bytes.len() < RELAY_HEADER_LEN {
+            return Err(ObfUdpError::MalformedPacket);
+        }
+        let mut target_node_id = [0u8; 32];
+        target_node_id.copy_from_slice(&bytes[0..32]);
+        let ttl = bytes[32];
+        if ttl == 0 {
+            return Err(ObfUdpError::TtlExhausted);
+        }
+        Ok(Self {
+            target_node_id,
+            ttl,
+            payload: bytes[33..].to_vec(),
+        })
+    }
+
+    /// Decrement TTL before forwarding to the next domestic hop.
+    ///
+    /// Returns `Err(ObfUdpError::TtlExhausted)` if the packet cannot be forwarded further
+    /// (i.e., `ttl` was already `0` or decrements to `0`).
+    pub fn decrement_ttl(&mut self) -> Result<u8, ObfUdpError> {
+        if self.ttl <= 1 {
+            self.ttl = 0;
+            return Err(ObfUdpError::TtlExhausted);
+        }
+        self.ttl -= 1;
+        Ok(self.ttl)
+    }
+}
+
+/// Extract the 4-byte LE `receiver_index` from a v2 transport frame without decrypting.
+pub fn peek_receiver_index(config: &ObfConfig, packet: &[u8]) -> Option<u32> {
+    if packet.len() < TRANSPORT_HEADER_LEN || packet[0..4] != config.h3 {
+        return None;
+    }
+    Some(u32::from_le_bytes([
+        packet[4], packet[5], packet[6], packet[7],
+    ]))
+}
+
+/// Encrypted bidirectional transport session for domestic ObfUDP (v2 wire format).
+///
+/// Transport frame format: `H3 (4B) || receiver_index (4B LE) || counter (8B LE) || AEAD_ct`.
+/// All 16 header bytes are authenticated as AEAD associated data (AAD).
 pub struct TransportSession {
     config: ObfConfig,
     send_key: [u8; 32],
     recv_key: [u8; 32],
+    local_index: u32,
+    peer_index: u32,
     send_counter: u64,
     replay_window: ReplayWindow,
 }
@@ -46,11 +139,19 @@ impl Drop for TransportSession {
 }
 
 impl TransportSession {
-    pub fn new(config: ObfConfig, send_key: [u8; 32], recv_key: [u8; 32]) -> Self {
+    pub fn new(
+        config: ObfConfig,
+        send_key: [u8; 32],
+        recv_key: [u8; 32],
+        local_index: u32,
+        peer_index: u32,
+    ) -> Self {
         Self {
             config,
             send_key,
             recv_key,
+            local_index,
+            peer_index,
             send_counter: 0,
             replay_window: ReplayWindow::new(),
         }
@@ -58,6 +159,14 @@ impl TransportSession {
 
     pub fn config(&self) -> &ObfConfig {
         &self.config
+    }
+
+    pub fn local_index(&self) -> u32 {
+        self.local_index
+    }
+
+    pub fn peer_index(&self) -> u32 {
+        self.peer_index
     }
 
     pub fn encrypt_frame(
@@ -85,9 +194,10 @@ impl TransportSession {
             pt.extend_from_slice(&pad);
         }
 
-        let mut aad = [0u8; 12];
+        let mut aad = [0u8; TRANSPORT_HEADER_LEN];
         aad[0..4].copy_from_slice(&self.config.h3);
-        aad[4..12].copy_from_slice(&counter.to_le_bytes());
+        aad[4..8].copy_from_slice(&self.peer_index.to_le_bytes());
+        aad[8..16].copy_from_slice(&counter.to_le_bytes());
 
         let mut nonce = [0u8; 12];
         nonce[4..12].copy_from_slice(&counter.to_le_bytes());
@@ -103,22 +213,28 @@ impl TransportSession {
             )
             .map_err(|_| ObfUdpError::CryptoFailure)?;
 
-        let mut out = Vec::with_capacity(12 + ct.len());
+        let mut out = Vec::with_capacity(TRANSPORT_HEADER_LEN + ct.len());
         out.extend_from_slice(&aad);
         out.extend_from_slice(&ct);
         Ok(out)
     }
 
     pub fn decrypt_frame(&mut self, packet: &[u8]) -> Result<(FrameType, Vec<u8>), ObfUdpError> {
-        if packet.len() < 12 + 3 + 16 {
+        if packet.len() < TRANSPORT_HEADER_LEN + 3 + 16 {
             return Err(ObfUdpError::MalformedPacket);
         }
         if packet[0..4] != self.config.h3 {
             return Err(ObfUdpError::UnexpectedHeader);
         }
 
+        let receiver_index =
+            u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        if receiver_index != self.local_index {
+            return Err(ObfUdpError::UnknownSession(receiver_index));
+        }
+
         let mut counter_bytes = [0u8; 8];
-        counter_bytes.copy_from_slice(&packet[4..12]);
+        counter_bytes.copy_from_slice(&packet[8..16]);
         let counter = u64::from_le_bytes(counter_bytes);
 
         let mut nonce = [0u8; 12];
@@ -129,8 +245,8 @@ impl TransportSession {
             .decrypt(
                 Nonce::from_slice(&nonce),
                 Payload {
-                    msg: &packet[12..],
-                    aad: &packet[0..12],
+                    msg: &packet[TRANSPORT_HEADER_LEN..],
+                    aad: &packet[0..TRANSPORT_HEADER_LEN],
                 },
             )
             .map_err(|_| ObfUdpError::AuthenticationFailed)?;

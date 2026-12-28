@@ -1,9 +1,18 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+
 use clap::Parser;
-use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::watch;
+use core_mesh::MeshRouter;
+use core_obfudp::{ObfConfig, SessionTable};
+use core_tun::{create_marked_udp_socket, mock_tun_pair, MockTun, TunConfig};
+use tokio::net::TcpListener;
+use tokio::sync::{watch, Mutex, RwLock};
 use tracing::{info, warn};
 
-use node_daemon::{serve_http, DaemonConfig, DaemonState};
+use node_daemon::{
+    run_openwrt_doctor, serve_http, CliTunMode, DaemonConfig, DaemonRuntime, DaemonState,
+};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -15,6 +24,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = DaemonConfig::parse();
+
+    if cfg.doctor_openwrt {
+        let report = run_openwrt_doctor(&cfg.tun_name, cfg.so_mark, cfg.dry_run_fw4);
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     let state = DaemonState::from_config(&cfg)?;
 
     if cfg.dry_run_fw4 {
@@ -24,8 +40,113 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    let udp_sock = UdpSocket::bind(cfg.listen_udp).await?;
-    info!(udp_addr = %udp_sock.local_addr()?, so_mark = format!("0x{:x}", cfg.so_mark), "ObfUDP socket bound");
+    let udp_sock = Arc::new(create_marked_udp_socket(cfg.listen_udp, Some(cfg.so_mark))?);
+    info!(
+        udp_addr = %udp_sock.local_addr()?,
+        so_mark = format!("0x{:x}", cfg.so_mark),
+        "Marked ObfUDP socket bound"
+    );
+
+    let (local_node_id, network_id, virtual_addrs) = state.runtime_bootstrap_info().await;
+    let metrics = state.runtime_metrics().await;
+    let mut mock_app_tun: Option<MockTun> = None;
+    let mut runtime: Option<DaemonRuntime> = None;
+
+    match cfg.tun_mode {
+        CliTunMode::ApiOnly => {
+            state.set_tun_status("api-only".into(), false).await;
+            info!(tun_mode = "api-only", "Running in API-only mode (no TUN runtime started)");
+        }
+        CliTunMode::Mock => {
+            let tun_cfg_app = TunConfig::with_dual_stack(
+                format!("{}-app", cfg.tun_name),
+                virtual_addrs.ipv4,
+                10,
+                virtual_addrs.ipv6,
+                64,
+            );
+            let tun_cfg_rt = TunConfig::with_dual_stack(
+                cfg.tun_name.clone(),
+                virtual_addrs.ipv4,
+                10,
+                virtual_addrs.ipv6,
+                64,
+            );
+            let (app_end, rt_end) = mock_tun_pair(tun_cfg_app, tun_cfg_rt, 64)?;
+            let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
+            let sessions = Arc::new(Mutex::new(SessionTable::new(obf_cfg)));
+            let router = Arc::new(RwLock::new(MeshRouter::new(local_node_id)));
+            let mut ip_map = HashMap::new();
+            ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
+            ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
+            let ip_to_node = Arc::new(RwLock::new(ip_map));
+
+            let rt = DaemonRuntime::start(
+                rt_end,
+                Arc::clone(&udp_sock),
+                local_node_id,
+                sessions,
+                router,
+                ip_to_node,
+                metrics,
+            );
+            mock_app_tun = Some(app_end);
+            runtime = Some(rt);
+            state.set_tun_status("mock".into(), true).await;
+            info!(tun_mode = "mock", tun_name = %cfg.tun_name, "DaemonRuntime started with MockTun");
+        }
+        CliTunMode::Auto => {
+            let mut tun_cfg = TunConfig::with_dual_stack(
+                cfg.tun_name.clone(),
+                virtual_addrs.ipv4,
+                10,
+                virtual_addrs.ipv6,
+                64,
+            );
+            tun_cfg.so_mark = Some(cfg.so_mark);
+
+            #[cfg(target_os = "windows")]
+            let real_tun_res = core_tun::open_wintun(&tun_cfg);
+            #[cfg(target_os = "linux")]
+            let real_tun_res = core_tun::open_linux_tun(&tun_cfg);
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+            let real_tun_res: Result<MockTun, core_tun::TunError> =
+                Err(core_tun::TunError::UnsupportedPlatform { adapter: "auto" });
+
+            match real_tun_res {
+                Ok(real_tun) => {
+                    let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
+                    let sessions = Arc::new(Mutex::new(SessionTable::new(obf_cfg)));
+                    let router = Arc::new(RwLock::new(MeshRouter::new(local_node_id)));
+                    let mut ip_map = HashMap::new();
+                    ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
+                    ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
+                    let ip_to_node = Arc::new(RwLock::new(ip_map));
+
+                    let rt = DaemonRuntime::start(
+                        real_tun,
+                        Arc::clone(&udp_sock),
+                        local_node_id,
+                        sessions,
+                        router,
+                        ip_to_node,
+                        metrics,
+                    );
+                    runtime = Some(rt);
+                    state.set_tun_status("auto".into(), true).await;
+                    info!(tun_mode = "auto", tun_name = %cfg.tun_name, "DaemonRuntime started with OS TUN");
+                }
+                Err(err) => {
+                    state.set_tun_status("api-only".into(), false).await;
+                    warn!(
+                        error = %err,
+                        tun_name = %cfg.tun_name,
+                        "OS TUN unavailable in --tun-mode auto; falling back honestly to api-only"
+                    );
+                }
+            }
+        }
+    }
 
     let api_listener = TcpListener::bind(cfg.api_listen).await?;
     info!(api_addr = %api_listener.local_addr()?, "VeilMesh API server listening");
@@ -38,6 +159,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    if let Some(dir) = &cfg.client_dir {
+        if dir.is_dir() {
+            info!(client_dir = %dir.display(), "Serving static Client Web UI under /client/");
+        } else {
+            warn!(client_dir = %dir.display(), "Configured --client-dir does not exist");
+        }
+    }
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let http_task = tokio::spawn(serve_http(api_listener, state, shutdown_rx));
 
@@ -45,6 +174,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Shutdown signal received, stopping VeilMesh daemon");
     let _ = shutdown_tx.send(true);
     let _ = http_task.await;
+    if let Some(mut rt) = runtime {
+        rt.shutdown().await;
+    }
+    drop(mock_app_tun);
     drop(udp_sock);
     Ok(())
 }

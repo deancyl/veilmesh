@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 
 use core_identity::NodeId;
 
@@ -50,6 +50,112 @@ impl LinkMetrics {
     }
 }
 
+/// Sliding-window RTT EWMA and packet delivery/loss statistics for a directed link.
+#[derive(Debug, Clone)]
+pub struct LinkStats {
+    alpha: f64,
+    rtt_ewma_ms: Option<f64>,
+    window_size: usize,
+    outcomes: VecDeque<bool>,
+    sent: u64,
+    received: u64,
+    pub direct: bool,
+}
+
+impl LinkStats {
+    pub const DEFAULT_ALPHA: f64 = 0.25;
+    pub const DEFAULT_WINDOW_SIZE: usize = 64;
+
+    pub fn new(direct: bool) -> Self {
+        Self::with_params(direct, Self::DEFAULT_ALPHA, Self::DEFAULT_WINDOW_SIZE)
+    }
+
+    pub fn with_params(direct: bool, alpha: f64, window_size: usize) -> Self {
+        Self {
+            alpha: alpha.clamp(0.01, 1.0),
+            rtt_ewma_ms: None,
+            window_size: window_size.max(1),
+            outcomes: VecDeque::new(),
+            sent: 0,
+            received: 0,
+            direct,
+        }
+    }
+
+    fn push_outcome(&mut self, delivered: bool) {
+        if self.outcomes.len() >= self.window_size {
+            self.outcomes.pop_front();
+        }
+        self.outcomes.push_back(delivered);
+    }
+
+    pub fn record_sent(&mut self) {
+        self.sent = self.sent.saturating_add(1);
+    }
+
+    pub fn record_received(&mut self, rtt_ms: Option<u32>) {
+        self.received = self.received.saturating_add(1);
+        if let Some(rtt) = rtt_ms {
+            self.update_rtt(rtt);
+        }
+        self.push_outcome(true);
+    }
+
+    pub fn record_lost(&mut self) {
+        self.push_outcome(false);
+    }
+
+    pub fn record_rtt(&mut self, rtt_ms: u32) {
+        self.update_rtt(rtt_ms);
+    }
+
+    fn update_rtt(&mut self, rtt_ms: u32) {
+        let sample = rtt_ms as f64;
+        self.rtt_ewma_ms = Some(match self.rtt_ewma_ms {
+            Some(prev) => self.alpha * sample + (1.0 - self.alpha) * prev,
+            None => sample,
+        });
+    }
+
+    pub fn rtt_ewma_ms(&self) -> u32 {
+        self.rtt_ewma_ms
+            .map(|v| v.round().max(0.0) as u32)
+            .unwrap_or(0)
+    }
+
+    pub fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received
+    }
+
+    pub fn loss_ratio(&self) -> f64 {
+        if !self.outcomes.is_empty() {
+            let lost = self.outcomes.iter().filter(|&&ok| !ok).count();
+            return (lost as f64) / (self.outcomes.len() as f64);
+        }
+        if self.sent > 0 {
+            let lost = self.sent.saturating_sub(self.received);
+            return (lost as f64) / (self.sent as f64);
+        }
+        0.0
+    }
+
+    pub fn loss_bps(&self) -> u16 {
+        (self.loss_ratio() * 10_000.0).round().clamp(0.0, 10_000.0) as u16
+    }
+
+    pub fn to_metrics(&self) -> LinkMetrics {
+        LinkMetrics {
+            rtt_ms: self.rtt_ewma_ms(),
+            loss_bps: self.loss_bps(),
+            direct: self.direct,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkEdge {
     pub from: NodeId,
@@ -96,6 +202,7 @@ pub struct MeshRouter {
     local_node: NodeId,
     classes: HashMap<NodeId, NodeClass>,
     adj: HashMap<NodeId, HashMap<NodeId, LinkMetrics>>,
+    link_stats: HashMap<(NodeId, NodeId), LinkStats>,
     revoked: BTreeSet<NodeId>,
     allow_overseas_relay: bool,
 }
@@ -108,6 +215,7 @@ impl MeshRouter {
             local_node,
             classes,
             adj: HashMap::new(),
+            link_stats: HashMap::new(),
             revoked: BTreeSet::new(),
             allow_overseas_relay: false,
         }
@@ -145,6 +253,72 @@ impl MeshRouter {
         if let Some(neighbors) = self.adj.get_mut(from) {
             neighbors.remove(to);
         }
+        self.link_stats.remove(&(*from, *to));
+    }
+
+    /// Replace live `LinkStats` for a directed edge and immediately refresh its SPF cost.
+    pub fn update_link_stats(&mut self, from: NodeId, to: NodeId, stats: LinkStats) {
+        if from == to {
+            return;
+        }
+        let metrics = stats.to_metrics();
+        self.link_stats.insert((from, to), stats);
+        self.upsert_link(from, to, metrics);
+    }
+
+    /// Record a sent probe/packet on a directed link.
+    pub fn record_link_sent(&mut self, from: NodeId, to: NodeId, direct: bool) {
+        if from == to {
+            return;
+        }
+        let entry = self
+            .link_stats
+            .entry((from, to))
+            .or_insert_with(|| LinkStats::new(direct));
+        entry.direct = direct;
+        entry.record_sent();
+        let metrics = entry.to_metrics();
+        self.upsert_link(from, to, metrics);
+    }
+
+    /// Record a received packet (with optional RTT sample) and refresh SPF cost.
+    pub fn record_link_received(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        direct: bool,
+        rtt_ms: Option<u32>,
+    ) {
+        if from == to {
+            return;
+        }
+        let entry = self
+            .link_stats
+            .entry((from, to))
+            .or_insert_with(|| LinkStats::new(direct));
+        entry.direct = direct;
+        entry.record_received(rtt_ms);
+        let metrics = entry.to_metrics();
+        self.upsert_link(from, to, metrics);
+    }
+
+    /// Record a lost packet/probe on a directed link and refresh SPF cost.
+    pub fn record_link_lost(&mut self, from: NodeId, to: NodeId, direct: bool) {
+        if from == to {
+            return;
+        }
+        let entry = self
+            .link_stats
+            .entry((from, to))
+            .or_insert_with(|| LinkStats::new(direct));
+        entry.direct = direct;
+        entry.record_lost();
+        let metrics = entry.to_metrics();
+        self.upsert_link(from, to, metrics);
+    }
+
+    pub fn link_stats(&self, from: &NodeId, to: &NodeId) -> Option<&LinkStats> {
+        self.link_stats.get(&(*from, *to))
     }
 
     fn node_class(&self, node: &NodeId) -> NodeClass {

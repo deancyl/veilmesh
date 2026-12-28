@@ -103,11 +103,23 @@ Purpose: Censorship-resistant TCP:443 transport for rendezvous signaling and opt
   - Sends realistic TLS 1.3 `ServerHello` carrying `e_s_pub` (X25519 key share) and echoed `session_id`.
   - Both sides derive bidirectional keys via `HKDF-SHA256(X25519(e_c, e_s) || shared, "veilmesh-stealthtls-session")`.
 
-### 4.2 AnyTLS-Style Record Framing & Initial Padding
+### 4.2 AnyTLS-Style Record Framing & Initial Padding (StealthTLS v2)
 
-- Application data is framed inside TLS Application Data records (`0x17 0x03 0x03 <len:u16 BE>`).
-- Inner plaintext: `frame_kind (1B: 0x01=Data, 0x02=Padding, 0x03=Close) || data_len (2B BE) || data || zero_pad`.
-- For the first `N` outbound packets (`PaddingScheme`), payloads are split into randomized chunks and padded with `Padding` frames or trailing padding to defeat TLS-in-TLS handshake length fingerprinting.
+- **Strict RFC 8446 Record Fragmentation**:
+  - Application data is framed inside TLS Application Data records (`0x17 0x03 0x03 <len:u16 BE>`).
+  - Outbound `TLSInnerPlaintext` is strictly capped at `MAX_TLS_PLAINTEXT_LEN = 16384` bytes (max `16381` data bytes per frame after the 3-byte inner header). Larger payloads are automatically fragmented before AEAD encryption.
+  - Inbound records exceeding `MAX_TLS_CIPHERTEXT_LEN = 16640` bytes (`2^14 + 256`) or decrypted plaintexts exceeding `16384` bytes are rejected with `FrameTooLarge`.
+- **Inner Plaintext Format**: `frame_kind (1B: 0x01=Data, 0x02=Padding, 0x03=Close, 0x04=HandshakeMimic) || data_len (2B BE) || data || random_pad`.
+- **Post-ServerHello TLS 1.3 Mimicry Flight (`MimicProfile`)**:
+  - After `ServerHello`, server emits middlebox-compatibility `ChangeCipherSpec` (`0x14 0x03 0x03 0x00 0x01 0x01`) followed by AEAD-encrypted `KIND_HANDSHAKE_MIMIC (0x04)` records whose lengths mirror `EncryptedExtensions` / `Certificate` / `CertificateVerify` / `Finished` cadence (last flight frame carries marker `[0x01]`).
+  - Client consumes server CCS + mimic flight, emits middlebox `ChangeCipherSpec` + encrypted `Finished` mimic record, then enters steady-state AnyTLS-padded data frames.
+  - `StealthReader` transparently skips `KIND_HANDSHAKE_MIMIC`, `KIND_PADDING`, and a single initial middlebox CCS.
+- **Chrome 130+ ClientHello Calibration**:
+  - Hybrid `X25519MLKEM768` (`0x11EC`, 1184B structurally valid FIPS 203 ML-KEM-768 `ek` with all 768 12-bit coefficients strictly `< 3329` + 32B X25519 = 1216B) alongside `X25519` (`0x001D`).
+  - Per-connection Fisher-Yates permutation of non-fixed extensions while keeping leading/trailing GREASE and final `padding (0x0015)` conventions.
+  - Modern extensions included: `status_request (0x0005)`, `signed_certificate_timestamp (0x0012)`, `compress_certificate (0x001B)`, `padding (0x0015)`.
+- **Cancel-Safe Split Duplex**: `StealthStream::into_split(self) -> (StealthReader, StealthWriter)` backed by `tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf}` (zero `Mutex`, cancel-safe concurrent read/write).
+- For the first `N` outbound packets (`PaddingScheme`), payloads are split into randomized chunks and padded with `Padding` frames to defeat TLS-in-TLS handshake length fingerprinting.
 
 ## 5. Rendezvous Server Protocol (over `StealthTLS`)
 

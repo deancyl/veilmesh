@@ -56,9 +56,13 @@ impl RendezvousState {
         g.online_peers.insert(node_id, peer_tx);
     }
 
-    pub async fn unregister_peer(&self, node_id: &str) {
+    pub async fn unregister_peer(&self, node_id: &str, peer_tx: &mpsc::Sender<ServerMessage>) {
         let mut g = self.inner.write().await;
-        g.online_peers.remove(node_id);
+        if let Some(existing) = g.online_peers.get(node_id) {
+            if existing.same_channel(peer_tx) {
+                g.online_peers.remove(node_id);
+            }
+        }
     }
 
     pub async fn query_peer(&self, target_node_id: &str) -> Option<String> {

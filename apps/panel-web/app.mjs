@@ -1,19 +1,27 @@
 import {
+  addSplitRule,
+  addSubnetRoute,
   buildPolicyDocument,
   bumpEpoch,
   canonicalPolicyJson,
   canonicalizePolicyDocument,
   decryptPolicySnapshot,
+  encodeInviteUri,
   encryptPolicySnapshot,
   generateRootKeyPair,
   importRootKeyPairFromPkcs8,
   isEd25519Supported,
+  parseInviteUri,
+  removeSplitRule,
+  removeSubnetRoute,
   revokeNode,
   authorizeNode,
   setDefaultExit,
   setDnsPolicy,
   setPerNodeExit,
+  signInvite,
   signPolicyDocument,
+  verifyInvite,
 } from "./crypto.mjs";
 
 const ROLE_LABELS = {
@@ -31,6 +39,20 @@ const EXIT_MODE_LABELS = {
 const MODE_LABELS = {
   mesh_internal: "内网直连模式",
   zero_knowledge_public: "零知识公网模式",
+};
+
+const MATCH_TYPE_LABELS = {
+  exact_domain: "精确域名",
+  domain_suffix: "域名后缀",
+  keyword: "关键词",
+  cidr: "CIDR 网段",
+};
+
+const SPLIT_ACTION_LABELS = {
+  direct: { text: "直连", variant: "ok" },
+  openwrt_exit: { text: "OpenWrt 出口", variant: "info" },
+  stealth_outbound: { text: "Stealth 出站", variant: "warn" },
+  block: { text: "阻断", variant: "danger" },
 };
 
 function createDemoState() {
@@ -80,6 +102,27 @@ function createDemoState() {
       upstream_dns: "100.64.0.1:53",
       follow_exit_dns: true,
     },
+    subnet_routes: [
+      {
+        cidr: "192.168.10.0/24",
+        via_node_id: openwrtId,
+        comment: "家庭局域网（演示）",
+      },
+    ],
+    split_rules: [
+      {
+        match_type: "domain_suffix",
+        pattern: "local.lan",
+        action: "direct",
+        priority: 10,
+      },
+      {
+        match_type: "domain_suffix",
+        pattern: "example.org",
+        action: "openwrt_exit",
+        priority: 100,
+      },
+    ],
   });
 
   const peerMeta = {
@@ -92,12 +135,78 @@ function createDemoState() {
   return { policy, peerMeta };
 }
 
+function createDemoDoctorReport() {
+  return {
+    platform: "openwrt-demo",
+    dry_run: true,
+    openclash_installed: true,
+    openclash_mode: "Fake-IP",
+    openclash_routing_mark: "0x162",
+    so_mark: "0x162",
+    tun_name: "vm0",
+    checks: [
+      {
+        name: "fw4_nft",
+        status: "ok",
+        detail: "检测到 nftables fw4（演示示例）",
+        remediation: null,
+      },
+      {
+        name: "openclash",
+        status: "ok",
+        detail: "检测到 OpenClash（Fake-IP 模式，演示示例）",
+        remediation: null,
+      },
+      {
+        name: "openclash_routing_mark",
+        status: "ok",
+        detail: "so_mark (0x162) 与 OpenClash routing_mark 一致",
+        remediation: null,
+      },
+      {
+        name: "firewall_zone_lan",
+        status: "warn",
+        detail: "未检测到 vm0 加入 lan 区域（演示示例）",
+        remediation: "将 vm0 加入 OpenWrt firewall lan 区域或放行 forward",
+      },
+      {
+        name: "rp_filter",
+        status: "ok",
+        detail: "rp_filter=0/2 兼容非对称路由",
+        remediation: null,
+      },
+      {
+        name: "ip_forward",
+        status: "ok",
+        detail: "net.ipv4.ip_forward=1",
+        remediation: null,
+      },
+      {
+        name: "dnsmasq_localservice",
+        status: "warn",
+        detail: "localservice=1 可能拒绝来自 100.64.0.0/10 的 DNS 查询",
+        remediation: "在 /etc/config/dhcp 中设置 option localservice '0'",
+      },
+    ],
+  };
+}
+
+const DOCTOR_STATUS_LABELS = {
+  ok: { text: "通过", variant: "ok" },
+  warn: { text: "警告", variant: "warn" },
+  fail: { text: "失败", variant: "danger" },
+  skipped: { text: "跳过", variant: "neutral" },
+};
+
 const state = {
   connected: false,
   mode: "mesh_internal", // "mesh_internal" | "zero_knowledge_public"
   policy: null,
   signedPolicy: null,
   peerMeta: {},
+  doctorReport: null,
+  doctorIsDemo: true,
+  routesSource: "policy", // "live" | "policy" | "demo"
   rootKeyPair: null, // Strictly in-memory only
   ed25519Ok: null,
   autoScroll: true,
@@ -269,6 +378,14 @@ async function loadFromDaemon() {
     state.policy = policy;
     state.signedPolicy = policyResp?.signature ? policyResp : null;
     state.peerMeta = normalizePeerMetaFromStatus(status);
+    state.routesSource = "policy";
+    const liveDoctor = status?.openwrt_doctor ?? status?.doctor ?? null;
+    if (liveDoctor && Array.isArray(liveDoctor.checks)) {
+      state.doctorReport = liveDoctor;
+      state.doctorIsDemo = false;
+    } else {
+      await refreshDoctorReport({ silent: true });
+    }
     if (health?.mode === "zero_knowledge_public" || health?.mode === "mesh_internal") {
       state.mode = health.mode;
     }
@@ -280,11 +397,73 @@ async function loadFromDaemon() {
     state.policy = demoFallback.policy;
     state.signedPolicy = null;
     state.peerMeta = demoFallback.peerMeta;
+    state.routesSource = "demo";
+    state.doctorReport = createDemoDoctorReport();
+    state.doctorIsDemo = true;
     const reason = err instanceof Error ? err.message : String(err);
     showBanner(`未检测到本地 VeilMesh node-daemon，已切换至只读/本地模拟演示数据。原因：${reason}`, true);
     appendLog("warn", `后端 API 不可用，已回退演示模式：${reason}`);
   }
   renderAll();
+}
+
+async function refreshDoctorReport({ silent = false } = {}) {
+  try {
+    const report = await fetchJson("/api/doctor");
+    if (report && Array.isArray(report.checks)) {
+      state.doctorReport = report;
+      state.doctorIsDemo = Boolean(report.dry_run && report.platform === "openwrt-demo");
+      if (!silent) {
+        appendLog("ok", `已从 GET /api/doctor 刷新自检报告（检查项=${report.checks.length}，dry_run=${Boolean(report.dry_run)}）`);
+      }
+      renderDoctorReport();
+      return;
+    }
+    throw new Error("/api/doctor 返回缺少 checks 数组");
+  } catch (err) {
+    state.doctorReport = createDemoDoctorReport();
+    state.doctorIsDemo = true;
+    if (!silent) {
+      appendLog("warn", `GET /api/doctor 不可用，已回退演示示例：${err.message}`);
+    }
+    renderDoctorReport();
+  }
+}
+
+async function syncRoutesFromDaemon() {
+  if (!state.policy) return;
+  try {
+    const data = await fetchJson("/api/routes");
+    const next = canonicalizePolicyDocument({
+      ...state.policy,
+      epoch: typeof data?.epoch === "number" ? data.epoch : state.policy.epoch,
+      exit_policy: {
+        default_exit_node:
+          data?.default_exit_node !== undefined ? data.default_exit_node : state.policy.exit_policy.default_exit_node,
+        per_node_exit:
+          data?.per_node_exit && typeof data.per_node_exit === "object"
+            ? data.per_node_exit
+            : state.policy.exit_policy.per_node_exit,
+        exit_mode: data?.exit_mode || state.policy.exit_policy.exit_mode,
+      },
+      dns_policy:
+        data?.dns_policy && typeof data.dns_policy === "object" ? data.dns_policy : state.policy.dns_policy,
+      subnet_routes: Array.isArray(data?.subnet_routes) ? data.subnet_routes : state.policy.subnet_routes,
+      split_rules: Array.isArray(data?.split_rules) ? data.split_rules : state.policy.split_rules,
+    });
+    state.policy = next;
+    state.routesSource = "live";
+    appendLog(
+      "ok",
+      `已从 GET /api/routes 同步路由（subnet_routes=${next.subnet_routes.length}, split_rules=${next.split_rules.length}）`
+    );
+  } catch (err) {
+    state.routesSource = state.connected ? "policy" : "demo";
+    appendLog("warn", `GET /api/routes 不可用，保持当前视图数据：${err.message}`);
+  }
+  renderRoutingSection();
+  renderExitControls();
+  renderCryptoPreview();
 }
 
 async function persistPolicy(nextDoc, reasonLabel) {
@@ -547,17 +726,258 @@ function renderCryptoPreview() {
     : canonicalPolicyJson(state.policy);
 }
 
+function showInviteResult(text, variant = "info") {
+  const box = el("inviteResultBox");
+  if (!box) return;
+  if (!text) {
+    box.hidden = true;
+    box.textContent = "";
+    return;
+  }
+  box.hidden = false;
+  box.textContent = text;
+  box.className = variant === "warn" || variant === "error" ? "notice-banner warn" : "notice-banner";
+}
+
+function renderDoctorReport() {
+  const report = state.doctorReport ?? createDemoDoctorReport();
+  const sourceBadge = el("doctorSourceBadge");
+  if (sourceBadge) {
+    sourceBadge.textContent = state.doctorIsDemo ? "演示示例（未连接 OpenWrt 探针）" : "实时探针";
+    sourceBadge.className = state.doctorIsDemo ? "badge badge-warn" : "badge badge-ok";
+  }
+
+  const metaBar = el("doctorMetaBar");
+  if (metaBar) {
+    metaBar.textContent = "";
+    metaBar.appendChild(makeBadge(`平台: ${report.platform || "unknown"}`, "neutral"));
+    metaBar.appendChild(makeBadge(`TUN: ${report.tun_name || "vm0"}`, "neutral"));
+    metaBar.appendChild(makeBadge(`so_mark: ${report.so_mark || "—"}`, "info"));
+    metaBar.appendChild(
+      makeBadge(
+        `OpenClash: ${report.openclash_installed ? report.openclash_mode || "已安装" : "未安装"}`,
+        report.openclash_installed ? "info" : "neutral"
+      )
+    );
+    if (report.openclash_routing_mark) {
+      metaBar.appendChild(makeBadge(`routing_mark: ${report.openclash_routing_mark}`, "neutral"));
+    }
+  }
+
+  const tbody = el("doctorChecksBody");
+  if (!tbody) return;
+  tbody.textContent = "";
+
+  const checks = Array.isArray(report.checks) ? report.checks : [];
+  for (const check of checks) {
+    const tr = document.createElement("tr");
+
+    const tdName = document.createElement("td");
+    tdName.className = "mono";
+    tdName.textContent = check.name;
+    tr.appendChild(tdName);
+
+    const tdStatus = document.createElement("td");
+    const st = DOCTOR_STATUS_LABELS[check.status] || { text: String(check.status || "未知"), variant: "neutral" };
+    tdStatus.appendChild(makeBadge(st.text, st.variant));
+    tr.appendChild(tdStatus);
+
+    const tdDetail = document.createElement("td");
+    const detailDiv = document.createElement("div");
+    detailDiv.textContent = check.detail || "—";
+    tdDetail.appendChild(detailDiv);
+    if (check.remediation) {
+      const remDiv = document.createElement("div");
+      remDiv.className = "node-sub";
+      remDiv.textContent = `建议：${check.remediation}`;
+      tdDetail.appendChild(remDiv);
+    }
+    tr.appendChild(tdDetail);
+
+    tbody.appendChild(tr);
+  }
+}
+
+function renderRoutingSection() {
+  const policy = state.policy;
+  if (!policy) return;
+
+  const routesBadge = el("routesSourceBadge");
+  if (routesBadge) {
+    if (state.routesSource === "live") {
+      routesBadge.textContent = "实时 /api/routes";
+      routesBadge.className = "badge badge-ok";
+    } else if (state.routesSource === "demo") {
+      routesBadge.textContent = "演示数据";
+      routesBadge.className = "badge badge-warn";
+    } else {
+      routesBadge.textContent = "随策略同步";
+      routesBadge.className = "badge badge-info";
+    }
+  }
+
+  // Populate next-hop node selector
+  const viaSel = el("selectSubnetVia");
+  if (viaSel) {
+    const prevVal = viaSel.value;
+    viaSel.textContent = "";
+    const revokedSet = new Set(policy.revoked_nodes);
+    for (const node of policy.nodes) {
+      if (revokedSet.has(node.node_id)) continue;
+      const opt = document.createElement("option");
+      opt.value = node.node_id;
+      opt.textContent = node.name;
+      viaSel.appendChild(opt);
+    }
+    if (prevVal && Array.from(viaSel.options).some((o) => o.value === prevVal)) {
+      viaSel.value = prevVal;
+    }
+  }
+
+  // Render subnet_routes
+  const subnetRoutes = Array.isArray(policy.subnet_routes) ? policy.subnet_routes : [];
+  el("subnetCountBadge").textContent = `${subnetRoutes.length} 条`;
+  const subnetBody = el("subnetRoutesBody");
+  subnetBody.textContent = "";
+  if (subnetRoutes.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 4;
+    td.className = "node-sub";
+    td.textContent = "暂无子网路由，可在上方添加 CIDR 与下一跳节点。";
+    tr.appendChild(td);
+    subnetBody.appendChild(tr);
+  } else {
+    for (const rule of subnetRoutes) {
+      const tr = document.createElement("tr");
+      const tdCidr = document.createElement("td");
+      tdCidr.className = "mono";
+      tdCidr.textContent = rule.cidr;
+      const tdVia = document.createElement("td");
+      tdVia.textContent = getNodeName(rule.via_node_id);
+      tdVia.title = rule.via_node_id;
+      const tdComment = document.createElement("td");
+      tdComment.textContent = rule.comment || "—";
+      const tdAct = document.createElement("td");
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-danger btn-sm";
+      btnDel.textContent = "删除";
+      btnDel.addEventListener("click", () => {
+        const next = removeSubnetRoute(state.policy, rule.cidr);
+        persistPolicy(next, `删除子网路由 ${rule.cidr}`);
+      });
+      tdAct.appendChild(btnDel);
+      tr.appendChild(tdCidr);
+      tr.appendChild(tdVia);
+      tr.appendChild(tdComment);
+      tr.appendChild(tdAct);
+      subnetBody.appendChild(tr);
+    }
+  }
+
+  // Render split_rules
+  const splitRules = Array.isArray(policy.split_rules) ? policy.split_rules : [];
+  el("splitCountBadge").textContent = `${splitRules.length} 条`;
+  const splitBody = el("splitRulesBody");
+  splitBody.textContent = "";
+  if (splitRules.length === 0) {
+    const tr = document.createElement("tr");
+    const td = document.createElement("td");
+    td.colSpan = 5;
+    td.className = "node-sub";
+    td.textContent = "暂无分流规则，可在上方添加域名/关键词/CIDR 规则。";
+    tr.appendChild(td);
+    splitBody.appendChild(tr);
+  } else {
+    splitRules.forEach((rule, idx) => {
+      const tr = document.createElement("tr");
+      const tdPri = document.createElement("td");
+      tdPri.className = "mono";
+      tdPri.textContent = String(rule.priority);
+      const tdType = document.createElement("td");
+      tdType.textContent = MATCH_TYPE_LABELS[rule.match_type] || rule.match_type;
+      const tdPat = document.createElement("td");
+      tdPat.className = "mono";
+      tdPat.textContent = rule.pattern;
+      const tdAction = document.createElement("td");
+      const actInfo = SPLIT_ACTION_LABELS[rule.action] || { text: rule.action, variant: "neutral" };
+      tdAction.appendChild(makeBadge(actInfo.text, actInfo.variant));
+      const tdAct = document.createElement("td");
+      const btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "btn btn-danger btn-sm";
+      btnDel.textContent = "删除";
+      btnDel.addEventListener("click", () => {
+        const next = removeSplitRule(state.policy, idx);
+        persistPolicy(next, `删除分流规则 ${rule.match_type}:${rule.pattern}`);
+      });
+      tdAct.appendChild(btnDel);
+      tr.appendChild(tdPri);
+      tr.appendChild(tdType);
+      tr.appendChild(tdPat);
+      tr.appendChild(tdAction);
+      tr.appendChild(tdAct);
+      splitBody.appendChild(tr);
+    });
+  }
+}
+
 function renderAll() {
   renderOverview();
   renderNodesTable();
+  renderRoutingSection();
   renderExitControls();
   renderCryptoPreview();
+  renderDoctorReport();
 }
 
 function wireEvents() {
   el("btnRefresh").addEventListener("click", () => {
     appendLog("info", "手动刷新后端状态与策略…");
     loadFromDaemon();
+  });
+
+  el("btnSyncRoutes")?.addEventListener("click", () => {
+    appendLog("info", "同步 GET /api/routes 路由表与分流规则…");
+    syncRoutesFromDaemon();
+  });
+
+  el("btnRefreshDoctor")?.addEventListener("click", () => {
+    appendLog("info", "刷新 GET /api/doctor 自检报告…");
+    refreshDoctorReport();
+  });
+
+  el("btnAddSubnetRoute")?.addEventListener("click", () => {
+    if (!state.policy) return;
+    const cidr = el("inputSubnetCidr").value.trim();
+    const viaNodeId = el("selectSubnetVia").value;
+    const comment = el("inputSubnetComment").value.trim() || null;
+    try {
+      const next = addSubnetRoute(state.policy, { cidr, via_node_id: viaNodeId, comment });
+      el("inputSubnetCidr").value = "";
+      el("inputSubnetComment").value = "";
+      persistPolicy(next, `添加子网路由 ${cidr} -> ${getNodeName(viaNodeId)}`);
+    } catch (err) {
+      appendLog("error", `添加子网路由失败：${err.message}`);
+      showBanner(`添加子网路由失败：${err.message}`, true);
+    }
+  });
+
+  el("btnAddSplitRule")?.addEventListener("click", () => {
+    if (!state.policy) return;
+    const match_type = el("selectSplitMatchType").value;
+    const pattern = el("inputSplitPattern").value.trim();
+    const action = el("selectSplitAction").value;
+    const priority = Number(el("inputSplitPriority").value);
+    try {
+      const next = addSplitRule(state.policy, { match_type, pattern, action, priority });
+      el("inputSplitPattern").value = "";
+      persistPolicy(next, `添加分流规则 ${match_type}:${pattern} -> ${action}`);
+    } catch (err) {
+      appendLog("error", `添加分流规则失败：${err.message}`);
+      showBanner(`添加分流规则失败：${err.message}`, true);
+    }
   });
 
   el("btnToggleMode").addEventListener("click", () => {
@@ -700,6 +1120,92 @@ function wireEvents() {
       renderAll();
     } catch (err) {
       appendLog("error", `快照解密失败：${err.message}`);
+    }
+  });
+
+  // 30-second Join Invite URI controls
+  el("btnGenerateInvite").addEventListener("click", async () => {
+    const badge = el("inviteStatusBadge");
+    if (!state.rootKeyPair) {
+      const msg = "请先在「模式切换与零知识控制」中生成或导入内存 Ed25519 Root 密钥";
+      badge.textContent = "缺少 Root 密钥";
+      badge.className = "badge badge-warn";
+      showInviteResult(msg, "warn");
+      appendLog("warn", msg);
+      return;
+    }
+    const rdv = el("inputInviteRdv").value.trim();
+    const netName = el("inputInviteName").value.trim() || null;
+    const sidInput = el("inputInviteShortId").value.trim() || null;
+    const ttl = Number(el("selectInviteExpiry").value);
+    const expiry_sec = ttl === 0 ? 0 : Math.floor(Date.now() / 1000) + ttl;
+    try {
+      const invite = await signInvite(state.rootKeyPair, {
+        rendezvous_addr: rdv,
+        short_id: sidInput,
+        expiry_sec,
+        network_name: netName,
+      });
+      const uri = encodeInviteUri(invite);
+      el("txtInviteUri").value = uri;
+      el("inputInviteShortId").value = invite.short_id;
+      badge.textContent = "已签名生成";
+      badge.className = "badge badge-ok";
+      const expText = expiry_sec === 0 ? "永不过期" : new Date(expiry_sec * 1000).toLocaleString("zh-CN");
+      showInviteResult(
+        `已生成邀请链接：net=${shortHex(invite.network_id, 8, 6)} · rdv=${invite.rendezvous_addr} · sid=${invite.short_id} · 有效期=${expText}`,
+        "info"
+      );
+      appendLog("ok", `已生成 veilmesh://join 邀请链接（sid=${invite.short_id}，私钥仅保留内存）`);
+    } catch (err) {
+      badge.textContent = "生成失败";
+      badge.className = "badge badge-danger";
+      showInviteResult(`生成失败：${err.message}`, "error");
+      appendLog("error", `生成邀请链接失败：${err.message}`);
+    }
+  });
+
+  el("btnCopyInvite").addEventListener("click", async () => {
+    const uri = el("txtInviteUri").value.trim();
+    if (!uri) {
+      showInviteResult("暂无可复制的邀请链接", "warn");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(uri);
+      appendLog("ok", "已复制 veilmesh://join 邀请链接到剪贴板");
+    } catch (err) {
+      showInviteResult(`复制失败：${err.message}`, "error");
+      appendLog("error", `复制邀请链接失败：${err.message}`);
+    }
+  });
+
+  el("btnVerifyInvite").addEventListener("click", async () => {
+    const badge = el("inviteStatusBadge");
+    const raw = el("txtInviteUri").value.trim();
+    if (!raw) {
+      badge.textContent = "内容为空";
+      badge.className = "badge badge-warn";
+      showInviteResult("请先生成或粘贴 veilmesh://join?... 邀请链接", "warn");
+      return;
+    }
+    try {
+      const parsed = parseInviteUri(raw);
+      await verifyInvite(parsed);
+      badge.textContent = "验签通过";
+      badge.className = "badge badge-ok";
+      const expText =
+        parsed.expiry_sec === 0 ? "永不过期" : new Date(parsed.expiry_sec * 1000).toLocaleString("zh-CN");
+      showInviteResult(
+        `验证通过：net=${shortHex(parsed.network_id, 8, 6)} · name=${parsed.network_name || "（未命名）"} · rdv=${parsed.rendezvous_addr} · sid=${parsed.short_id} · 有效期=${expText}`,
+        "info"
+      );
+      appendLog("ok", `邀请链接解析与 Ed25519 验签通过（sid=${parsed.short_id}）`);
+    } catch (err) {
+      badge.textContent = "验证失败";
+      badge.className = "badge badge-danger";
+      showInviteResult(`验证失败：${err.message}`, "error");
+      appendLog("error", `邀请链接验证失败：${err.message}`);
     }
   });
 

@@ -2,11 +2,14 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use core_nat::{
-    classify_candidates, classify_nat, decode_stun_message, encode_binding_request,
-    encode_binding_response, has_global_ipv6, infer_port_stride, is_global_ipv6,
-    plan_strategies, predict_next_ports, prefer_ipv6_direct, probe_dual_port_reflector,
-    CandidateKind, DualPortReflector, NatProbeObservations, NatType, PunchCapabilities,
-    PunchState, PunchStateMachine, PunchStrategy, STUN_MAGIC_COOKIE,
+    classify_candidates, classify_nat, decode_punch_probe, decode_stun_message,
+    encode_binding_request, encode_binding_response, encode_punch_probe, execute_punch_plan,
+    execute_sym_predict_spray, execute_udp_cone_punch, has_global_ipv6, infer_port_stride,
+    is_global_ipv6, plan_strategies, predict_next_ports, prefer_ipv6_direct,
+    probe_direct_upgrade, probe_dual_port_reflector, CandidateKind, DualPortReflector,
+    NatProbeObservations, NatType, PunchCapabilities, PunchOutcome, PunchPlanContext, PunchState,
+    PunchStateMachine, PunchStrategy, UpgradeToDirectConfig, PROBE_KIND_ACK, PROBE_KIND_SYN,
+    STUN_MAGIC_COOKIE,
 };
 
 #[test]
@@ -285,4 +288,128 @@ async fn dual_port_udp_reflector_loopback() {
     for h in handles {
         let _ = h.await;
     }
+}
+
+#[tokio::test]
+async fn udp_bidirectional_simultaneous_punch_loopback() {
+    let sock_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+    let token = [0xA5u8; 16];
+
+    let task_a = tokio::spawn(async move {
+        execute_udp_cone_punch(&sock_a, &[addr_b], token, 5, Duration::from_millis(80)).await
+    });
+    let task_b = tokio::spawn(async move {
+        execute_udp_cone_punch(&sock_b, &[addr_a], token, 5, Duration::from_millis(80)).await
+    });
+
+    let res_a = task_a.await.unwrap().expect("peer A punch should succeed");
+    let res_b = task_b.await.unwrap().expect("peer B punch should succeed");
+    assert_eq!(res_a, addr_b);
+    assert_eq!(res_b, addr_a);
+}
+
+#[tokio::test]
+async fn sym_predict_spray_hits_listener() {
+    let listener = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let base_ip = target_addr.ip();
+    let target_port = target_addr.port();
+    let token = [0x5Au8; 16];
+
+    // Pick a last_port such that predict_next_ports with stride=2 includes target_port.
+    let last_port = target_port.saturating_sub(10);
+    let predicted = predict_next_ports(last_port, 2, 16);
+    assert!(predicted.contains(&target_port));
+
+    let responder = tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        loop {
+            let Ok((n, peer)) = listener.recv_from(&mut buf).await else {
+                break;
+            };
+            if let Some((PROBE_KIND_SYN, tok)) = decode_punch_probe(&buf[..n]) {
+                if tok == token {
+                    let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+                    let _ = listener.send_to(&ack, peer).await;
+                    break;
+                }
+            }
+        }
+    });
+
+    let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let hit = execute_sym_predict_spray(&sender, base_ip, &predicted, token)
+        .await
+        .expect("predicted spray should hit listener");
+    assert_eq!(hit, target_addr);
+    let _ = responder.await;
+}
+
+#[tokio::test]
+async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
+    // 1. Escalation: UdpCone fails on closed port -> UdpSymPredict succeeds? Or relay required.
+    let caps = PunchCapabilities {
+        local_nat: NatType::PortRestricted,
+        remote_nat: NatType::PortRestricted,
+        has_ipv6_pair: false,
+        tcp_sim_open_supported: false,
+        has_domestic_relay: true,
+    };
+    let mut fsm = PunchStateMachine::new(caps, 1);
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let ctx = PunchPlanContext {
+        remote_udp_candidates: vec![],
+        probe_token: [0x11u8; 16],
+        cone_rounds: 1,
+        cone_interval: Duration::from_millis(20),
+        ..PunchPlanContext::default()
+    };
+    let outcome = execute_punch_plan(&mut fsm, &sock, &ctx).await;
+    assert!(matches!(outcome, PunchOutcome::RelayRequired { .. }));
+    assert_eq!(fsm.state(), &PunchState::FallbackRelay);
+
+    // 2. Background relay-to-direct upgrade succeeds once peer begins responding.
+    let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer.local_addr().unwrap();
+    let token = [0x33u8; 16];
+
+    let peer_task = tokio::spawn(async move {
+        let mut buf = [0u8; 128];
+        loop {
+            let Ok((n, from)) = peer.recv_from(&mut buf).await else {
+                break;
+            };
+            if let Some((PROBE_KIND_SYN, tok)) = decode_punch_probe(&buf[..n]) {
+                if tok == token {
+                    let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+                    let _ = peer.send_to(&ack, from).await;
+                }
+            }
+        }
+    });
+
+    let upgrader_sock = std::sync::Arc::new(
+        tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+    );
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let upgraded = probe_direct_upgrade(
+        upgrader_sock,
+        vec![peer_addr],
+        token,
+        UpgradeToDirectConfig {
+            interval: Duration::from_millis(15),
+            jitter: Duration::ZERO,
+            max_attempts: Some(3),
+            probe_rounds: 3,
+            probe_interval: Duration::from_millis(100),
+        },
+        rx,
+    )
+    .await;
+    let _ = tx.send(true);
+    peer_task.abort();
+    assert_eq!(upgraded, Some(peer_addr));
 }

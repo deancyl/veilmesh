@@ -1,12 +1,29 @@
 use rand::rngs::OsRng;
-use rand::Rng;
+use rand::seq::SliceRandom;
+use rand::{Rng, RngCore};
 
 use crate::StealthTlsError;
 
+pub const TLS_CONTENT_CCS: u8 = 0x14;
 pub const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 pub const TLS_CONTENT_APPDATA: u8 = 0x17;
 pub const TLS_LEGACY_VERSION: [u8; 2] = [0x03, 0x03];
 pub const TLS_RECORD_HEADER_VERSION: [u8; 2] = [0x03, 0x01];
+/// RFC 8446 §5.1 maximum TLSInnerPlaintext length (2^14 bytes).
+pub const MAX_TLS_PLAINTEXT_LEN: usize = 16384;
+/// RFC 8446 §5.2 maximum TLSCiphertext length (2^14 + 256 bytes).
+pub const MAX_TLS_CIPHERTEXT_LEN: usize = MAX_TLS_PLAINTEXT_LEN + 256;
+/// Standard TLS 1.3 middlebox-compatibility ChangeCipherSpec record.
+pub const TLS_CHANGE_CIPHER_SPEC_RECORD: [u8; 6] = [0x14, 0x03, 0x03, 0x00, 0x01, 0x01];
+
+pub const GROUP_X25519: u16 = 0x001D;
+pub const GROUP_X25519_MLKEM768: u16 = 0x11EC;
+pub const MLKEM768_Q: u16 = 3329;
+/// FIPS 203 ML-KEM-768 encapsulation key encoded polynomial vector bytes (`3 * 384`).
+pub const MLKEM768_POLY_BYTES: usize = 1152;
+/// FIPS 203 ML-KEM-768 encapsulation key total length (`1152 + 32` byte `rho` seed).
+pub const MLKEM768_EK_LEN: usize = MLKEM768_POLY_BYTES + 32;
+
 const HS_CLIENT_HELLO: u8 = 0x01;
 const HS_SERVER_HELLO: u8 = 0x02;
 
@@ -25,6 +42,26 @@ fn push_ext(out: &mut Vec<u8>, ext_type: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
+/// Generate a structurally valid FIPS 203 ML-KEM-768 encapsulation key (`1184` bytes).
+///
+/// The first `1152` bytes encode `3 * 256 = 768` 12-bit polynomial coefficients
+/// via FIPS 203 `ByteEncode_12`, every single one strictly `< 3329`, followed by
+/// a 32-byte random matrix seed `rho`.
+pub fn generate_valid_mlkem768_ek() -> [u8; MLKEM768_EK_LEN] {
+    let mut ek = [0u8; MLKEM768_EK_LEN];
+    let mut i = 0;
+    while i < MLKEM768_POLY_BYTES {
+        let c0 = OsRng.gen_range(0..MLKEM768_Q);
+        let c1 = OsRng.gen_range(0..MLKEM768_Q);
+        ek[i] = (c0 & 0xFF) as u8;
+        ek[i + 1] = (((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)) as u8;
+        ek[i + 2] = ((c1 >> 4) & 0xFF) as u8;
+        i += 3;
+    }
+    OsRng.fill_bytes(&mut ek[MLKEM768_POLY_BYTES..MLKEM768_EK_LEN]);
+    ek
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedClientHello {
     pub client_random: [u8; 32],
@@ -41,8 +78,11 @@ pub struct ParsedServerHello {
     pub key_share_x25519: [u8; 32],
 }
 
-/// Build a Chrome 130+-style TLS 1.3 `ClientHello` record embedding the
-/// REALITY-style 32-byte authenticated `session_id` and ephemeral X25519 `key_share`.
+/// Build a Chrome 130+-style TLS 1.3 `ClientHello` record embedding:
+/// - the REALITY-style 32-byte authenticated `session_id`
+/// - hybrid `X25519MLKEM768` (`0x11EC`) + `X25519` (`0x001D`) key shares
+/// - permuted modern Chrome extensions (`status_request`, `signed_certificate_timestamp`,
+///   `compress_certificate`, `padding`) flanked by GREASE extensions.
 pub fn build_chrome_client_hello(
     server_name: &str,
     client_random: &[u8; 32],
@@ -58,9 +98,7 @@ pub fn build_chrome_client_hello(
         grease_ext2 ^= 0x1010;
     }
 
-    let mut exts = Vec::with_capacity(512);
-    // Leading GREASE extension.
-    push_ext(&mut exts, grease_ext1, &[]);
+    let mut permuted: Vec<(u16, Vec<u8>)> = Vec::with_capacity(14);
 
     // server_name (0x0000)
     let name_bytes = server_name.as_bytes();
@@ -69,31 +107,37 @@ pub fn build_chrome_client_hello(
     sni_body.push(0x00); // host_name
     sni_body.extend_from_slice(&(name_bytes.len() as u16).to_be_bytes());
     sni_body.extend_from_slice(name_bytes);
-    push_ext(&mut exts, 0x0000, &sni_body);
+    permuted.push((0x0000, sni_body));
 
     // extended_master_secret (0x0017)
-    push_ext(&mut exts, 0x0017, &[]);
+    permuted.push((0x0017, Vec::new()));
     // renegotiation_info (0xff01)
-    push_ext(&mut exts, 0xFF01, &[0x00]);
+    permuted.push((0xFF01, vec![0x00]));
 
-    // supported_groups (0x000a): GREASE, X25519, secp256r1, secp384r1
-    let mut groups = Vec::with_capacity(10);
-    groups.extend_from_slice(&8u16.to_be_bytes());
+    // supported_groups (0x000a): GREASE, X25519MLKEM768, X25519, secp256r1, secp384r1
+    let mut groups = Vec::with_capacity(12);
+    groups.extend_from_slice(&10u16.to_be_bytes());
     groups.extend_from_slice(&grease_group.to_be_bytes());
-    groups.extend_from_slice(&0x001Du16.to_be_bytes()); // x25519
+    groups.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+    groups.extend_from_slice(&GROUP_X25519.to_be_bytes());
     groups.extend_from_slice(&0x0017u16.to_be_bytes()); // secp256r1
     groups.extend_from_slice(&0x0018u16.to_be_bytes()); // secp384r1
-    push_ext(&mut exts, 0x000A, &groups);
+    permuted.push((0x000A, groups));
 
     // ec_point_formats (0x000b)
-    push_ext(&mut exts, 0x000B, &[0x01, 0x00]);
+    permuted.push((0x000B, vec![0x01, 0x00]));
 
     // ALPN (0x0010): h2, http/1.1
-    let alpn: &[u8] = &[
-        0x00, 0x0C, // list len 12
-        0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-    ];
-    push_ext(&mut exts, 0x0010, alpn);
+    permuted.push((
+        0x0010,
+        vec![
+            0x00, 0x0C, // list len 12
+            0x02, b'h', b'2', 0x08, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+        ],
+    ));
+
+    // status_request (0x0005): OCSP
+    permuted.push((0x0005, vec![0x01, 0x00, 0x00, 0x00, 0x00]));
 
     // signature_algorithms (0x000d)
     let sig_algs: &[u16] = &[
@@ -104,10 +148,16 @@ pub fn build_chrome_client_hello(
     for alg in sig_algs {
         sig_body.extend_from_slice(&alg.to_be_bytes());
     }
-    push_ext(&mut exts, 0x000D, &sig_body);
+    permuted.push((0x000D, sig_body));
+
+    // signed_certificate_timestamp (0x0012)
+    permuted.push((0x0012, Vec::new()));
+
+    // compress_certificate (0x001b): brotli (0x0002)
+    permuted.push((0x001B, vec![0x02, 0x00, 0x02]));
 
     // psk_key_exchange_modes (0x002d): psk_dhe_ke
-    push_ext(&mut exts, 0x002D, &[0x01, 0x01]);
+    permuted.push((0x002D, vec![0x01, 0x01]));
 
     // supported_versions (0x002b): GREASE, TLS 1.3, TLS 1.2
     let mut sv = Vec::with_capacity(7);
@@ -115,18 +165,43 @@ pub fn build_chrome_client_hello(
     sv.extend_from_slice(&grease_version.to_be_bytes());
     sv.extend_from_slice(&0x0304u16.to_be_bytes());
     sv.extend_from_slice(&0x0303u16.to_be_bytes());
-    push_ext(&mut exts, 0x002B, &sv);
+    permuted.push((0x002B, sv));
 
-    // key_share (0x0033): X25519
-    let mut ks = Vec::with_capacity(2 + 4 + 32);
-    ks.extend_from_slice(&36u16.to_be_bytes());
-    ks.extend_from_slice(&0x001Du16.to_be_bytes()); // X25519
+    // key_share (0x0033): hybrid X25519MLKEM768 (0x11EC, 1216B) + X25519 (0x001D, 32B)
+    let mlkem_ek = generate_valid_mlkem768_ek();
+    let hybrid_len = MLKEM768_EK_LEN + 32; // 1216
+    let ks_entries_len = (4 + hybrid_len) + (4 + 32);
+    let mut ks = Vec::with_capacity(2 + ks_entries_len);
+    ks.extend_from_slice(&(ks_entries_len as u16).to_be_bytes());
+    ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+    ks.extend_from_slice(&(hybrid_len as u16).to_be_bytes());
+    ks.extend_from_slice(&mlkem_ek);
+    ks.extend_from_slice(client_x25519_pub);
+    ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
     ks.extend_from_slice(&32u16.to_be_bytes());
     ks.extend_from_slice(client_x25519_pub);
-    push_ext(&mut exts, 0x0033, &ks);
+    permuted.push((0x0033, ks));
 
+    // Randomize non-fixed extension order per connection (Chrome 110+ behavior).
+    permuted.shuffle(&mut OsRng);
+
+    let mut exts = Vec::with_capacity(1800);
+    // Leading GREASE extension.
+    push_ext(&mut exts, grease_ext1, &[]);
+    for (ext_type, ext_body) in permuted {
+        push_ext(&mut exts, ext_type, &ext_body);
+    }
     // Trailing GREASE extension.
     push_ext(&mut exts, grease_ext2, &[0x00]);
+    // padding (0x0015) at the tail to match Chrome-sized ClientHello.
+    let target_ext_len = 1720usize;
+    let pad_len = if exts.len() + 4 < target_ext_len {
+        target_ext_len - (exts.len() + 4)
+    } else {
+        OsRng.gen_range(16..=64)
+    };
+    let pad_body = vec![0u8; pad_len];
+    push_ext(&mut exts, 0x0015, &pad_body);
 
     // Build ClientHello body.
     let ciphers: &[u16] = &[
@@ -374,4 +449,101 @@ pub fn parse_server_hello(buf: &[u8]) -> Result<ParsedServerHello, StealthTlsErr
         session_id,
         key_share_x25519,
     })
+}
+
+/// Extract ordered TLS extension type IDs from a `ClientHello` record.
+pub fn extract_client_hello_ext_types(buf: &[u8]) -> Result<Vec<u16>, StealthTlsError> {
+    let exts = slice_client_hello_extensions(buf)?;
+    let mut out = Vec::new();
+    let mut epos = 0;
+    while epos + 4 <= exts.len() {
+        let etype = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
+        let elen = u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]) as usize;
+        epos += 4;
+        if epos + elen > exts.len() {
+            return Err(StealthTlsError::InvalidTlsRecord);
+        }
+        out.push(etype);
+        epos += elen;
+    }
+    Ok(out)
+}
+
+/// Extract the raw `X25519MLKEM768` (`0x11EC`) hybrid key_share bytes (`1216` bytes)
+/// from a `ClientHello` record, if present.
+pub fn extract_key_share_mlkem768(buf: &[u8]) -> Result<Option<Vec<u8>>, StealthTlsError> {
+    let exts = slice_client_hello_extensions(buf)?;
+    let mut epos = 0;
+    while epos + 4 <= exts.len() {
+        let etype = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
+        let elen = u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]) as usize;
+        epos += 4;
+        if epos + elen > exts.len() {
+            return Err(StealthTlsError::InvalidTlsRecord);
+        }
+        let ebody = &exts[epos..epos + elen];
+        epos += elen;
+        if etype == 0x0033 && ebody.len() >= 2 {
+            let list_len = u16::from_be_bytes([ebody[0], ebody[1]]) as usize;
+            let mut kpos = 2;
+            let end = (2 + list_len).min(ebody.len());
+            while kpos + 4 <= end {
+                let group = u16::from_be_bytes([ebody[kpos], ebody[kpos + 1]]);
+                let klen = u16::from_be_bytes([ebody[kpos + 2], ebody[kpos + 3]]) as usize;
+                kpos += 4;
+                if kpos + klen > end {
+                    break;
+                }
+                if group == GROUP_X25519_MLKEM768 {
+                    return Ok(Some(ebody[kpos..kpos + klen].to_vec()));
+                }
+                kpos += klen;
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn slice_client_hello_extensions(buf: &[u8]) -> Result<&[u8], StealthTlsError> {
+    if buf.len() < 5 || buf[0] != TLS_CONTENT_HANDSHAKE || buf[1] != 0x03 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+    if buf.len() < 5 + rec_len || rec_len < 4 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let hs = &buf[5..5 + rec_len];
+    if hs[0] != HS_CLIENT_HELLO {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let hs_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+    if hs.len() < 4 + hs_len {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let body = &hs[4..4 + hs_len];
+    if body.len() < 2 + 32 + 1 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let mut pos = 2 + 32;
+    let sid_len = body[pos] as usize;
+    pos += 1 + sid_len;
+    if body.len() < pos + 2 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let cs_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2 + cs_len;
+    if body.len() < pos + 1 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let comp_len = body[pos] as usize;
+    pos += 1 + comp_len;
+    if body.len() < pos + 2 {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    let ext_total = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+    pos += 2;
+    if body.len() < pos + ext_total {
+        return Err(StealthTlsError::InvalidTlsRecord);
+    }
+    Ok(&body[pos..pos + ext_total])
 }

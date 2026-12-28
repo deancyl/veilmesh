@@ -1,0 +1,18 @@
+{
+	"luci-app-veilmesh": {
+		"description": "Least-privilege access for VeilMesh LuCI application",
+		"read": {
+			"uci": [ "veilmesh" ],
+			"ubus": {
+				"luci.veilmesh": [ "status", "doctor", "routes" ],
+				"service": [ "list" ]
+			}
+		},
+		"write": {
+			"uci": [ "veilmesh" ],
+			"ubus": {
+				"luci.veilmesh": [ "fw4_apply", "fw4_teardown" ]
+			}
+		}
+	}
+}
