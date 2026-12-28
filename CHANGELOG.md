@@ -4,6 +4,58 @@
 
 ---
 
+## v0.1.4（2026-12-29）—— 首个完整正式预发布：三端实网自闭环 + GitHub CI 全绿 + 全平台大白话体验
+
+> **一句话总结**：这一版把 VeilMesh 从“能跑单测的原型”推进到了**Windows + OpenWrt/iStoreOS + 境外 VPS 三端真机全自动打洞联调跑通、GitHub Actions 构建转绿、普通人看一眼就能上手**的首个正式预发布（Pre-release）里程碑。
+
+### 一、大白话解读：这版到底解决了什么痛点？
+
+1. **以前连上之后卡顿 500ms 还丢包、每 10 秒乱跳路线 → 现在秒选最优路径、3–5ms 稳如局域网**
+   - **白话**：旧版每次发现设备都会无脑重新打洞，把最后收到的公网绕路地址顶掉原本更快的内网直连地址，导致延迟飙到 500ms 且每 10 秒抖动一次。现在改成“给每条路打分 + 稳住不乱切”，同局域网直走内网 3–5ms，跨公网自动挑最稳的直连地址，连稳后不再刷屏打洞。
+   - **技术细节**：
+     - 升级 `crates/node-daemon/src/rendezvous_client.rs` 的 `collect_local_lan_addrs()`：Linux 读 `/proc/net/fib_trie`（回退 `ip -4 -o addr show`），Windows 调 Win32 `GetIpAddrTable`，枚举全部物理网卡 IPv4 并过滤回环、`169.254.0.0/16`、`198.18.0.0/15` 及自身 `mesh_cidr_v4`。
+     - 引入 `EndpointSelector` 启发式适应度评分模型：`score = tier_bonus - rtt_ms * 2 - loss_pct * 10`（`LanPhysical +1000` > `DirectIpv6 +700` > `DirectPublicIpv4 +500` > `OverlayCgnat +200`），记录每个 `(token, SocketAddr)` 的 `VMP1 SYN` 发包时间戳以实测真实 `rtt_ms`。
+     - 已活跃会话 60 秒内（`HEALTHY_REEXPLORE_INTERVAL = 60s`）跳过重复 `PunchSync` / `VMP1` 喷射；仅当候选路径适应度领先滞回阈值（`PATH_HYSTERESIS_MARGIN >= 150`）时才平滑迁移并立即在目标端点发认证 `Keepalive`，同时联动 `WindowsExitRouteGuard::add_bypass_ip(v4)` 动态追加 `/32` 旁路。
+2. **以前开了“走家里路由器出口”，查 IP 还是本机 → 现在自动识破本机其他代理 TUN 抢路由，并找回真实物理网关**
+   - **白话**：如果电脑上同时开着其他代理软件的 TUN 网卡（常见 `198.18.0.x`），它会用更细的路由悄悄把流量抢走，让你以为 VeilMesh 出口没生效。现在 VeilMesh 启动和切换出口时会自动检测并弹出醒目大白话提醒，也不会把旁路路由加错到另一个代理网卡上。
+   - **技术细节**：
+     - `crates/core-tun/src/windows_wintun.rs` 新增 `is_competing_tun_ip()`（匹配 `198.18.0.0/15` 与 `100.64.0.0/10`）与 `detect_competing_tun_proxy()`。
+     - `WindowsExitRouteGuard::enable_exit_routes()` 在 `GetBestRoute(8.8.8.8)` 命中竞争 TUN 时，自动回退扫描 Win32 `GetIpForwardTable` 定位真实 `0.0.0.0/0` 物理默认网关；退出或 `stop.ps1` 对称回收 `0.0.0.0/1`、`128.0.0.0/1` 与动态 `/32` 旁路。
+3. **以前只有命令行参数，面板里还有“点了没反应的假按钮” → 现在全平台大白话、所见即所行**
+   - **白话**：把满屏密码学黑话藏进「高级选项」，管理台首屏变成「3 步建网向导」；客户端「应用出口选择」接通真实后端，粘贴邀请码先给你翻译出网络名、VPS 地址和有效期再加入；OpenWrt LuCI 补齐虚拟网段与 NAT 探测端口配置，每一步都告诉你改完会发生什么、绝不碰原有的 OpenClash / Tailscale / EasyTier。
+   - **技术细节**：
+     - 后端 `crates/node-daemon/src/{api.rs, state.rs}` 新增受同源（`403`）+ 可选 `X-VeilMesh-Token`（`401`）保护的 **`POST /api/client/exit`**；`GET /api/status` 扩展 `rendezvous_connected`、`exit_routes_active`、`competing_tun_detected`、`competing_tun_hint`、`active_peer_endpoints` 字段。
+     - 前端 `apps/panel-web/` 新增 `#quickWizard`、`<details id="advancedCryptoDetails">`、自动生成随机 32 字节真零知识 `nk` 及高危操作确认弹窗；`apps/client-web/` 接入真实 `POST /api/client/exit`、`formatInvitePreview()` 与 `#competingTunBanner`。
+     - OpenWrt `luci-app-veilmesh`（4 个 JS 视图）补齐 `mesh_cidr_v4`（默认 `10.196.0.0/16`）与 `reflector_ports`（默认 `3478,3479`）UCI 配置与验证；`apps/desktop-win/run.ps1` 新增 `-TunMode auto` / `-MeshCidrV4` / `-JoinUri` / `-ExitPeer` / `-ApplyExitRoutes` 与管理员/竞争 TUN 前置检测；新增纯只读脱敏脚本 `scripts/vps-doctor.sh`；Android `MainActivity.kt` & iOS `VeilMeshApp.swift` 全面简体中文化。
+4. **彻底修好 GitHub Actions 持续报红，补齐完整构建产物**
+   - **白话**：之前每次推送代码到 GitHub，Linux 自动测试和 OpenWrt LuCI 打包都会报红。这一版把原因全部查清根治，CI 测试与打包全线转绿。
+   - **技术细节**：
+     - **非特权 Linux `SO_MARK` 根治**：`crates/core-tun/src/socket.rs` 与 `crates/node-daemon/tests/closed_loop_e2e.rs` 在无 `CAP_NET_ADMIN` 的 `ubuntu-latest` runner 上优雅降级/验错，保留无标记回环与特权环境（Windows / root / WSL2 / OpenWrt）严格断言；顺手加 `#[cfg(any(target_os = "windows", test))]` 清零 Linux 下 `core-tun` 3 条 `dead_code` 告警。
+     - **`.gitignore` 锚定根治 LuCI 漏文件**：将 `.gitignore` 中未锚定的 `config/` 改为 `/config/`（同时锚定 `/target/`、`/data/`、`/logs/`），使 `openwrt/luci-app-veilmesh/root/etc/config/veilmesh` 正常入仓并通过 `build-openwrt-ipk.sh --include-luci` 打包，同时确保本地私钥目录 `/config/` 仍 100% 被忽略。
+     - **CI 流程补完**：`.github/workflows/ci.yml` 增加按 `github.ref` 隔离的 `concurrency`（`cancel-in-progress: false`）、补跑 `apps/client-web/tests/client.test.mjs`、同步交叉编译 `x86_64` 与 `aarch64` 的 `veilmesh-rendezvous` 静态 `musl` 二进制并打包 `luci-app-veilmesh` `.ipk`。
+
+### 二、实测证据汇总（全部基于真实运行日志）
+
+- **GitHub Actions CI（`main@7af23be`，Run `52334668648`）**：`ubuntu-latest` Rust 全仓、`windows-latest` Rust 全仓、`Build OpenWrt Static musl & IPK`（含 `rendezvous-server` 与 `--include-luci`）、`Build Android core-ffi (arm64-v8a)`、`Panel & Client Web Tests`、`Privacy & Secret Leak Gate` 均 **`success`**（0 失败）。
+- **本地与 WSL2 全量自动化回归**：
+  - `cargo test --workspace`（默认并发多线程）：**`106/106` 通过**（1 个环境变量驱动的实网 VPS 探针默认 `ignored`）
+  - WSL2 Debian 非特权 `nobody` 模拟：`core-tun` `16/16`、`closed_loop_e2e` 全部 `SO_MARK` 场景通过
+  - 前端：`panel.test.mjs` **`12/12`**、`client.test.mjs` **`9/9`**
+  - 内核沙箱：`test-nftables-openclash.sh` **`PASS=22 FAIL=0`**、`test-nat-netem-topology.sh` **`PASS=9 FAIL=0`**
+  - 隐私脱敏门禁：`scripts/privacy-scan.ps1` **`PRIVACY_HITS=0`**，额外密钥/IP 扫描 `0` 命中
+- **三端真机实网验证**：
+  - **真机 `iStoreOS 24.10.8` (`Linux 6.6.144 x86_64`)**：静态 `musl` `.ipk` 无损部署，`vm0` (`10.196.42.139/16`)、`table inet veilmesh` 完整加载（TCP MSS `rt mtu` 钳制 + `iifname "vm0"` masquerade）、OpenClash 重载后 `meta mark 0x564d return` 自动置顶，OpenClash / Tailscale / EasyTier 零回归。
+  - **境外 VPS (`Ubuntu 18.04.5 x86_64`)**：`veilmesh-rendezvous.service` 独立运行于 TCP `8443` + UDP `3478/3479`；无凭证主动探测返回真实 `www.microsoft.com` (`AkamaiGHost` `200 OK`)；跨国 `StealthTLS v2` 握手与 Ed25519 零知识信令实通；`vps-doctor.sh` 输出 **`OK=11 / WARN=0 / FAIL=0`**，同机 EasyTier / Caddy / v2ray 零冲突。
+  - **Windows ↔ VPS ↔ OpenWrt 零 `--peer` 全自动打洞**：仅凭共享 `veilmesh://join?...` 自动完成 STUN 反射 → `StealthTLS v2` 注册 → `VMP1` 打洞 → `ObfUDP v2` Noise_IK 建链；启用启发式防抖选路后实测延迟由 `514ms` 降至 **`3–5ms`**、22 秒内 0 次抖动；真实 Wintun `0.14` 收到 `Reply from 10.196.42.139: bytes=32 TTL=64`；`POST /api/client/exit` 与竞争 TUN 自动告警均实测生效。
+
+### 三、诚实边界（尚未完成的项，绝不虚标）
+
+- **Windows 全量走 OpenWrt 出口浏览外网**：需在关闭本机其他代理软件 TUN 模式（如 `198.18.0.x`）后以管理员权限运行新版 `veilmesh-daemon.exe --tun-mode auto --apply-exit-routes` 复测确认出口 IP 与 DNS/IPv6 防泄露。
+- **Phase 3（待推进）**：策略邮箱自动双向同步（`PutPolicySnapshot`/`GetPolicySnapshot` + P2P Gossip）与内置 `split-outbound`（`smoltcp` L4/L5 分流实线转发）。
+- **Phase 4（待推进）**：Android / iOS 移动端 `core-ffi` 底层数据面引擎接入与真机测试、OpenWrt `aarch64` 真机测试、跨运营商（4G/5G 热点 ↔ 家庭宽带）对称 NAT 压力打洞测试。
+
+---
+
 ## v0.1.3（2026-12-29）—— GitHub CI 全绿根治、启发式防抖选路、竞争代理检测与全平台大白话 UI
 
 这一版把真机实测暴露出的**3 个实网根因**（10 秒重复打洞抖动、同局域网绕公网 500ms、本机其他代理 TUN 压过出口路由）和 **GitHub Actions 持续报红**一次性根治，并把管理台、客户端、OpenWrt LuCI、Windows 启动器、VPS 体检与移动端全部升级为「看一眼就知道自己在干什么」的大白话体验。

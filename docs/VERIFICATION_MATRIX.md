@@ -3,14 +3,16 @@
 > **核心铁律：未经实测验证的能力，严禁标注为「生产就绪（Production Ready）」。**  
 > 本矩阵按证据等级严格分级：`已通过内核/系统沙箱验证`、`仅通过单元测试/回环仿真`、`实验性 / 待真机验证`。
 
-最后更新：2026-12-28
+最后更新：2026-12-29
 
 ---
 
-## 1. 已通过真机 / 内核沙箱验证
+## 1. 已通过真机 / 内核沙箱 / CI 验证
 
 | 组件 / 场景 | 验证环境 | 验证脚本 / 命令 | 实测结果 | 备注 / 发现 |
 | :--- | :--- | :--- | :--- | :--- |
+| **GitHub Actions CI 多平台构建与测试** | GitHub Hosted (`ubuntu-latest` / `windows-latest`) | Run `52334668648` (`main@7af23be`) | **6/6 已完成 Job 全绿**（iOS 在 `macos-latest` 队列排队） | `Rust Workspace Tests (ubuntu-latest)`、`Rust Workspace Tests (windows-latest)`、`Build OpenWrt Static musl & IPK`（含 `x86_64`/`aarch64` `veilmesh-rendezvous` 与 `--include-luci`）、`Build Android core-ffi (arm64-v8a)`、`Panel & Client Web Tests`、`Privacy & Secret Leak Gate` 全部 `success`。 |
+| **启发式防抖多路径选路 + 竞争 TUN 检测 + 真实 `POST /api/client/exit`** | Windows 11 (`veilmesh-daemon.exe v0.1.3`) ↔ 境外 VPS ↔ `iStoreOS 24.10.8` (`v0.1.3`) | 22 秒零 `--peer` `--join-uri` 实网自闭环 + `POST /api/client/exit` + `scripts/vps-doctor.sh` | **PASS**（已实测） | 延迟由 `514ms` 降至 **`3–5ms`**（`lan_physical`, `score=994`），22s 内 **0 次抖动/0 次重复打洞**；自动检测出本机 `198.18.0.2` 竞争代理 TUN 并输出大白话提示；`POST /api/client/exit` 实调 `200 OK`；VPS `vps-doctor.sh` 输出 `OK=11 WARN=0 FAIL=0`。 |
 | **全自动零知识信令 + 真实公网 STUN + `VMP1` 打洞闭环（零 `--peer`）** | Windows 11 (`veilmesh-daemon.exe --tun-mode mock`) ↔ 境外 VPS (`Ubuntu 18.04`, `StealthTLS v2` TCP `8443` + `DualPortReflector` UDP `3478/3479`) ↔ `iStoreOS 24.10.8` (`--tun-mode auto`) | 双方**仅配共享 `--join-uri`**（含 `spk`/`sni`/`nk`，零手动 `--peer`） | **PASS**（已实测） | ① **公网 UDP `3478/3479` STUN 反射全通**，双端均正确识别为 `PortRestricted`（`mapped` 分别为公网 IPv4:端口）；② **OpenWrt 出站带 `SO_MARK=0x564d`** 绕过 OpenClash 经 `StealthTLS v2` 注册至真零知识 `network_bucket`；③ **双端 `VMP1` 打洞双向确认**（同时打通内网直连地址与公网反射地址），约 **6s** 内自动完成 `ObfUDP v2` Noise_IK 建链，双端 `/api/status` 均报告 `active_sessions=1`。 |
 | **真机 OpenWrt 部署与零回归 (`iStoreOS 24.10.8`)** | `iStoreOS 24.10.8` / `Linux 6.6.144 x86_64`（局域网参考路由器） | `opkg install --force-reinstall veilmesh_0.1.2_x86_64.ipk luci-app-veilmesh_0.1.2_all.ipk` + UCI `join_uri` + `/etc/init.d/veilmesh restart` | **PASS**（已实测） | 已修复 `veilmesh-fw4.sh` BusyBox `mktemp` 后缀坑（改用 `nft -f -`），实测 **`nft list table inet veilmesh` 完整加载成功**（TCP MSS `rt mtu` 钳制 + `iifname "vm0"` v4/v6 `masquerade` 均生效，**零报错**）；`vm0` (`10.196.42.139/16`)、`tun_active=true`、`meta mark 0x564d return` 置顶 `openclash_output` / `openclash_mangle_output`，OpenClash/Tailscale/EasyTier/`br-lan` 零回归。 |
 | **Windows 真实 Wintun `0.14` ↔ OpenWrt 跨主机隧道** | Windows 11 (管理员, `veilmesh-daemon.exe --tun-mode auto`, `wintun.dll 0.14`) ↔ `iStoreOS 24.10.8` (`--tun-mode auto`) | 零 `--peer` `--join-uri` + `ping -n 4 10.196.42.139` | **PASS（ICMP Echo Reply 实通；全量出口遇本机竞争 TUN 已加检测）** | 实测经境外 VPS 零 `--peer` 自动打洞后收到真实 **`Reply from 10.196.42.139: bytes=32 TTL=64`**（首次真机 Wintun ↔ OpenWrt ICMP 双向通包）；同时定位出本机运行中的竞争代理 TUN（`198.18.0.1` 的 `/3~/5` 路由）与旧版 10s 重复打洞抖动，已在 `v0.1.3` 用启发式防抖选路 + `detect_competing_tun_proxy()` 根治。 |

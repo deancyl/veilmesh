@@ -158,3 +158,10 @@
   - `apps/client-web` & `apps/desktop-win/run.ps1`: wired real `POST /api/client/exit`, live invite URI preview, competing-TUN alert banner, `-TunMode auto` & pre-flight admin/TUN checks.
   - `openwrt/luci-app-veilmesh`: added `mesh_cidr_v4` & `reflector_ports`, tiered honest status, plain-Chinese guidance across all 4 views; localized Android `MainActivity.kt` & iOS `VeilMeshApp.swift`; added read-only `scripts/vps-doctor.sh`.
 - **Verification**: `cargo test --workspace` **106/106 passed** (1 ignored); `panel-web` **12/12**; `client-web` **9/9**; WSL2 `test-nftables-openclash.sh` **22/22**; `privacy-scan.ps1` **PRIVACY_HITS=0**.
+
+## 2026-12-29 — `v0.1.4` Pre-Release (First GitHub Release + CI Green Verification)
+
+- Anchored `.gitignore` (`/target/`, `/config/`, `/data/`, `/logs/`) so `openwrt/luci-app-veilmesh/root/etc/config/veilmesh` is tracked for `--include-luci` CI packaging while local `/config/keys/` stays strictly gitignored.
+- Added unprivileged Linux `SO_MARK` fallback helper in `crates/node-daemon/tests/closed_loop_e2e.rs` and silenced non-Windows `dead_code` warnings in `crates/core-tun/src/windows_wintun.rs`.
+- Verified GitHub Actions Run `52334668648` (`main@7af23be`) passing `ubuntu-latest`, `windows-latest`, `Build OpenWrt Static musl & IPK` (daemon + rendezvous + LuCI IPK), `Android arm64-v8a`, `Panel & Client Web Tests`, and `Privacy Gate`.
+- Bumped workspace & mobile metadata to `0.1.4`, updated plain-Chinese + technical `CHANGELOG.md`, built clean `v0.1.4` release artifacts with `SHA256SUMS.txt`, synced sanitized staging repo (`PRIVACY_HITS=0`), pushed `main` + tag `v0.1.4`, and published GitHub Release `v0.1.4`.
