@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>VeilMesh 控制面板</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark">VM</div>
+        <div>
+          <h1>VeilMesh 组网控制台</h1>
+          <p class="brand-sub">零信任双栈 Mesh · OpenWrt 透明出口协同 · 浏览器端 WebCrypto 零知识签名</p>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="connBadge" class="badge badge-info">探测后端中…</span>
+        <span id="modeBadge" class="badge badge-ok">内网直连模式</span>
+        <button id="btnToggleMode" type="button" class="btn">切换为零知识公网模式</button>
+        <button id="btnRefresh" type="button" class="btn">刷新状态</button>
+      </div>
+    </header>
+
+    <div id="statusBanner" class="notice-banner" hidden></div>
+
+    <section class="overview-grid" aria-label="状态概览">
+      <div class="stat-card">
+        <div class="stat-label">Network ID</div>
+        <div id="statNetworkId" class="stat-value mono">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">当前 Policy Epoch（防回滚）</div>
+        <div id="statEpoch" class="stat-value mono">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">在线节点 / 授权总数</div>
+        <div id="statPeers" class="stat-value">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">全局出口节点</div>
+        <div id="statActiveExit" class="stat-value">—</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">运行模式</div>
+        <div id="statMode" class="stat-value">—</div>
+      </div>
+    </section>
+
+    <main class="main-grid">
+      <!-- Topology & Node Table -->
+      <section class="card span-12">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">拓扑与节点管理</h2>
+            <p class="card-desc">展示派生双栈虚拟 IP（100.64.x.x / fd..）、角色、NAT 类型、RTT / 中继跳数、单节点出口覆写与一键授权/吊销</p>
+          </div>
+          <span id="revokedCountBadge" class="badge badge-neutral">已吊销: 0</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>节点名称 / ID</th>
+                <th>派生双栈 IP</th>
+                <th>角色</th>
+                <th>NAT 类型</th>
+                <th>RTT / 中继</th>
+                <th>单节点出口覆写</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="nodesTableBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- OpenWrt Exit Node Control -->
+      <section class="card span-5">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">OpenWrt 出口节点控制</h2>
+            <p class="card-desc">统一管理全局默认出口、透明直通模式（兼容 OpenClash/PassWall）与 DNS 交接</p>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="selectDefaultExit">全局默认出口节点</label>
+          <select id="selectDefaultExit"></select>
+        </div>
+
+        <div class="field-group">
+          <span class="field-label">出口转发模式（exit_mode）</span>
+          <div class="radio-cards">
+            <label id="cardModePassthrough" class="radio-card active">
+              <input type="radio" name="exitMode" value="openwrt_passthrough" checked />
+              <span>
+                <span class="radio-title">OpenWrt 透明直通</span>
+                <span class="radio-sub">openwrt_passthrough · 兼容 OpenClash / PassWall / HomeProxy，免双层代理</span>
+              </span>
+            </label>
+            <label id="cardModeSplit" class="radio-card">
+              <input type="radio" name="exitMode" value="builtin_split" />
+              <span>
+                <span class="radio-title">VeilMesh 内置分流</span>
+                <span class="radio-sub">builtin_split · 由出口节点内置 StealthTLS 分流出站</span>
+              </span>
+            </label>
+          </div>
+        </div>
+
+        <div class="switch-row">
+          <div>
+            <div class="radio-title">跟随出口 DNS（follow_exit_dns）</div>
+            <div class="radio-sub">开启后客户端 DNS 经 Mesh 交接至出口节点 dnsmasq / OpenClash DNS</div>
+          </div>
+          <input id="toggleFollowDns" type="checkbox" />
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="inputUpstreamDns">上游 DNS 地址（可选，upstream_dns）</label>
+          <input id="inputUpstreamDns" type="text" placeholder="例如：100.64.0.1:53" />
+        </div>
+
+        <div class="row-inline">
+          <button id="btnApplyExitPolicy" type="button" class="btn btn-primary">递增 Epoch 并发布策略</button>
+          <button id="btnClearExitOverrides" type="button" class="btn">清除全部单节点覆写</button>
+        </div>
+      </section>
+
+      <!-- Mode Switch & Zero-Knowledge Controls -->
+      <section class="card span-7">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">模式切换与零知识控制（WebCrypto）</h2>
+            <p class="card-desc">Ed25519 Root 私钥仅保留在浏览器内存中，绝不写入 localStorage 或上传服务器</p>
+          </div>
+          <span id="keyStatusBadge" class="badge badge-neutral">未加载 Root 密钥</span>
+        </div>
+
+        <div class="row-inline">
+          <button id="btnGenRootKey" type="button" class="btn btn-primary">生成内存 Ed25519 Root 密钥</button>
+          <button id="btnSignPolicy" type="button" class="btn">签名当前 PolicyDocument</button>
+          <button id="btnCopyCanonical" type="button" class="btn">复制规范 JSON</button>
+          <button id="btnClearRootKey" type="button" class="btn btn-danger btn-sm">清除内存密钥</button>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="inputPkcs8">导入 Ed25519 Root 私钥（PKCS#8 Base64，仅驻留内存）</label>
+          <div class="row-inline" style="flex-wrap: nowrap;">
+            <input id="inputPkcs8" type="password" placeholder="粘贴 PKCS#8 Base64 私钥后点击导入" />
+            <button id="btnImportRootKey" type="button" class="btn" style="flex-shrink: 0;">导入</button>
+          </div>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="txtCanonicalPreview">规范化 PolicyDocument / SignedPolicyDocument 预览</label>
+          <textarea id="txtCanonicalPreview" readonly></textarea>
+        </div>
+
+        <div class="field-group">
+          <label class="field-label" for="inputSnapshotPass">AES-256-GCM 零知识快照口令（可选，用于公网信箱同步）</label>
+          <div class="row-inline" style="flex-wrap: nowrap;">
+            <input id="inputSnapshotPass" type="password" placeholder="输入强口令用于本地加解密信箱快照" />
+            <button id="btnEncryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">加密快照</button>
+            <button id="btnDecryptSnapshot" type="button" class="btn" style="flex-shrink: 0;">解密校验</button>
+          </div>
+          <textarea id="txtSnapshotEnvelope" placeholder="此处显示加密后的 opaque AES-256-GCM JSON 信封，也可粘贴信封后点「解密校验」"></textarea>
+        </div>
+      </section>
+
+      <!-- Incremental Log Panel -->
+      <section class="card span-12">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">实时日志</h2>
+            <p class="card-desc">增量追加节点渲染；选中文本或上翻离开底部时自动暂停滚底，绝不打断复制</p>
+          </div>
+          <div class="row-inline">
+            <span id="logScrollState" class="badge badge-ok">自动滚底</span>
+            <button id="btnToggleLogScroll" type="button" class="btn btn-sm">暂停滚底</button>
+            <button id="btnCopyLogs" type="button" class="btn btn-sm">一键复制全部日志</button>
+            <button id="btnClearLogs" type="button" class="btn btn-sm">清空显示</button>
+          </div>
+        </div>
+        <div id="logContainer" class="log-box" role="log" aria-live="polite"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span id="footerApiInfo">API 端点：/api/health · /api/status · /api/policy</span>
+      <span>VeilMesh Panel v1 · 纯静态 ES Modules · 零构建依赖</span>
+    </footer>
+  </div>
+
+  <script type="module" src="./app.mjs"></script>
+</body>
+</html>

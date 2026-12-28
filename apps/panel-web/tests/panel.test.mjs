@@ -1,0 +1,371 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  authorizeNode,
+  blake3,
+  buildPolicyDocument,
+  bumpEpoch,
+  bytesToHex,
+  canonicalPolicyBytes,
+  canonicalPolicyJson,
+  computePolicySigningDigest,
+  decryptPolicySnapshot,
+  encryptPolicySnapshot,
+  generateRootKeyPair,
+  generateSnapshotKey,
+  importRootKeyPairFromPkcs8,
+  isEd25519Supported,
+  resolveExitFor,
+  revokeNode,
+  setDefaultExit,
+  setDnsPolicy,
+  setPerNodeExit,
+  signPolicyDocument,
+  validatePolicyDocument,
+  verifySignedPolicyDocument,
+  POLICY_DOMAIN,
+} from "../crypto.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PANEL_ROOT = path.resolve(__dirname, "..");
+
+const NET_ID = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const NODE_OPENWRT = "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233";
+const NODE_WIN = "bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff001122334455";
+const NODE_PHONE = "cc33dd44ee55ff6600112233445566778899aabbccddeeff0011223344556677";
+const X_PUB_1 = "11".repeat(32);
+const X_PUB_2 = "22".repeat(32);
+const X_PUB_3 = "33".repeat(32);
+
+function sampleDoc() {
+  return buildPolicyDocument({
+    network_id: NET_ID.toUpperCase(),
+    epoch: 1,
+    issued_at: 1700000000,
+    nodes: [
+      {
+        node_id: NODE_OPENWRT,
+        x25519_pub: X_PUB_1,
+        name: "openwrt-home",
+        roles: ["exit_node", "relay", "exit_node"],
+      },
+      {
+        node_id: NODE_WIN,
+        x25519_pub: X_PUB_2,
+        name: "win11-pc",
+        roles: ["client", "panel"],
+      },
+      {
+        node_id: NODE_PHONE,
+        x25519_pub: X_PUB_3,
+        name: "pixel-9",
+        roles: ["client"],
+      },
+    ],
+    revoked_nodes: [NODE_PHONE, NODE_PHONE.toUpperCase(), NODE_WIN],
+    exit_policy: {
+      default_exit_node: NODE_OPENWRT,
+      per_node_exit: {
+        [NODE_WIN]: NODE_OPENWRT,
+        [NODE_PHONE.toUpperCase()]: NODE_OPENWRT,
+      },
+      exit_mode: "openwrt_passthrough",
+    },
+    dns_policy: {
+      upstream_dns: "100.64.0.1:53",
+      follow_exit_dns: true,
+    },
+  });
+}
+
+test("canonical PolicyDocument schema and deterministic field order match Rust core-identity", () => {
+  const doc = sampleDoc();
+  assert.equal(validatePolicyDocument(doc), true);
+
+  assert.deepEqual(Object.keys(doc), [
+    "network_id",
+    "epoch",
+    "issued_at",
+    "nodes",
+    "revoked_nodes",
+    "exit_policy",
+    "dns_policy",
+  ]);
+  assert.deepEqual(Object.keys(doc.nodes[0]), ["node_id", "x25519_pub", "name", "roles"]);
+  assert.deepEqual(Object.keys(doc.exit_policy), ["default_exit_node", "per_node_exit", "exit_mode"]);
+  assert.deepEqual(Object.keys(doc.dns_policy), ["upstream_dns", "follow_exit_dns"]);
+
+  // Lowercase hex normalization, deduped roles, sorted & deduped revoked_nodes, sorted per_node_exit keys
+  assert.equal(doc.network_id, NET_ID);
+  assert.deepEqual(doc.nodes[0].roles, ["exit_node", "relay"]);
+  assert.deepEqual(doc.revoked_nodes, [NODE_WIN, NODE_PHONE].sort());
+  assert.deepEqual(Object.keys(doc.exit_policy.per_node_exit), [NODE_WIN, NODE_PHONE].sort());
+
+  // UTF-8 canonical bytes without BOM
+  const bytes = canonicalPolicyBytes(doc);
+  assert.ok(bytes instanceof Uint8Array);
+  assert.notEqual(bytes[0], 0xef);
+  assert.equal(new TextDecoder().decode(bytes), canonicalPolicyJson(doc));
+});
+
+test("PolicyDocument validation rejects malformed hex, bad epoch, bad exit_mode, and unknown roles", () => {
+  const base = buildPolicyDocument({ network_id: NET_ID, epoch: 1, issued_at: 1700000000 });
+  assert.throws(() => buildPolicyDocument({ ...base, network_id: "abc" }), /network_id/);
+  assert.throws(() => buildPolicyDocument({ ...base, epoch: -1 }), /epoch/);
+  assert.throws(() => buildPolicyDocument({ ...base, epoch: 1.5 }), /epoch/);
+  assert.throws(
+    () => buildPolicyDocument({ ...base, exit_policy: { exit_mode: "invalid_mode" } }),
+    /exit_mode/
+  );
+  assert.throws(
+    () =>
+      buildPolicyDocument({
+        ...base,
+        nodes: [{ node_id: NODE_WIN, x25519_pub: X_PUB_2, name: "pc", roles: ["superadmin"] }],
+      }),
+    /未知角色/
+  );
+});
+
+test("monotonic epoch bumping increments strictly and updates issued_at", () => {
+  const d1 = buildPolicyDocument({ network_id: NET_ID, epoch: 10, issued_at: 1700000100 });
+  const d2 = bumpEpoch(d1, { issuedAt: 1700000200 });
+  assert.equal(d2.epoch, 11);
+  assert.equal(d2.issued_at, 1700000200);
+  assert.equal(d1.epoch, 10); // immutable
+});
+
+test("OpenWrt exit mode switching, default exit, DNS policy, and per-node overrides", () => {
+  let doc = buildPolicyDocument({
+    network_id: NET_ID,
+    epoch: 1,
+    issued_at: 1700000000,
+    nodes: [
+      { node_id: NODE_OPENWRT, x25519_pub: X_PUB_1, name: "openwrt", roles: ["exit_node"] },
+      { node_id: NODE_WIN, x25519_pub: X_PUB_2, name: "win", roles: ["client"] },
+      { node_id: NODE_PHONE, x25519_pub: X_PUB_3, name: "phone", roles: ["client"] },
+    ],
+  });
+
+  doc = setDefaultExit(doc, NODE_OPENWRT, "openwrt_passthrough");
+  assert.equal(doc.exit_policy.default_exit_node, NODE_OPENWRT);
+  assert.equal(doc.exit_policy.exit_mode, "openwrt_passthrough");
+  assert.equal(resolveExitFor(doc, NODE_WIN), NODE_OPENWRT);
+
+  doc = setDefaultExit(doc, NODE_OPENWRT, "builtin_split");
+  assert.equal(doc.exit_policy.exit_mode, "builtin_split");
+
+  doc = setPerNodeExit(doc, NODE_PHONE, NODE_WIN);
+  assert.equal(resolveExitFor(doc, NODE_PHONE), NODE_WIN);
+  assert.equal(resolveExitFor(doc, NODE_WIN), NODE_OPENWRT);
+
+  doc = setPerNodeExit(doc, NODE_PHONE, null);
+  assert.equal(resolveExitFor(doc, NODE_PHONE), NODE_OPENWRT);
+
+  doc = setDnsPolicy(doc, { upstream_dns: "100.64.0.1:53", follow_exit_dns: true });
+  assert.deepEqual(doc.dns_policy, { upstream_dns: "100.64.0.1:53", follow_exit_dns: true });
+});
+
+test("revoking an exit node clears default_exit_node and per_node_exit references; authorizeNode restores it", () => {
+  let doc = buildPolicyDocument({
+    network_id: NET_ID,
+    epoch: 2,
+    issued_at: 1700000000,
+    nodes: [
+      { node_id: NODE_OPENWRT, x25519_pub: X_PUB_1, name: "openwrt", roles: ["exit_node"] },
+      { node_id: NODE_WIN, x25519_pub: X_PUB_2, name: "win", roles: ["client"] },
+    ],
+    exit_policy: {
+      default_exit_node: NODE_OPENWRT,
+      per_node_exit: { [NODE_WIN]: NODE_OPENWRT },
+      exit_mode: "openwrt_passthrough",
+    },
+  });
+
+  doc = revokeNode(doc, NODE_OPENWRT);
+  assert.deepEqual(doc.revoked_nodes, [NODE_OPENWRT]);
+  assert.equal(doc.exit_policy.default_exit_node, null);
+  assert.deepEqual(doc.exit_policy.per_node_exit, {});
+
+  doc = authorizeNode(doc, {
+    node_id: NODE_OPENWRT,
+    x25519_pub: X_PUB_1,
+    name: "openwrt",
+    roles: ["exit_node", "relay"],
+  });
+  assert.deepEqual(doc.revoked_nodes, []);
+  assert.deepEqual(doc.nodes[0].roles, ["exit_node", "relay"]);
+});
+
+test("AES-256-GCM snapshot round-trip works with passphrase and raw CryptoKey and rejects tampering", async () => {
+  const payload = { document: sampleDoc(), signature: null };
+
+  // Passphrase (PBKDF2-SHA256)
+  const env = await encryptPolicySnapshot(payload, "correct-horse-battery-staple", {
+    aad: "veilmesh-test-aad",
+  });
+  assert.equal(env.alg, "AES-256-GCM");
+  assert.equal(env.kdf, "PBKDF2-SHA256");
+
+  const recovered = await decryptPolicySnapshot(env, "correct-horse-battery-staple");
+  assert.deepEqual(recovered, payload);
+
+  // Wrong passphrase
+  await assert.rejects(() => decryptPolicySnapshot(env, "wrong-passphrase"), /解密或完整性校验失败/);
+
+  // Tampered AAD
+  await assert.rejects(
+    () => decryptPolicySnapshot({ ...env, aad: "tampered-aad" }, "correct-horse-battery-staple"),
+    /解密或完整性校验失败/
+  );
+
+  // Tampered ciphertext byte
+  const ctBuf = Buffer.from(env.ciphertext, "base64");
+  ctBuf[0] ^= 0xff;
+  await assert.rejects(
+    () =>
+      decryptPolicySnapshot(
+        { ...env, ciphertext: ctBuf.toString("base64") },
+        "correct-horse-battery-staple"
+      ),
+    /解密或完整性校验失败/
+  );
+
+  // Tampered IV byte
+  const ivBuf = Buffer.from(env.iv, "base64");
+  ivBuf[0] ^= 0x01;
+  await assert.rejects(
+    () =>
+      decryptPolicySnapshot({ ...env, iv: ivBuf.toString("base64") }, "correct-horse-battery-staple"),
+    /解密或完整性校验失败/
+  );
+
+  // Raw CryptoKey
+  const rawKey = await generateSnapshotKey();
+  const envRaw = await encryptPolicySnapshot(payload, rawKey);
+  assert.equal(envRaw.kdf, "raw");
+  const recoveredRaw = await decryptPolicySnapshot(envRaw, rawKey);
+  assert.deepEqual(recoveredRaw, payload);
+});
+
+test("Ed25519 keygen, PKCS#8 import, canonical PolicyDocument signing, verify, and anti-rollback", async (t) => {
+  const supported = await isEd25519Supported();
+  if (!supported) {
+    t.skip("Current Node.js WebCrypto runtime does not support Ed25519");
+    return;
+  }
+
+  const root = await generateRootKeyPair({ extractable: true });
+  assert.equal(root.publicKeyHex.length, 64);
+  assert.ok(root.pkcs8Base64 && root.pkcs8Base64.length > 0);
+
+  const reimported = await importRootKeyPairFromPkcs8(root.pkcs8Base64, { extractable: true });
+  assert.equal(reimported.publicKeyHex, root.publicKeyHex);
+
+  const doc = buildPolicyDocument({
+    network_id: NET_ID,
+    epoch: 5,
+    issued_at: 1700000000,
+    nodes: [{ node_id: NODE_OPENWRT, x25519_pub: X_PUB_1, name: "openwrt", roles: ["exit_node"] }],
+    exit_policy: {
+      default_exit_node: NODE_OPENWRT,
+      per_node_exit: {},
+      exit_mode: "openwrt_passthrough",
+    },
+  });
+
+  const signed = await signPolicyDocument(reimported, doc);
+  assert.deepEqual(Object.keys(signed), ["document", "signature"]);
+  assert.match(signed.signature, /^[0-9a-f]{128}$/);
+
+  // Valid verification
+  assert.equal(
+    await verifySignedPolicyDocument(root.publicKeyHex, signed, {
+      minEpochExclusive: 4,
+      expectedNetworkId: NET_ID,
+    }),
+    true
+  );
+
+  // Stale epoch rejection (anti-rollback)
+  await assert.rejects(
+    () => verifySignedPolicyDocument(root.publicKeyHex, signed, { minEpochExclusive: 5 }),
+    /StaleEpoch/
+  );
+
+  // Network mismatch rejection
+  await assert.rejects(
+    () =>
+      verifySignedPolicyDocument(root.publicKeyHex, signed, {
+        expectedNetworkId: "ff".repeat(32),
+      }),
+    /network_id 不匹配/
+  );
+
+  // Tampered document rejection
+  const tampered = {
+    ...signed,
+    document: { ...signed.document, epoch: 6 },
+  };
+  await assert.rejects(
+    () => verifySignedPolicyDocument(root.publicKeyHex, tampered, { minEpochExclusive: 4 }),
+    /签名验证失败/
+  );
+});
+
+test("BLAKE3-256 matches official vectors and is the default PolicyDocument signing digest", async () => {
+  // Official BLAKE3 test vector for empty input ""
+  assert.equal(
+    bytesToHex(blake3(new Uint8Array(0))),
+    "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+  );
+
+  // Official BLAKE3 test vector for "abc"
+  assert.equal(
+    bytesToHex(blake3(new TextEncoder().encode("abc"))),
+    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+  );
+
+  // Official BLAKE3 multi-chunk vector: input length 1025 where byte[i] = i % 251
+  const multiChunk = new Uint8Array(1025);
+  for (let i = 0; i < multiChunk.length; i += 1) {
+    multiChunk[i] = i % 251;
+  }
+  assert.equal(
+    bytesToHex(blake3(multiChunk)),
+    "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444"
+  );
+
+  // Default computePolicySigningDigest matches BLAKE3("veilmesh-policy-v1" || canonicalBytes)
+  const doc = sampleDoc();
+  const domainBytes = new TextEncoder().encode(POLICY_DOMAIN);
+  const bodyBytes = canonicalPolicyBytes(doc);
+  const combined = new Uint8Array(domainBytes.length + bodyBytes.length);
+  combined.set(domainBytes, 0);
+  combined.set(bodyBytes, domainBytes.length);
+
+  const expected = bytesToHex(blake3(combined));
+  const actual = bytesToHex(await computePolicySigningDigest(doc));
+  assert.equal(actual, expected);
+});
+
+test("static panel assets exist and expose expected API hooks and UI controls", () => {
+  const html = fs.readFileSync(path.join(PANEL_ROOT, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(PANEL_ROOT, "styles.css"), "utf8");
+  const app = fs.readFileSync(path.join(PANEL_ROOT, "app.mjs"), "utf8");
+
+  assert.ok(html.includes("openwrt_passthrough"));
+  assert.ok(html.includes("builtin_split"));
+  assert.ok(html.includes("follow_exit_dns"));
+  assert.ok(html.includes("内网直连模式"));
+  assert.ok(html.includes("零知识公网模式"));
+  assert.ok(css.includes(".log-box"));
+  assert.ok(app.includes("/api/health"));
+  assert.ok(app.includes("/api/status"));
+  assert.ok(app.includes("/api/policy"));
+  assert.ok(!app.includes("localStorage"), "Root keys and panel state must not touch localStorage");
+});

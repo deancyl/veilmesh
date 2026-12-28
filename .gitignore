@@ -1,0 +1,9 @@
+target/
+config/
+data/
+logs/
+*.key
+*.pem
+*.tmp
+*.corrupted
+.env

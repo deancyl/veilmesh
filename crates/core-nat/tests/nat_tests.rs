@@ -1,0 +1,288 @@
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+use core_nat::{
+    classify_candidates, classify_nat, decode_stun_message, encode_binding_request,
+    encode_binding_response, has_global_ipv6, infer_port_stride, is_global_ipv6,
+    plan_strategies, predict_next_ports, prefer_ipv6_direct, probe_dual_port_reflector,
+    CandidateKind, DualPortReflector, NatProbeObservations, NatType, PunchCapabilities,
+    PunchState, PunchStateMachine, PunchStrategy, STUN_MAGIC_COOKIE,
+};
+
+#[test]
+fn ipv6_global_probe_and_candidate_priority() {
+    assert!(is_global_ipv6(&"2409:8a00:1234::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"::".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"fe80::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"fd12:3456::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"2001:db8::1".parse::<Ipv6Addr>().unwrap()));
+    assert!(!is_global_ipv6(&"ff02::1".parse::<Ipv6Addr>().unwrap()));
+
+    let only_priv: Vec<IpAddr> = vec!["192.168.1.10".parse().unwrap(), "fe80::1".parse().unwrap()];
+    assert!(!has_global_ipv6(&only_priv));
+
+    let with_v6: Vec<IpAddr> = vec![
+        "100.64.1.2".parse().unwrap(),
+        "240e:3b0:1::42".parse().unwrap(),
+    ];
+    assert!(has_global_ipv6(&with_v6));
+
+    let relay: SocketAddr = "1.2.3.4:443".parse().unwrap();
+    let pub_v4: SocketAddr = "203.0.113.10:51820".parse().unwrap(); // TEST-NET-3 is doc, use real-like public
+    let real_pub_v4: SocketAddr = "114.114.114.114:51820".parse().unwrap();
+    let priv_v4: SocketAddr = "192.168.1.5:51820".parse().unwrap();
+    let ula_v6: SocketAddr = "[fd00::1]:51820".parse().unwrap();
+    let global_v6: SocketAddr = "[2409:8a00::9]:51820".parse().unwrap();
+
+    let ranked = classify_candidates(&[relay, pub_v4, priv_v4, ula_v6, real_pub_v4, global_v6], |a| {
+        *a == relay
+    });
+    assert_eq!(ranked[0].kind, CandidateKind::Ipv6Global);
+    assert_eq!(ranked[0].addr, global_v6);
+    assert_eq!(ranked[1].kind, CandidateKind::Ipv4Public);
+    assert_eq!(ranked[1].addr, real_pub_v4);
+    assert_eq!(ranked.last().unwrap().kind, CandidateKind::Relay);
+
+    let pair = prefer_ipv6_direct(&[priv_v4, global_v6], &[real_pub_v4, "[240e:3b0::7]:51821".parse().unwrap()]);
+    assert_eq!(
+        pair,
+        Some((global_v6, "[240e:3b0::7]:51821".parse().unwrap()))
+    );
+}
+
+#[test]
+fn stun_codec_roundtrip_ipv4_and_ipv6() {
+    let tx_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    let req = encode_binding_request(tx_id, true, true);
+    let decoded_req = decode_stun_message(&req).expect("decode binding request");
+    assert_eq!(decoded_req.tx_id, tx_id);
+    assert!(decoded_req.change_ip);
+    assert!(decoded_req.change_port);
+
+    let mapped_v4: SocketAddr = "114.114.114.114:54321".parse().unwrap();
+    let other_v4: SocketAddr = "114.114.114.115:3479".parse().unwrap();
+    let origin_v4: SocketAddr = "114.114.114.114:3478".parse().unwrap();
+    let resp_v4 = encode_binding_response(tx_id, mapped_v4, Some(other_v4), Some(origin_v4));
+    let dec_v4 = decode_stun_message(&resp_v4).expect("decode v4 response");
+    assert_eq!(dec_v4.effective_mapped_addr(), Some(mapped_v4));
+    assert_eq!(dec_v4.mapped_addr, Some(mapped_v4));
+    assert_eq!(dec_v4.xor_mapped_addr, Some(mapped_v4));
+    assert_eq!(dec_v4.other_addr, Some(other_v4));
+    assert_eq!(dec_v4.response_origin, Some(origin_v4));
+
+    let mapped_v6: SocketAddr = "[2409:8a00:1234::5678]:41000".parse().unwrap();
+    let resp_v6 = encode_binding_response(tx_id, mapped_v6, None, None);
+    let dec_v6 = decode_stun_message(&resp_v6).expect("decode v6 response");
+    assert_eq!(dec_v6.effective_mapped_addr(), Some(mapped_v6));
+    assert_eq!(dec_v6.tx_id, tx_id);
+
+    let mut bad = resp_v4.clone();
+    bad[4..8].copy_from_slice(&(STUN_MAGIC_COOKIE ^ 1).to_be_bytes());
+    assert!(decode_stun_message(&bad).is_err());
+}
+
+#[test]
+fn nat_classifier_and_port_stride_prediction() {
+    let local: SocketAddr = "192.168.1.2:40000".parse().unwrap();
+    let ext1: SocketAddr = "114.114.114.114:40000".parse().unwrap();
+
+    // Open
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: local,
+            mapped_alt_port: Some(local),
+            mapped_alt_ip: Some(local),
+            recv_from_alt_ip_alt_port: true,
+            recv_from_same_ip_alt_port: true,
+            mapped_samples: vec![],
+        }),
+        NatType::Open
+    );
+
+    // Full Cone
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: ext1,
+            mapped_alt_port: Some(ext1),
+            mapped_alt_ip: Some(ext1),
+            recv_from_alt_ip_alt_port: true,
+            recv_from_same_ip_alt_port: true,
+            mapped_samples: vec![],
+        }),
+        NatType::FullCone
+    );
+
+    // Restricted Cone
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: ext1,
+            mapped_alt_port: Some(ext1),
+            mapped_alt_ip: Some(ext1),
+            recv_from_alt_ip_alt_port: false,
+            recv_from_same_ip_alt_port: true,
+            mapped_samples: vec![],
+        }),
+        NatType::RestrictedCone
+    );
+
+    // Port Restricted
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: ext1,
+            mapped_alt_port: Some(ext1),
+            mapped_alt_ip: Some(ext1),
+            recv_from_alt_ip_alt_port: false,
+            recv_from_same_ip_alt_port: false,
+            mapped_samples: vec![],
+        }),
+        NatType::PortRestricted
+    );
+
+    // Symmetric Incremental
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: "114.114.114.114:40000".parse().unwrap(),
+            mapped_alt_port: Some("114.114.114.114:40002".parse().unwrap()),
+            mapped_alt_ip: Some("114.114.114.114:40004".parse().unwrap()),
+            recv_from_alt_ip_alt_port: false,
+            recv_from_same_ip_alt_port: false,
+            mapped_samples: vec![
+                "114.114.114.114:40000".parse().unwrap(),
+                "114.114.114.114:40002".parse().unwrap(),
+                "114.114.114.114:40004".parse().unwrap(),
+            ],
+        }),
+        NatType::SymmetricIncremental { stride: 2 }
+    );
+
+    // Symmetric Random
+    assert_eq!(
+        classify_nat(&NatProbeObservations {
+            local_addr: local,
+            mapped_primary: "114.114.114.114:40000".parse().unwrap(),
+            mapped_alt_port: Some("114.114.114.114:51923".parse().unwrap()),
+            mapped_alt_ip: Some("114.114.114.114:19211".parse().unwrap()),
+            recv_from_alt_ip_alt_port: false,
+            recv_from_same_ip_alt_port: false,
+            mapped_samples: vec![
+                "114.114.114.114:40000".parse().unwrap(),
+                "114.114.114.114:51923".parse().unwrap(),
+                "114.114.114.114:19211".parse().unwrap(),
+            ],
+        }),
+        NatType::SymmetricRandom
+    );
+
+    assert_eq!(infer_port_stride(&[40000, 40002, 40004]), Some(2));
+    assert_eq!(infer_port_stride(&[40000, 50000, 12000]), None);
+    assert_eq!(predict_next_ports(65534, 2, 2), vec![1024, 1026]);
+}
+
+#[test]
+fn graded_punch_state_machine_escalation() {
+    let caps = PunchCapabilities {
+        local_nat: NatType::SymmetricIncremental { stride: 2 },
+        remote_nat: NatType::PortRestricted,
+        has_ipv6_pair: true,
+        tcp_sim_open_supported: true,
+        has_domestic_relay: true,
+    };
+
+    let plan = plan_strategies(&caps);
+    assert_eq!(
+        plan,
+        vec![
+            PunchStrategy::Ipv6Direct,
+            PunchStrategy::UdpCone,
+            PunchStrategy::UdpSymPredict,
+            PunchStrategy::TcpSimOpen,
+            PunchStrategy::DomesticMultiHopRelay,
+        ]
+    );
+
+    let mut fsm = PunchStateMachine::new(caps, 2);
+    assert_eq!(fsm.start(), Some(PunchStrategy::Ipv6Direct));
+    // Retry once before escalating
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::Ipv6Direct),
+        Some(PunchStrategy::Ipv6Direct)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::Ipv6Direct),
+        Some(PunchStrategy::UdpCone)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::UdpCone),
+        Some(PunchStrategy::UdpCone)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::UdpCone),
+        Some(PunchStrategy::UdpSymPredict)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::UdpSymPredict),
+        Some(PunchStrategy::UdpSymPredict)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::UdpSymPredict),
+        Some(PunchStrategy::TcpSimOpen)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::TcpSimOpen),
+        Some(PunchStrategy::TcpSimOpen)
+    );
+    assert_eq!(
+        fsm.on_attempt_failed(PunchStrategy::TcpSimOpen),
+        Some(PunchStrategy::DomesticMultiHopRelay)
+    );
+    assert_eq!(fsm.state(), &PunchState::FallbackRelay);
+    assert_eq!(fsm.history(), &plan);
+
+    // Dual hard symmetric NAT skips UdpCone and UdpSymPredict directly
+    let hard_caps = PunchCapabilities {
+        local_nat: NatType::SymmetricRandom,
+        remote_nat: NatType::SymmetricRandom,
+        has_ipv6_pair: false,
+        tcp_sim_open_supported: false,
+        has_domestic_relay: true,
+    };
+    assert_eq!(
+        plan_strategies(&hard_caps),
+        vec![PunchStrategy::DomesticMultiHopRelay]
+    );
+}
+
+#[tokio::test]
+async fn dual_port_udp_reflector_loopback() {
+    let reflector = DualPortReflector::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .expect("bind dual-port reflector");
+    let p_addr = reflector.primary_addr();
+    let s_addr = reflector.secondary_addr();
+    assert_ne!(p_addr.port(), s_addr.port());
+
+    let handles = reflector.spawn_serve();
+    let res = probe_dual_port_reflector(p_addr, s_addr, Duration::from_secs(2))
+        .await
+        .expect("probe dual-port reflector");
+
+    assert!(res.same_mapping);
+    assert_eq!(res.primary_mapped, res.local_addr);
+    assert_eq!(res.secondary_mapped, res.local_addr);
+    assert_eq!(res.stride, None);
+    assert_eq!(res.nat_hint, NatType::Open);
+
+    reflector.shutdown();
+    for h in handles {
+        let _ = h.await;
+    }
+}
