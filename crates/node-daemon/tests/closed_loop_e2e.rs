@@ -53,6 +53,35 @@ fn gen_x25519() -> ([u8; 32], [u8; 32]) {
     (sk.to_bytes(), pk)
 }
 
+fn is_unprivileged_so_mark_err(err: &core_tun::TunError) -> bool {
+    let msg = err.to_string();
+    msg.contains("Operation not permitted") || msg.contains("CAP_NET_ADMIN")
+}
+
+/// Bind a loopback UDP socket with `SO_MARK` when permitted, falling back to unmarked
+/// loopback on unprivileged Linux containers (such as GitHub Actions `ubuntu-latest`).
+fn bind_test_udp_socket(label: &str) -> UdpSocket {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    match create_marked_udp_socket(addr, Some(0x564D)) {
+        Ok(sock) => sock,
+        Err(err) if cfg!(target_os = "linux") && is_unprivileged_so_mark_err(&err) => {
+            create_marked_udp_socket(addr, None).expect(label)
+        }
+        Err(err) => panic!("{label}: {err:?}"),
+    }
+}
+
+/// Return `Some(mark)` when `SO_MARK` is supported in the current privilege context,
+/// or `None` on unprivileged Linux runners without `CAP_NET_ADMIN`.
+fn test_optional_so_mark(mark: u32) -> Option<u32> {
+    let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    match create_marked_udp_socket(addr, Some(mark)) {
+        Ok(_) => Some(mark),
+        Err(err) if cfg!(target_os = "linux") && is_unprivileged_so_mark_err(&err) => None,
+        Err(_) => Some(mark),
+    }
+}
+
 async fn http_exchange(addr: SocketAddr, request: &str) -> (u16, String, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect http");
     stream
@@ -862,23 +891,11 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
     ip_map.insert(IpAddr::V4(ip_b), id_b);
     ip_map.insert(IpAddr::V4(ip_c), id_c);
 
-    // Real marked UDP sockets bound on loopback.
-    let sock_a = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp A"),
-    );
-    let sock_b = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp B"),
-    );
-    let sock_relay = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp Relay"),
-    );
-    let sock_c = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp C"),
-    );
+    // Real marked UDP sockets bound on loopback (falls back to unmarked on unprivileged Linux CI).
+    let sock_a = Arc::new(bind_test_udp_socket("marked udp A"));
+    let sock_b = Arc::new(bind_test_udp_socket("marked udp B"));
+    let sock_relay = Arc::new(bind_test_udp_socket("marked udp Relay"));
+    let sock_c = Arc::new(bind_test_udp_socket("marked udp C"));
 
     let addr_a = sock_a.local_addr().unwrap();
     let addr_b = sock_b.local_addr().unwrap();
@@ -1416,10 +1433,7 @@ async fn n5_policy_hot_update_routes_public_and_subnet_in_live_runtime() {
     let psk = *net_id.as_bytes();
     let obf_cfg = ObfConfig::derive_from_psk(&psk);
 
-    let sock_local = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp local"),
-    );
+    let sock_local = Arc::new(bind_test_udp_socket("marked udp local"));
     let sock_exit = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let sock_gw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr_local = sock_local.local_addr().unwrap();
@@ -1701,14 +1715,8 @@ async fn live_dual_node_static_peer_handshake_and_bidirectional_ipv4() {
     let root = RootKeyPair::generate();
     let root_hex = hex::encode(root.public_key());
 
-    let sock_a = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp A"),
-    );
-    let sock_b = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
-            .expect("marked udp B"),
-    );
+    let sock_a = Arc::new(bind_test_udp_socket("marked udp A"));
+    let sock_b = Arc::new(bind_test_udp_socket("marked udp B"));
     let addr_a = sock_a.local_addr().unwrap();
     let addr_b = sock_b.local_addr().unwrap();
 
@@ -1941,12 +1949,8 @@ async fn auto_discovery_rendezvous_punch_and_bidirectional_ipv4() {
     assert!(plane_a.known_peers.read().await.is_empty());
     assert!(plane_b.known_peers.read().await.is_empty());
 
-    let sock_a = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D)).unwrap(),
-    );
-    let sock_b = Arc::new(
-        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D)).unwrap(),
-    );
+    let sock_a = Arc::new(bind_test_udp_socket("auto udp A"));
+    let sock_b = Arc::new(bind_test_udp_socket("auto udp B"));
 
     let (mut app_a, tun_a) = mock_tun_pair(
         TunConfig::with_dual_stack("app-auto-a", addrs_a.ipv4, 10, addrs_a.ipv6, 64),
@@ -1983,7 +1987,7 @@ async fn auto_discovery_rendezvous_punch_and_bidirectional_ipv4() {
             sni: boot_a.sni,
             short_id: boot_a.short_id,
             reflector_ports: boot_a.reflector_ports,
-            so_mark: Some(boot_a.so_mark),
+            so_mark: test_optional_so_mark(boot_a.so_mark),
             network_key: boot_a.network_key,
         },
         boot_a.node_keys,
@@ -1999,7 +2003,7 @@ async fn auto_discovery_rendezvous_punch_and_bidirectional_ipv4() {
             sni: boot_b.sni,
             short_id: boot_b.short_id,
             reflector_ports: boot_b.reflector_ports,
-            so_mark: Some(boot_b.so_mark),
+            so_mark: test_optional_so_mark(boot_b.so_mark),
             network_key: boot_b.network_key,
         },
         boot_b.node_keys,

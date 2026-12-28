@@ -1,7 +1,7 @@
-target/
-config/
-data/
-logs/
+/target/
+/config/
+/data/
+/logs/
 *.key
 *.pem
 *.tmp

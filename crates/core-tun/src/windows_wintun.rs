@@ -194,6 +194,7 @@ pub fn is_competing_tun_ip(ip: Ipv4Addr) -> bool {
     is_fakeip || is_cgnat
 }
 
+#[cfg(any(target_os = "windows", test))]
 fn evaluate_competing_tun_gateway(next_hop: Option<Ipv4Addr>) -> CompetingTunReport {
     if let Some(gw) = next_hop {
         if is_competing_tun_ip(gw) {
@@ -214,6 +215,7 @@ fn evaluate_competing_tun_gateway(next_hop: Option<Ipv4Addr>) -> CompetingTunRep
 }
 
 /// Routing table row used for pure-logic physical default gateway selection.
+#[cfg(any(target_os = "windows", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ForwardRouteEntry {
     dest: Ipv4Addr,
@@ -225,6 +227,7 @@ struct ForwardRouteEntry {
 
 /// Scans IPv4 forward entries for a real `0.0.0.0/0` physical default route whose next hop is
 /// neither `0.0.0.0` nor inside competing TUN ranges (`198.18.0.0/15`, `100.64.0.0/10`).
+#[cfg(any(target_os = "windows", test))]
 fn select_physical_default_route(entries: &[ForwardRouteEntry]) -> Option<(u32, Ipv4Addr)> {
     entries
         .iter()
