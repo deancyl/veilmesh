@@ -23,6 +23,12 @@ Lightweight Windows launcher for the VeilMesh local daemon and isolated Web UI w
 
 Double-click `run-gui.vbs` for detached desktop launch without a terminal window.
 
+## Coexistence With Other Proxy TUNs (Clash / Mihomo / sing-box)
+
+- **Mesh-only mode (default, without `-ApplyExitRoutes`)**: Coexists peacefully with Clash Verge / Mihomo / sing-box TUN mode. No need to turn off your existing proxy when only accessing `10.196.0.x` mesh peers.
+- **Full-traffic exit mode (with `-ApplyExitRoutes`)**: Finer covering routes (`/3`–`/10` or `198.18.0.0/15`) from another proxy TUN can override VeilMesh's `/1` split-default exit routes. Pause the other proxy's TUN mode before enabling full-traffic exit routing.
+- `run.ps1 -DryRun` reports `competing_tun_detected`, `competing_tun_routes`, and `coexistence_mode` (`clean`, `mesh_coexist_ok`, or `exit_conflict`).
+
 ## `/api/health` Contract
 
 `GET http://127.0.0.1:<port>/api/health` must return HTTP `200 OK` with JSON containing either:

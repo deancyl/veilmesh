@@ -92,10 +92,10 @@ table inet ${TABLE} {
 
     chain postrouting {
         type nat hook postrouting priority srcnat - 5; policy accept;
-        meta pkttype { host, broadcast, multicast } return
         meta mark ${mark} return
         iifname "${tun}" ip saddr ${cidr_v4} oifname != "${tun}" masquerade
         iifname "${tun}" ip6 saddr fd00::/8 oifname != "${tun}" masquerade
+        meta pkttype { host, broadcast, multicast } return
     }
 }
 EOF

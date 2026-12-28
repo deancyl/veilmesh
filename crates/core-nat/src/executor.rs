@@ -15,6 +15,12 @@ pub const PUNCH_PROBE_MAGIC: &[u8; 4] = b"VMP1";
 pub const PROBE_KIND_SYN: u8 = 0x01;
 pub const PROBE_KIND_ACK: u8 = 0x02;
 pub const PUNCH_PROBE_LEN: usize = 21;
+pub const OBF_PUNCH_NONCE_LEN: usize = 8;
+pub const OBF_PUNCH_MAC_LEN: usize = 4;
+pub const OBF_PUNCH_HEADER_OVERHEAD: usize = OBF_PUNCH_NONCE_LEN + OBF_PUNCH_MAC_LEN;
+pub const OBF_PUNCH_MIN_LEN: usize = 29;
+pub const OBF_PUNCH_MAX_LEN: usize = 69;
+pub const OBF_PUNCH_MAX_PAD: usize = OBF_PUNCH_MAX_LEN - OBF_PUNCH_MIN_LEN;
 
 const SPRAY_BURST_SIZE: usize = 16;
 const SPRAY_BURST_PAUSE: Duration = Duration::from_millis(5);
@@ -40,6 +46,150 @@ pub fn decode_punch_probe(buf: &[u8]) -> Option<(u8, [u8; 16])> {
     }
     let mut token = [0u8; 16];
     token.copy_from_slice(&buf[5..21]);
+    Some((kind, token))
+}
+
+#[inline]
+fn arx_quarter_round(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(16);
+
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(12);
+
+    s[a] = s[a].wrapping_add(s[b]);
+    s[d] ^= s[a];
+    s[d] = s[d].rotate_left(8);
+
+    s[c] = s[c].wrapping_add(s[d]);
+    s[b] ^= s[c];
+    s[b] = s[b].rotate_left(7);
+}
+
+fn obf_prf_block(key: &[u8; 32], nonce: &[u8; 8], domain: u32, len: usize) -> [u8; 64] {
+    let mut init = [0u32; 16];
+    init[0] = 0x6170_7865;
+    init[1] = 0x3320_646e;
+    init[2] = 0x7962_2d32;
+    init[3] = 0x6b20_6574;
+    for i in 0..8 {
+        let base = i * 4;
+        init[4 + i] = u32::from_le_bytes([key[base], key[base + 1], key[base + 2], key[base + 3]]);
+    }
+    init[12] = domain;
+    init[13] = len as u32;
+    init[14] = u32::from_le_bytes([nonce[0], nonce[1], nonce[2], nonce[3]]);
+    init[15] = u32::from_le_bytes([nonce[4], nonce[5], nonce[6], nonce[7]]);
+
+    let mut work = init;
+    for _ in 0..10 {
+        arx_quarter_round(&mut work, 0, 4, 8, 12);
+        arx_quarter_round(&mut work, 1, 5, 9, 13);
+        arx_quarter_round(&mut work, 2, 6, 10, 14);
+        arx_quarter_round(&mut work, 3, 7, 11, 15);
+        arx_quarter_round(&mut work, 0, 5, 10, 15);
+        arx_quarter_round(&mut work, 1, 6, 11, 12);
+        arx_quarter_round(&mut work, 2, 7, 8, 13);
+        arx_quarter_round(&mut work, 3, 4, 9, 14);
+    }
+
+    let mut out = [0u8; 64];
+    for i in 0..16 {
+        let word = work[i].wrapping_add(init[i]).to_le_bytes();
+        out[i * 4..i * 4 + 4].copy_from_slice(&word);
+    }
+    out
+}
+
+fn obf_punch_mac(key: &[u8; 32], nonce: &[u8; 8], masked: &[u8]) -> [u8; OBF_PUNCH_MAC_LEN] {
+    let total_len = OBF_PUNCH_NONCE_LEN + masked.len() + OBF_PUNCH_MAC_LEN;
+    let seed = obf_prf_block(key, nonce, 0x4d41_4331, total_len);
+    let mut acc = [0u64; 2];
+    acc[0] = u64::from_le_bytes(seed[0..8].try_into().unwrap());
+    acc[1] = u64::from_le_bytes(seed[8..16].try_into().unwrap());
+    for (i, &b) in masked.iter().enumerate() {
+        let mix = (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        acc[i & 1] ^= mix.rotate_left(((i * 7) % 63) as u32);
+        acc[0] = acc[0].wrapping_add(acc[1]);
+        acc[1] = acc[1].rotate_left(13) ^ acc[0];
+        acc[0] = acc[0].rotate_left(32);
+        acc[0] = acc[0].wrapping_add(acc[1]);
+        acc[1] = acc[1].rotate_left(17) ^ acc[0];
+    }
+    let final_mix = acc[0] ^ acc[1];
+    let bytes = final_mix.to_le_bytes();
+    [bytes[0], bytes[1], bytes[2], bytes[3]]
+}
+
+/// Encodes an obfuscated, variable-length, high-entropy hole-punch probe packet with
+/// zero fixed magic bytes on the wire:
+/// `nonce[8] || masked(kind(1) || token[16] || pad[pad_len]) || mac[4]`.
+///
+/// `pad_len` is clamped to `0..=OBF_PUNCH_MAX_PAD` so the wire size lies in
+/// `OBF_PUNCH_MIN_LEN..=OBF_PUNCH_MAX_LEN` (29..=69 bytes).
+pub fn encode_obf_punch_probe(
+    key: &[u8; 32],
+    kind: u8,
+    token: &[u8; 16],
+    nonce: &[u8; 8],
+    pad_len: usize,
+) -> Vec<u8> {
+    let effective_pad = pad_len.min(OBF_PUNCH_MAX_PAD);
+    let payload_len = 1 + 16 + effective_pad;
+    let total_len = OBF_PUNCH_NONCE_LEN + payload_len + OBF_PUNCH_MAC_LEN;
+    let mask = obf_prf_block(key, nonce, 0x4d53_4b31, total_len);
+
+    let mut plain = vec![0u8; payload_len];
+    plain[0] = kind;
+    plain[1..17].copy_from_slice(token);
+    if effective_pad > 0 {
+        rand::thread_rng().fill(&mut plain[17..]);
+    }
+
+    let mut masked = Vec::with_capacity(payload_len);
+    for (i, b) in plain.into_iter().enumerate() {
+        masked.push(b ^ mask[i]);
+    }
+    let mac = obf_punch_mac(key, nonce, &masked);
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(nonce);
+    out.extend_from_slice(&masked);
+    out.extend_from_slice(&mac);
+    out
+}
+
+/// Decodes and authenticates an obfuscated hole-punch probe packet created by
+/// [`encode_obf_punch_probe`], returning `(kind, token)` on success.
+pub fn decode_obf_punch_probe(key: &[u8; 32], buf: &[u8]) -> Option<(u8, [u8; 16])> {
+    if buf.len() < OBF_PUNCH_MIN_LEN || buf.len() > OBF_PUNCH_MAX_LEN {
+        return None;
+    }
+    let nonce: &[u8; 8] = buf[..OBF_PUNCH_NONCE_LEN].try_into().ok()?;
+    let masked_end = buf.len() - OBF_PUNCH_MAC_LEN;
+    let masked = &buf[OBF_PUNCH_NONCE_LEN..masked_end];
+    let mac_recv = &buf[masked_end..];
+    let mac_expected = obf_punch_mac(key, nonce, masked);
+
+    let mut diff = 0u8;
+    for i in 0..OBF_PUNCH_MAC_LEN {
+        diff |= mac_expected[i] ^ mac_recv[i];
+    }
+    if diff != 0 {
+        return None;
+    }
+
+    let mask = obf_prf_block(key, nonce, 0x4d53_4b31, buf.len());
+    let kind = masked[0] ^ mask[0];
+    if kind != PROBE_KIND_SYN && kind != PROBE_KIND_ACK {
+        return None;
+    }
+    let mut token = [0u8; 16];
+    for i in 0..16 {
+        token[i] = masked[1 + i] ^ mask[1 + i];
+    }
     Some((kind, token))
 }
 

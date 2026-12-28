@@ -1,10 +1,12 @@
 pub mod config;
+pub mod genome;
 pub mod handshake;
 pub mod replay;
 pub mod session;
 pub mod table;
 
 pub use config::ObfConfig;
+pub use genome::{score_fitness, EvolutionaryEngine, FitnessSample, ObfGenome};
 pub use handshake::{respond_handshake, InitiatorHandshake};
 pub use replay::ReplayWindow;
 pub use session::{

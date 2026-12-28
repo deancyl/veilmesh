@@ -2,13 +2,14 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use core_nat::{
-    classify_candidates, classify_nat, decode_punch_probe, decode_stun_message,
-    encode_binding_request, encode_binding_response, encode_punch_probe, execute_punch_plan,
-    execute_sym_predict_spray, execute_udp_cone_punch, has_global_ipv6, infer_port_stride,
-    is_global_ipv6, plan_strategies, predict_next_ports, prefer_ipv6_direct,
-    probe_direct_upgrade, probe_dual_port_reflector, CandidateKind, DualPortReflector,
-    NatProbeObservations, NatType, PunchCapabilities, PunchOutcome, PunchPlanContext, PunchState,
-    PunchStateMachine, PunchStrategy, UpgradeToDirectConfig, PROBE_KIND_ACK, PROBE_KIND_SYN,
+    classify_candidates, classify_nat, decode_obf_punch_probe, decode_punch_probe,
+    decode_stun_message, encode_binding_request, encode_binding_response, encode_obf_punch_probe,
+    encode_punch_probe, execute_punch_plan, execute_sym_predict_spray, execute_udp_cone_punch,
+    has_global_ipv6, infer_port_stride, is_global_ipv6, plan_strategies, predict_next_ports,
+    prefer_ipv6_direct, probe_direct_upgrade, probe_dual_port_reflector, CandidateKind,
+    DualPortReflector, NatProbeObservations, NatType, PunchCapabilities, PunchOutcome,
+    PunchPlanContext, PunchState, PunchStateMachine, PunchStrategy, UpgradeToDirectConfig,
+    OBF_PUNCH_MAX_LEN, OBF_PUNCH_MIN_LEN, PROBE_KIND_ACK, PROBE_KIND_SYN, PUNCH_PROBE_MAGIC,
     STUN_MAGIC_COOKIE,
 };
 
@@ -414,4 +415,73 @@ async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
     let _ = tx.send(true);
     peer_task.abort();
     assert_eq!(upgraded, Some(peer_addr));
+}
+
+#[test]
+fn obf_punch_probe_roundtrip_auth_and_dpi_indistinguishability() {
+    let key = [0x42u8; 32];
+    let wrong_key = [0x99u8; 32];
+    let token = [0xABu8; 16];
+    let nonce_a = [1, 2, 3, 4, 5, 6, 7, 8];
+    let nonce_b = [9, 8, 7, 6, 5, 4, 3, 2];
+
+    let pkt_syn = encode_obf_punch_probe(&key, PROBE_KIND_SYN, &token, &nonce_a, 0);
+    assert_eq!(pkt_syn.len(), OBF_PUNCH_MIN_LEN);
+    assert_eq!(
+        decode_obf_punch_probe(&key, &pkt_syn),
+        Some((PROBE_KIND_SYN, token))
+    );
+
+    let pkt_ack = encode_obf_punch_probe(&key, PROBE_KIND_ACK, &token, &nonce_b, 40);
+    assert_eq!(pkt_ack.len(), OBF_PUNCH_MAX_LEN);
+    assert_eq!(
+        decode_obf_punch_probe(&key, &pkt_ack),
+        Some((PROBE_KIND_ACK, token))
+    );
+
+    // Oversized pad_len clamps to OBF_PUNCH_MAX_LEN (69 bytes).
+    let pkt_clamped = encode_obf_punch_probe(&key, PROBE_KIND_SYN, &token, &nonce_a, 200);
+    assert_eq!(pkt_clamped.len(), OBF_PUNCH_MAX_LEN);
+    assert_eq!(
+        decode_obf_punch_probe(&key, &pkt_clamped),
+        Some((PROBE_KIND_SYN, token))
+    );
+
+    // Wire bytes must never contain plaintext `VMP1` magic.
+    for pkt in [&pkt_syn, &pkt_ack, &pkt_clamped] {
+        assert!(
+            !pkt.windows(PUNCH_PROBE_MAGIC.len())
+                .any(|w| w == PUNCH_PROBE_MAGIC),
+            "obfuscated punch probe must not contain VMP1 magic"
+        );
+    }
+
+    // Wrong key fails authentication.
+    assert_eq!(decode_obf_punch_probe(&wrong_key, &pkt_syn), None);
+
+    // Flipping any single byte fails authentication.
+    for idx in 0..pkt_syn.len() {
+        let mut tampered = pkt_syn.clone();
+        tampered[idx] ^= 0x01;
+        assert_eq!(
+            decode_obf_punch_probe(&key, &tampered),
+            None,
+            "tampered byte at index {idx} must be rejected"
+        );
+    }
+
+    // Truncated or oversized packets are rejected.
+    assert_eq!(decode_obf_punch_probe(&key, &pkt_syn[..pkt_syn.len() - 1]), None);
+    let mut too_long = pkt_ack.clone();
+    too_long.push(0x00);
+    assert_eq!(decode_obf_punch_probe(&key, &too_long), None);
+
+    // Invalid kind byte is rejected even with matching MAC.
+    let pkt_bad_kind = encode_obf_punch_probe(&key, 0x99, &token, &nonce_a, 8);
+    assert_eq!(decode_obf_punch_probe(&key, &pkt_bad_kind), None);
+
+    // Different nonce/pad produce different wire lengths and ciphertext bytes.
+    let pkt_var = encode_obf_punch_probe(&key, PROBE_KIND_SYN, &token, &nonce_b, 12);
+    assert_ne!(pkt_var.len(), pkt_syn.len());
+    assert_ne!(&pkt_var[8..25], &pkt_syn[8..25]);
 }

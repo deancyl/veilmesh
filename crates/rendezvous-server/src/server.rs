@@ -1,15 +1,21 @@
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
 use core_stealthtls::{AcceptOutcome, StealthServerConfig, StealthStream, StealthWriter};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::protocol::{
     current_unix_sec, encode_frame, verify_policy_put, verify_registration_with_bucket,
-    ClientMessage, FrameBuffer, ServerMessage,
+    ClientMessage, FrameBuffer, ServerMessage, SplitOutboundPayload,
+    MAX_SPLIT_OUTBOUND_RESPONSE_BYTES,
 };
 use crate::state::RendezvousState;
 
 const OUTBOUND_QUEUE_CAP: usize = 64;
+const SPLIT_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 pub struct RendezvousConfig {
@@ -21,13 +27,21 @@ pub struct RendezvousConfig {
 }
 
 pub async fn run_server(listener: TcpListener, config: RendezvousConfig) -> std::io::Result<()> {
+    run_server_with_options(listener, config, false).await
+}
+
+pub async fn run_server_with_options(
+    listener: TcpListener,
+    config: RendezvousConfig,
+    allow_loopback_for_test: bool,
+) -> std::io::Result<()> {
     let state = RendezvousState::new();
     loop {
         let (tcp, peer_addr) = listener.accept().await?;
         let cfg = config.clone();
         let st = state.clone();
         tokio::spawn(async move {
-            if let Err(err) = handle_connection(tcp, cfg, st).await {
+            if let Err(err) = handle_connection(tcp, cfg, st, allow_loopback_for_test).await {
                 debug!(%peer_addr, ?err, "connection closed with error");
             }
         });
@@ -38,6 +52,7 @@ async fn handle_connection(
     tcp: TcpStream,
     config: RendezvousConfig,
     state: RendezvousState,
+    allow_loopback_for_test: bool,
 ) -> Result<(), String> {
     let outcome = StealthStream::accept_or_fallback(tcp, &config.stealth)
         .await
@@ -204,13 +219,19 @@ async fn handle_connection(
                         }
                     }
                 }
-                ClientMessage::SplitOutboundRequest { .. } => {
+                ClientMessage::SplitOutboundRequest {
+                    request_id,
+                    e2ee_envelope,
+                } => {
                     if !config.enable_split_outbound {
                         ServerMessage::SplitOutboundDisabled
                     } else {
-                        ServerMessage::Error {
-                            message: "split outbound execution not yet wired".into(),
-                        }
+                        handle_split_outbound(
+                            &request_id,
+                            &e2ee_envelope,
+                            allow_loopback_for_test,
+                        )
+                        .await
                     }
                 }
             };
@@ -255,4 +276,182 @@ async fn run_writer(mut writer: StealthWriter, mut out_rx: mpsc::Receiver<Server
         }
     }
     let _ = writer.send_close().await;
+}
+
+pub fn is_forbidden_ip(ip: IpAddr, allow_loopback_for_test: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            if v4.is_loopback() {
+                return !allow_loopback_for_test;
+            }
+            v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
+                || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ip(IpAddr::V4(v4), allow_loopback_for_test);
+            }
+            if v6.is_loopback() {
+                return !allow_loopback_for_test;
+            }
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unicast_link_local()
+                || v6.is_unique_local()
+        }
+    }
+}
+
+async fn handle_split_outbound(
+    request_id: &str,
+    e2ee_envelope: &str,
+    allow_loopback_for_test: bool,
+) -> ServerMessage {
+    let payload: SplitOutboundPayload = match serde_json::from_str(e2ee_envelope) {
+        Ok(p) => p,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: format!("invalid split outbound payload: {err}"),
+            };
+        }
+    };
+
+    let host = payload.host.trim();
+    if host.is_empty() || payload.port == 0 {
+        return ServerMessage::Error {
+            message: "split outbound target host and non-zero port are required".into(),
+        };
+    }
+
+    let req_bytes = match hex::decode(&payload.request_hex) {
+        Ok(b) => b,
+        Err(err) => {
+            return ServerMessage::Error {
+                message: format!("invalid split outbound request_hex: {err}"),
+            };
+        }
+    };
+
+    let target_addr: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip, allow_loopback_for_test) {
+            return ServerMessage::Error {
+                message: format!("SSRF blocked: destination IP {ip} is not allowed"),
+            };
+        }
+        SocketAddr::new(ip, payload.port)
+    } else {
+        let resolved = match tokio::time::timeout(
+            SPLIT_OUTBOUND_TIMEOUT,
+            lookup_host((host, payload.port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            Ok(Err(err)) => {
+                return ServerMessage::Error {
+                    message: format!("split outbound DNS lookup failed: {err}"),
+                };
+            }
+            Err(_) => {
+                return ServerMessage::Error {
+                    message: "split outbound DNS lookup timed out".into(),
+                };
+            }
+        };
+
+        if resolved.is_empty() {
+            return ServerMessage::Error {
+                message: "split outbound DNS lookup returned no addresses".into(),
+            };
+        }
+        if let Some(bad) = resolved
+            .iter()
+            .find(|addr| is_forbidden_ip(addr.ip(), allow_loopback_for_test))
+        {
+            return ServerMessage::Error {
+                message: format!("SSRF blocked: resolved IP {} is not allowed", bad.ip()),
+            };
+        }
+        resolved[0]
+    };
+
+    let mut outbound = match tokio::time::timeout(
+        SPLIT_OUTBOUND_TIMEOUT,
+        TcpStream::connect(target_addr),
+    )
+    .await
+    {
+        Ok(Ok(sock)) => sock,
+        Ok(Err(err)) => {
+            return ServerMessage::Error {
+                message: format!("split outbound connect failed: {err}"),
+            };
+        }
+        Err(_) => {
+            return ServerMessage::Error {
+                message: "split outbound connect timed out".into(),
+            };
+        }
+    };
+
+    if !req_bytes.is_empty() {
+        let write_res = tokio::time::timeout(SPLIT_OUTBOUND_TIMEOUT, async {
+            outbound.write_all(&req_bytes).await?;
+            outbound.flush().await
+        })
+        .await;
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return ServerMessage::Error {
+                    message: format!("split outbound write failed: {err}"),
+                };
+            }
+            Err(_) => {
+                return ServerMessage::Error {
+                    message: "split outbound write timed out".into(),
+                };
+            }
+        }
+    }
+
+    let mut resp_bytes = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        if resp_bytes.len() >= MAX_SPLIT_OUTBOUND_RESPONSE_BYTES {
+            truncated = true;
+            break;
+        }
+        let remaining = MAX_SPLIT_OUTBOUND_RESPONSE_BYTES - resp_bytes.len();
+        let read_len = buf.len().min(remaining);
+        match tokio::time::timeout(SPLIT_OUTBOUND_TIMEOUT, outbound.read(&mut buf[..read_len]))
+            .await
+        {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => resp_bytes.extend_from_slice(&buf[..n]),
+            Ok(Err(err)) => {
+                return ServerMessage::Error {
+                    message: format!("split outbound read failed: {err}"),
+                };
+            }
+            Err(_) => {
+                return ServerMessage::Error {
+                    message: "split outbound read timed out".into(),
+                };
+            }
+        }
+    }
+
+    ServerMessage::SplitOutboundResponse {
+        request_id: request_id.to_string(),
+        response_hex: hex::encode(&resp_bytes),
+        truncated,
+    }
 }

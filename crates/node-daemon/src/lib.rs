@@ -3,6 +3,7 @@ pub mod config;
 pub mod openwrt_fw4;
 pub mod rendezvous_client;
 pub mod runtime;
+pub mod split_outbound;
 pub mod state;
 
 pub use api::serve_http;

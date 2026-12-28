@@ -7,13 +7,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, VirtualAddrs};
+use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, SignedPolicyDocument, VirtualAddrs};
 use core_mesh::{ExitResolver, LinkMetrics, MeshRouter};
 use core_nat::{
-    decode_punch_probe, encode_punch_probe, PROBE_KIND_ACK, PROBE_KIND_SYN, STUN_MAGIC_COOKIE,
+    decode_obf_punch_probe, encode_obf_punch_probe, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
+    PROBE_KIND_SYN, STUN_MAGIC_COOKIE,
 };
 use core_obfudp::{
-    respond_handshake, FrameType, InitiatorHandshake, ObfConfig, RelayPacket, SessionTable,
+    respond_handshake, FrameType, InitiatorHandshake, ObfConfig, ObfGenome, RelayPacket,
+    SessionTable,
 };
 use core_tun::{TunDevice, WindowsExitRouteGuard};
 use tokio::net::UdpSocket;
@@ -26,6 +28,57 @@ use crate::rendezvous_client::{EndpointTier, PathFitness};
 
 /// Default hop limit for domestic `FrameType::RelayForward` packets.
 pub const DEFAULT_RELAY_TTL: u8 = 8;
+
+/// Derive the domain-separated 32-byte key used to authenticate and mask obfuscated
+/// UDP hole-punch probes (zero plaintext `VMP1` magic on wire).
+pub fn derive_punch_probe_key(
+    network_id: &[u8; 32],
+    network_key: Option<&[u8; 32]>,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veilmesh-obf-punch-v2");
+    hasher.update(network_key.unwrap_or(network_id));
+    *hasher.finalize().as_bytes()
+}
+
+/// Encode a variable-length, high-entropy obfuscated hole-punch probe with random
+/// 8-byte nonce and random padding (`0..=OBF_PUNCH_MAX_PAD`).
+pub fn build_obf_punch_probe(key: &[u8; 32], kind: u8, token: &[u8; 16]) -> Vec<u8> {
+    use rand::RngCore;
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut pad_byte = [0u8; 1];
+    rand::rngs::OsRng.fill_bytes(&mut pad_byte);
+    let pad_len = (pad_byte[0] as usize) % (OBF_PUNCH_MAX_PAD + 1);
+    encode_obf_punch_probe(key, kind, token, &nonce, pad_len)
+}
+
+/// Wire prefix for `FrameType::Control` policy gossip payloads (`b"VMPOL1" || json(SignedPolicyDocument)`).
+pub const POLICY_GOSSIP_MAGIC: &[u8; 6] = b"VMPOL1";
+
+/// Broadcast event emitted when the local node accepts a new `SignedPolicyDocument`.
+#[derive(Debug, Clone)]
+pub struct PolicySyncEvent {
+    pub signed: SignedPolicyDocument,
+    pub source: String,
+    pub root_pubkey: [u8; 32],
+    pub rdv_signature_hex: Option<String>,
+}
+
+/// Encode a `SignedPolicyDocument` into a `FrameType::Control` gossip payload.
+pub fn encode_policy_gossip_frame(doc: &SignedPolicyDocument) -> Option<Vec<u8>> {
+    let body = serde_json::to_vec(doc).ok()?;
+    let mut out = Vec::with_capacity(POLICY_GOSSIP_MAGIC.len() + body.len());
+    out.extend_from_slice(POLICY_GOSSIP_MAGIC);
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Decode a `FrameType::Control` gossip payload into a `SignedPolicyDocument`.
+pub fn decode_policy_gossip_frame(payload: &[u8]) -> Option<SignedPolicyDocument> {
+    let rest = payload.strip_prefix(POLICY_GOSSIP_MAGIC)?;
+    serde_json::from_slice(rest).ok()
+}
 
 /// Interval for pruning expired draining rekey slots from `SessionTable`.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
@@ -128,10 +181,14 @@ pub struct SharedDataPlane {
     pub pending_handshakes: Arc<Mutex<Vec<PendingHandshake>>>,
     pub local_x25519_secret: Arc<RwLock<[u8; 32]>>,
     pub network_psk: Arc<RwLock<[u8; 32]>>,
+    pub punch_network_key: Arc<RwLock<Option<[u8; 32]>>>,
     pub mesh_cidr_v4: Arc<RwLock<Ipv4Cidr>>,
     pub peer_endpoints: Arc<RwLock<HashMap<NodeId, PathFitness>>>,
     pub rendezvous_connected: Arc<AtomicBool>,
     pub exit_route_guard: Arc<Mutex<Option<WindowsExitRouteGuard>>>,
+    pub policy_broadcast_tx: broadcast::Sender<PolicySyncEvent>,
+    pub inbound_policy_tx: broadcast::Sender<(SignedPolicyDocument, String)>,
+    pub local_policy_epoch: Arc<AtomicU64>,
 }
 
 impl SharedDataPlane {
@@ -159,6 +216,8 @@ impl SharedDataPlane {
         ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
 
         let (punch_events_tx, _) = broadcast::channel(64);
+        let (policy_broadcast_tx, _) = broadcast::channel(32);
+        let (inbound_policy_tx, _) = broadcast::channel(32);
         Self {
             sessions: Arc::new(Mutex::new(SessionTable::new(obf_cfg))),
             router: Arc::new(RwLock::new(MeshRouter::new(local_node_id))),
@@ -173,11 +232,20 @@ impl SharedDataPlane {
             pending_handshakes: Arc::new(Mutex::new(Vec::new())),
             local_x25519_secret: Arc::new(RwLock::new(local_x25519_secret)),
             network_psk: Arc::new(RwLock::new(psk)),
+            punch_network_key: Arc::new(RwLock::new(None)),
             mesh_cidr_v4: Arc::new(RwLock::new(mesh_cidr_v4)),
             peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
             rendezvous_connected: Arc::new(AtomicBool::new(false)),
             exit_route_guard: Arc::new(Mutex::new(None)),
+            policy_broadcast_tx,
+            inbound_policy_tx,
+            local_policy_epoch: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Return a compact diagnostic summary of the active baseline `ObfGenome`.
+    pub fn obf_genome_summary(&self) -> String {
+        ObfGenome::default_baseline().summary()
     }
 }
 
@@ -296,6 +364,9 @@ async fn run_pump_loop<T: TunDevice + 'static>(
     );
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut policy_rx = plane.policy_broadcast_tx.subscribe();
+    let mut last_gossiped_epoch: u64 = 0;
+
     {
         let table = plane.sessions.lock().await;
         plane
@@ -332,6 +403,19 @@ async fn run_pump_loop<T: TunDevice + 'static>(
             }
             _ = keepalive_tick.tick() => {
                 send_active_keepalives(&udp_sock, &plane).await;
+            }
+            ev = policy_rx.recv() => {
+                match ev {
+                    Ok(policy_ev) => {
+                        let epoch = policy_ev.signed.document.epoch;
+                        if epoch > last_gossiped_epoch {
+                            last_gossiped_epoch = epoch;
+                            gossip_policy_to_active_peers(&udp_sock, &plane, &policy_ev.signed).await;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {}
+                }
             }
             tun_res = tun.read_packet(&mut tun_buf) => {
                 match tun_res {
@@ -435,7 +519,8 @@ async fn initiate_missing_peer_handshakes(
         if let Err(e) = udp_sock.send_to(&msg1, peer.addr).await {
             trace!(error = %e, peer_addr = %peer.addr, "Failed to send ObfUDP H1 handshake");
         } else {
-            debug!(peer = %peer.node_id, peer_addr = %peer.addr, "Sent ObfUDP Noise_IK H1 handshake");
+            let genome = plane.obf_genome_summary();
+            debug!(peer = %peer.node_id, peer_addr = %peer.addr, genome = %genome, "Sent ObfUDP Noise_IK H1 handshake");
         }
     }
 }
@@ -450,6 +535,40 @@ async fn resolve_peer_send_addr(
         .get(&peer_id)
         .map(|pf| pf.endpoint)
         .unwrap_or(session_addr)
+}
+
+async fn gossip_policy_to_active_peers(
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+    signed: &SignedPolicyDocument,
+) {
+    let Some(control_payload) = encode_policy_gossip_frame(signed) else {
+        trace!(epoch = signed.document.epoch, "Failed to encode policy gossip Control frame");
+        return;
+    };
+    let peer_ids: Vec<[u8; 32]> = {
+        let map = plane.known_peers.read().await;
+        map.values().map(|p| *p.node_id.as_bytes()).collect()
+    };
+    let mut sent = 0usize;
+    for peer_id in peer_ids {
+        let frame_res = {
+            let mut table = plane.sessions.lock().await;
+            if table.active_receiver_index(&peer_id).is_none() {
+                continue;
+            }
+            table.encrypt_for_peer(&peer_id, FrameType::Control, &control_payload)
+        };
+        if let Ok((addr, frame)) = frame_res {
+            let send_addr = resolve_peer_send_addr(plane, NodeId::from_bytes(peer_id), addr).await;
+            if udp_sock.send_to(&frame, send_addr).await.is_ok() {
+                sent += 1;
+            }
+        }
+    }
+    if sent > 0 {
+        debug!(epoch = signed.document.epoch, peers = sent, "Gossiped policy via ObfUDP Control frame");
+    }
 }
 
 async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
@@ -641,12 +760,17 @@ async fn handle_udp_inbound<T: TunDevice>(
         return;
     }
 
-    // 2. Demux VMP1 UDP hole-punch probes (reply ACK on SYN and broadcast event).
-    if let Some((kind, token)) = decode_punch_probe(raw) {
+    // 2. Demux obfuscated key-authenticated UDP hole-punch probes (zero plaintext VMP1 on wire).
+    let probe_key = {
+        let psk = *plane.network_psk.read().await;
+        let nk = *plane.punch_network_key.read().await;
+        derive_punch_probe_key(&psk, nk.as_ref())
+    };
+    if let Some((kind, token)) = decode_obf_punch_probe(&probe_key, raw) {
         if kind == PROBE_KIND_SYN {
-            let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+            let ack = build_obf_punch_probe(&probe_key, PROBE_KIND_ACK, &token);
             if let Err(e) = udp_sock.send_to(&ack, src_addr).await {
-                trace!(error = %e, %src_addr, "Failed to reply VMP1 ACK");
+                trace!(error = %e, %src_addr, "Failed to reply obfuscated punch ACK");
             }
         }
         let _ = plane.punch_events_tx.send((src_addr, token, kind));
@@ -850,6 +974,20 @@ async fn handle_udp_inbound<T: TunDevice>(
                 }
             }
         }
-        FrameType::Keepalive | FrameType::Control | FrameType::ReflectProbe => {}
+        FrameType::Control => {
+            if let Some(signed) = decode_policy_gossip_frame(&pkt.payload) {
+                debug!(
+                    from = %sender_node,
+                    epoch = signed.document.epoch,
+                    "Received policy gossip Control frame"
+                );
+                let _ = plane
+                    .inbound_policy_tx
+                    .send((signed, "p2p_gossip".to_string()));
+            } else {
+                trace!(from = %sender_node, len = pkt.payload.len(), "Ignored unrecognized Control frame");
+            }
+        }
+        FrameType::Keepalive | FrameType::ReflectProbe => {}
     }
 }

@@ -8,11 +8,12 @@
 #[cfg(target_os = "android")]
 pub mod jni;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ffi::{c_void, CStr, CString};
+use std::net::SocketAddr;
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,8 +21,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use core_identity::{
     IdentityError, NetworkId, NodeId, NodeKeyPair, RootKeyPair, SignedPolicyDocument, VirtualAddrs,
 };
+use core_mesh::{LinkMetrics, MeshRouter};
+use core_obfudp::{
+    respond_handshake, FrameType, InitiatorHandshake, ObfConfig, SessionTable,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 /// Return codes for C-ABI functions.
 pub const VM_OK: i32 = 0;
@@ -73,7 +78,6 @@ pub struct VmMemoryStats {
 }
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // Invoked by platform UDP socket bind path on Android.
 struct ProtectCallback {
     func: unsafe extern "C" fn(fd: i32, user_data: *mut c_void) -> i32,
     user_data: usize,
@@ -85,17 +89,73 @@ struct PacketFlowCallback {
     user_data: usize,
 }
 
+#[cfg(unix)]
+fn socket_raw_fd(sock: &std::net::UdpSocket) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    sock.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn socket_raw_fd(sock: &std::net::UdpSocket) -> i32 {
+    use std::os::windows::io::AsRawSocket;
+    sock.as_raw_socket() as i32
+}
+
+#[cfg(not(any(unix, windows)))]
+fn socket_raw_fd(_sock: &std::net::UdpSocket) -> i32 {
+    -1
+}
+
+fn derive_network_psk(network_id: &NetworkId) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veilmesh-ffi-obfudp-psk-v2");
+    hasher.update(network_id.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+enum RuntimeControl {
+    UpdatePacketFlowCb(Option<PacketFlowCallback>),
+    UpdateExitNode(Option<NodeId>),
+    UpdateRevoked(BTreeSet<NodeId>),
+    #[cfg_attr(not(test), allow(dead_code))]
+    RegisterPeer {
+        node_id: NodeId,
+        x25519_pub: [u8; 32],
+        addr: SocketAddr,
+        initiate_handshake: bool,
+    },
+}
+
+struct RuntimeStartParams {
+    node_id: NodeId,
+    x25519_secret: [u8; 32],
+    psk: [u8; 32],
+    listen_addr: String,
+    pool_capacity: usize,
+    protect_cb: Option<ProtectCallback>,
+    packet_flow_cb: Option<PacketFlowCallback>,
+    exit_node: Option<NodeId>,
+    in_flight_outbound: Arc<AtomicUsize>,
+}
+
 /// Lightweight dedicated Tokio `current_thread` runtime tuned for mobile (<20 MiB RSS).
+/// Hosts a real `core-obfudp::SessionTable`, `core-mesh::MeshRouter`, and bound UDP socket.
 struct EngineRuntime {
     shutdown_tx: Option<oneshot::Sender<()>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    control_tx: mpsc::Sender<RuntimeControl>,
+    listen_addr: SocketAddr,
     join_handle: Option<JoinHandle<()>>,
     alive: Arc<AtomicBool>,
 }
 
 impl EngineRuntime {
-    fn start() -> Result<Self, i32> {
-        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    fn start(params: RuntimeStartParams) -> Result<Self, i32> {
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let (outbound_tx, mut outbound_rx) =
+            mpsc::channel::<Vec<u8>>(params.pool_capacity.clamp(1, MAX_POOL_CAPACITY_SLOTS));
+        let (control_tx, mut control_rx) = mpsc::channel::<RuntimeControl>(32);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr, i32>>();
         let alive = Arc::new(AtomicBool::new(false));
         let alive_worker = Arc::clone(&alive);
 
@@ -108,27 +168,225 @@ impl EngineRuntime {
                     .build()
                 {
                     Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e.to_string()));
+                    Err(_) => {
+                        let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
                         return;
                     }
                 };
-                alive_worker.store(true, Ordering::Release);
-                let _ = ready_tx.send(Ok(()));
+
+                let std_sock = match std::net::UdpSocket::bind(&params.listen_addr) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
+                        return;
+                    }
+                };
+                if std_sock.set_nonblocking(true).is_err() {
+                    let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
+                    return;
+                }
+                if let Some(protect) = params.protect_cb {
+                    let fd = socket_raw_fd(&std_sock);
+                    let rc = unsafe { (protect.func)(fd, protect.user_data as *mut c_void) };
+                    if rc != VM_OK {
+                        let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
+                        return;
+                    }
+                }
+                let local_addr = match std_sock.local_addr() {
+                    Ok(a) => a,
+                    Err(_) => {
+                        let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
+                        return;
+                    }
+                };
+
                 rt.block_on(async move {
-                    let _ = shutdown_rx.await;
+                    let socket = match tokio::net::UdpSocket::from_std(std_sock) {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let _ = ready_tx.send(Err(VM_ERR_INTERNAL));
+                            return;
+                        }
+                    };
+
+                    let obf_cfg = ObfConfig::derive_from_psk(&params.psk);
+                    let mut session_table = SessionTable::new(obf_cfg.clone());
+                    let mut router = MeshRouter::new(params.node_id);
+                    let mut peer_x25519_by_node: HashMap<NodeId, [u8; 32]> = HashMap::new();
+                    let mut node_by_x25519: HashMap<[u8; 32], NodeId> = HashMap::new();
+                    let mut pending_handshakes: HashMap<
+                        SocketAddr,
+                        (NodeId, [u8; 32], InitiatorHandshake),
+                    > = HashMap::new();
+                    let mut packet_flow_cb = params.packet_flow_cb;
+                    let mut exit_node = params.exit_node;
+                    let mut recv_buf = vec![0u8; POOL_SLOT_BYTES];
+
+                    alive_worker.store(true, Ordering::Release);
+                    let _ = ready_tx.send(Ok(local_addr));
+
+                    loop {
+                        tokio::select! {
+                            _ = &mut shutdown_rx => {
+                                break;
+                            }
+                            ctrl = control_rx.recv() => {
+                                let Some(ctrl) = ctrl else { break; };
+                                match ctrl {
+                                    RuntimeControl::UpdatePacketFlowCb(cb) => {
+                                        packet_flow_cb = cb;
+                                    }
+                                    RuntimeControl::UpdateExitNode(exit) => {
+                                        exit_node = exit;
+                                    }
+                                    RuntimeControl::UpdateRevoked(revoked) => {
+                                        router.set_revoked_nodes(revoked);
+                                    }
+                                    RuntimeControl::RegisterPeer {
+                                        node_id,
+                                        x25519_pub,
+                                        addr,
+                                        initiate_handshake,
+                                    } => {
+                                        peer_x25519_by_node.insert(node_id, x25519_pub);
+                                        node_by_x25519.insert(x25519_pub, node_id);
+                                        router.upsert_bidirectional_link(
+                                            params.node_id,
+                                            node_id,
+                                            LinkMetrics::direct(1),
+                                        );
+                                        if initiate_handshake {
+                                            let local_idx = session_table.allocate_index();
+                                            if let Ok((init, msg1)) = InitiatorHandshake::initiate(
+                                                obf_cfg.clone(),
+                                                params.psk,
+                                                params.x25519_secret,
+                                                x25519_pub,
+                                                local_idx,
+                                            ) {
+                                                pending_handshakes
+                                                    .insert(addr, (node_id, x25519_pub, init));
+                                                let _ = socket.send_to(&msg1, addr).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            pkt_opt = outbound_rx.recv() => {
+                                let Some(pkt) = pkt_opt else { break; };
+                                let target_opt = exit_node
+                                    .filter(|id| peer_x25519_by_node.contains_key(id))
+                                    .or_else(|| peer_x25519_by_node.keys().copied().next());
+                                if let Some(target) = target_opt {
+                                    let next_hop = router
+                                        .next_hop_for(&target)
+                                        .map(|r| r.next_hop)
+                                        .unwrap_or(target);
+                                    if let Some(peer_x25519) = peer_x25519_by_node.get(&next_hop) {
+                                        if let Ok((peer_addr, wire_frame)) =
+                                            session_table.encrypt_for_peer(
+                                                peer_x25519,
+                                                FrameType::IpPacket,
+                                                &pkt,
+                                            )
+                                        {
+                                            let _ = socket.send_to(&wire_frame, peer_addr).await;
+                                        }
+                                    }
+                                }
+                                params.in_flight_outbound.fetch_sub(1, Ordering::Release);
+                            }
+                            recv_res = socket.recv_from(&mut recv_buf) => {
+                                let Ok((n, src_addr)) = recv_res else {
+                                    continue;
+                                };
+                                let wire = &recv_buf[..n];
+                                if n < 4 {
+                                    continue;
+                                }
+                                if wire[0..4] == obf_cfg.h1 {
+                                    let local_idx = session_table.allocate_index();
+                                    if let Ok((msg2, resp_sess, peer_x25519)) = respond_handshake(
+                                        obf_cfg.clone(),
+                                        params.psk,
+                                        params.x25519_secret,
+                                        local_idx,
+                                        wire,
+                                    ) {
+                                        session_table.insert_session(
+                                            peer_x25519,
+                                            src_addr,
+                                            resp_sess,
+                                        );
+                                        if let Some(&peer_node) = node_by_x25519.get(&peer_x25519) {
+                                            router.upsert_bidirectional_link(
+                                                params.node_id,
+                                                peer_node,
+                                                LinkMetrics::direct(1),
+                                            );
+                                        }
+                                        let _ = socket.send_to(&msg2, src_addr).await;
+                                    }
+                                } else if wire[0..4] == obf_cfg.h2 {
+                                    if let Some((peer_node, peer_x25519, init)) =
+                                        pending_handshakes.remove(&src_addr)
+                                    {
+                                        if let Ok(init_sess) = init.finish(wire) {
+                                            session_table.insert_session(
+                                                peer_x25519,
+                                                src_addr,
+                                                init_sess,
+                                            );
+                                            router.upsert_bidirectional_link(
+                                                params.node_id,
+                                                peer_node,
+                                                LinkMetrics::direct(1),
+                                            );
+                                        }
+                                    }
+                                } else if wire[0..4] == obf_cfg.h3 {
+                                    if let Ok(dec) = session_table.decrypt_from_addr(wire, src_addr) {
+                                        if dec.frame_type == FrameType::IpPacket {
+                                            if let Some(cb) = packet_flow_cb {
+                                                unsafe {
+                                                    (cb.func)(
+                                                        dec.payload.as_ptr(),
+                                                        dec.payload.len(),
+                                                        cb.user_data as *mut c_void,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Drain any remaining outbound counters on shutdown.
+                    while outbound_rx.try_recv().is_ok() {
+                        params.in_flight_outbound.fetch_sub(1, Ordering::Release);
+                    }
+                    alive_worker.store(false, Ordering::Release);
                 });
-                alive_worker.store(false, Ordering::Release);
             })
             .map_err(|_| VM_ERR_INTERNAL)?;
 
         match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
+            Ok(Ok(listen_addr)) => Ok(Self {
                 shutdown_tx: Some(shutdown_tx),
+                outbound_tx,
+                control_tx,
+                listen_addr,
                 join_handle: Some(join_handle),
                 alive,
             }),
-            _ => {
+            Ok(Err(code)) => {
+                let _ = join_handle.join();
+                Err(code)
+            }
+            Err(_) => {
                 let _ = join_handle.join();
                 Err(VM_ERR_INTERNAL)
             }
@@ -147,6 +405,17 @@ impl EngineRuntime {
     fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
     }
+
+    fn try_send_control(&self, ctrl: RuntimeControl) -> bool {
+        self.control_tx.try_send(ctrl).is_ok()
+    }
+
+    fn try_send_outbound(&self, pkt: Vec<u8>) -> Result<(), i32> {
+        self.outbound_tx.try_send(pkt).map_err(|err| match err {
+            mpsc::error::TrySendError::Full(_) => VM_ERR_POOL_FULL,
+            mpsc::error::TrySendError::Closed(_) => VM_ERR_NOT_RUNNING,
+        })
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -158,6 +427,8 @@ struct EngineConfig {
     #[serde(default)]
     rendezvous_addr: Option<String>,
     #[serde(default)]
+    listen_addr: Option<String>,
+    #[serde(default)]
     packet_pool_capacity: Option<usize>,
 }
 
@@ -165,6 +436,7 @@ struct EngineConfig {
 struct EngineStatus {
     state: &'static str,
     runtime_active: bool,
+    udp_listen_addr: Option<String>,
     node_id: String,
     network_id: String,
     virtual_ipv4: String,
@@ -328,15 +600,18 @@ struct EngineState {
     virtual_addrs: VirtualAddrs,
     node_name: String,
     rendezvous_addr: Option<String>,
+    listen_addr: String,
     join_uri: Option<String>,
     exit_node: Option<NodeId>,
     tun_fd: Option<i32>,
     protect_cb: Option<ProtectCallback>,
     packet_flow_cb: Option<PacketFlowCallback>,
+    has_active_peer: bool,
     policy_epoch: u64,
     running: bool,
     started_at_sec: Option<u64>,
     runtime: Option<EngineRuntime>,
+    in_flight_outbound: Arc<AtomicUsize>,
     packet_pool: BoundedPacketPool,
 }
 
@@ -358,6 +633,10 @@ impl EngineState {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "veilmesh-client".to_string());
         let rendezvous_addr = cfg.rendezvous_addr.filter(|s| !s.trim().is_empty());
+        let listen_addr = cfg
+            .listen_addr
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "127.0.0.1:0".to_string());
 
         Ok(Self {
             network_id,
@@ -365,25 +644,38 @@ impl EngineState {
             virtual_addrs,
             node_name,
             rendezvous_addr,
+            listen_addr,
             join_uri: None,
             exit_node: None,
             tun_fd: None,
             protect_cb: None,
             packet_flow_cb: None,
+            has_active_peer: false,
             policy_epoch: 0,
             running: false,
             started_at_sec: None,
             runtime: None,
+            in_flight_outbound: Arc::new(AtomicUsize::new(0)),
             packet_pool: BoundedPacketPool::new(capacity),
         })
     }
 
+    fn memory_stats(&self) -> VmMemoryStats {
+        let mut stats = self.packet_pool.stats();
+        stats.pool_in_use_slots = stats
+            .pool_in_use_slots
+            .saturating_add(self.in_flight_outbound.load(Ordering::Acquire));
+        stats
+    }
+
     fn status(&self) -> EngineStatus {
-        let stats = self.packet_pool.stats();
+        let stats = self.memory_stats();
         let runtime_active = self.runtime.as_ref().is_some_and(EngineRuntime::is_alive);
+        let udp_listen_addr = self.runtime.as_ref().map(|rt| rt.listen_addr.to_string());
         EngineStatus {
             state: if self.running { "running" } else { "stopped" },
             runtime_active,
+            udp_listen_addr,
             node_id: self.node_keys.node_id().to_hex(),
             network_id: self.network_id.to_hex(),
             virtual_ipv4: self.virtual_addrs.ipv4.to_string(),
@@ -513,8 +805,9 @@ pub unsafe extern "C" fn vm_engine_start(engine: *mut VmEngine) -> i32 {
         let Some(key) = handle_key(engine) else {
             return VM_ERR_NULL;
         };
-        // Validate state before spawning a runtime thread.
-        {
+        // Snapshot startup parameters and release lock before spawning runtime
+        // so host callbacks (e.g. VmProtectSocketFn) never execute under the registry mutex.
+        let start_params = {
             let map = match registry().lock() {
                 Ok(guard) => guard,
                 Err(_) => return VM_ERR_INTERNAL,
@@ -525,9 +818,20 @@ pub unsafe extern "C" fn vm_engine_start(engine: *mut VmEngine) -> i32 {
             if state.running {
                 return VM_ERR_ALREADY_RUNNING;
             }
-        }
+            RuntimeStartParams {
+                node_id: state.node_keys.node_id(),
+                x25519_secret: *state.node_keys.x25519_secret_bytes(),
+                psk: derive_network_psk(&state.network_id),
+                listen_addr: state.listen_addr.clone(),
+                pool_capacity: state.packet_pool.capacity_slots,
+                protect_cb: state.protect_cb,
+                packet_flow_cb: state.packet_flow_cb,
+                exit_node: state.exit_node,
+                in_flight_outbound: Arc::clone(&state.in_flight_outbound),
+            }
+        };
 
-        let runtime = match EngineRuntime::start() {
+        let runtime = match EngineRuntime::start(start_params) {
             Ok(rt) => rt,
             Err(code) => return code,
         };
@@ -576,12 +880,18 @@ pub unsafe extern "C" fn vm_engine_stop(engine: *mut VmEngine) -> i32 {
                 return VM_ERR_NOT_RUNNING;
             }
             state.running = false;
+            state.has_active_peer = false;
             state.started_at_sec = None;
             state.packet_pool.release_all();
             state.runtime.take()
         };
         if let Some(rt) = runtime {
             rt.stop_and_join();
+        }
+        if let Ok(map) = registry().lock() {
+            if let Some(state) = map.get(&key) {
+                state.in_flight_outbound.store(0, Ordering::Release);
+            }
         }
         VM_OK
     }))
@@ -663,6 +973,9 @@ pub unsafe extern "C" fn vm_engine_set_packet_flow_callback(
             func,
             user_data: user_data as usize,
         });
+        if let Some(ref rt) = state.runtime {
+            let _ = rt.try_send_control(RuntimeControl::UpdatePacketFlowCb(state.packet_flow_cb));
+        }
         VM_OK
     }))
     .unwrap_or(VM_ERR_INTERNAL)
@@ -694,6 +1007,12 @@ pub unsafe extern "C" fn vm_engine_push_inbound_packet(
         }
         let slice = std::slice::from_raw_parts(data, len);
 
+        enum Dispatch {
+            Callback(PacketFlowCallback, Vec<u8>),
+            Queued,
+            SentToRuntime,
+        }
+
         let delivery = {
             let mut map = match registry().lock() {
                 Ok(guard) => guard,
@@ -702,20 +1021,39 @@ pub unsafe extern "C" fn vm_engine_push_inbound_packet(
             let Some(state) = map.get_mut(&key) else {
                 return VM_ERR_INVALID_HANDLE;
             };
-            if let Some(cb) = state.packet_flow_cb {
+            if state.running && state.has_active_peer {
+                if let Some(ref rt) = state.runtime {
+                    let in_flight = state.in_flight_outbound.load(Ordering::Acquire);
+                    if state.packet_pool.in_use.saturating_add(in_flight)
+                        >= state.packet_pool.capacity_slots
+                    {
+                        return VM_ERR_POOL_FULL;
+                    }
+                    let mut pkt = Vec::with_capacity(slice.len());
+                    pkt.extend_from_slice(slice);
+                    state.in_flight_outbound.fetch_add(1, Ordering::AcqRel);
+                    if let Err(code) = rt.try_send_outbound(pkt) {
+                        state.in_flight_outbound.fetch_sub(1, Ordering::Release);
+                        return code;
+                    }
+                    Dispatch::SentToRuntime
+                } else {
+                    return VM_ERR_NOT_RUNNING;
+                }
+            } else if let Some(cb) = state.packet_flow_cb {
                 match state.packet_pool.alloc_slot(slice) {
-                    Ok(slot) => Some((cb, slot)),
+                    Ok(slot) => Dispatch::Callback(cb, slot),
                     Err(code) => return code,
                 }
             } else {
                 if let Err(code) = state.packet_pool.enqueue(slice) {
                     return code;
                 }
-                None
+                Dispatch::Queued
             }
         };
 
-        if let Some((cb, slot)) = delivery {
+        if let Dispatch::Callback(cb, slot) = delivery {
             (cb.func)(slot.as_ptr(), slot.len(), cb.user_data as *mut c_void);
             if let Ok(mut map) = registry().lock() {
                 if let Some(state) = map.get_mut(&key) {
@@ -786,6 +1124,16 @@ pub unsafe extern "C" fn vm_engine_apply_policy_json(
             .document
             .exit_policy
             .resolve_exit_for(&state.node_keys.node_id());
+        if let Some(ref rt) = state.runtime {
+            let _ = rt.try_send_control(RuntimeControl::UpdateExitNode(state.exit_node));
+            let revoked: BTreeSet<NodeId> = signed
+                .document
+                .revoked_nodes
+                .iter()
+                .filter_map(|s| NodeId::from_hex(s).ok())
+                .collect();
+            let _ = rt.try_send_control(RuntimeControl::UpdateRevoked(revoked));
+        }
         VM_OK
     }))
     .unwrap_or(VM_ERR_INTERNAL)
@@ -859,6 +1207,9 @@ pub unsafe extern "C" fn vm_engine_set_exit_node(
             return VM_ERR_INVALID_HANDLE;
         };
         state.exit_node = parsed_exit;
+        if let Some(ref rt) = state.runtime {
+            let _ = rt.try_send_control(RuntimeControl::UpdateExitNode(state.exit_node));
+        }
         VM_OK
     }))
     .unwrap_or(VM_ERR_INTERNAL)
@@ -915,7 +1266,7 @@ pub unsafe extern "C" fn vm_engine_memory_stats(
         let Some(state) = map.get(&key) else {
             return VM_ERR_INVALID_HANDLE;
         };
-        *out_stats = state.packet_pool.stats();
+        *out_stats = state.memory_stats();
         VM_OK
     }))
     .unwrap_or(VM_ERR_INTERNAL)
@@ -1331,6 +1682,248 @@ mod tests {
             assert_eq!(stats.pool_capacity_slots, MAX_POOL_CAPACITY_SLOTS);
             assert!(stats.pool_budget_bytes < TARGET_RSS_LIMIT_BYTES);
             vm_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn protect_callback_is_triggered_on_start_and_enforces_failure() {
+        use std::sync::atomic::AtomicI32;
+
+        struct ProtectState {
+            calls: AtomicUsize,
+            last_fd: AtomicI32,
+            return_code: i32,
+        }
+
+        unsafe extern "C" fn on_protect(fd: i32, user_data: *mut c_void) -> i32 {
+            let st = &*(user_data as *const ProtectState);
+            st.calls.fetch_add(1, Ordering::AcqRel);
+            st.last_fd.store(fd, Ordering::Release);
+            st.return_code
+        }
+
+        unsafe {
+            let engine = vm_engine_create(std::ptr::null());
+            assert!(!engine.is_null());
+
+            let ok_state = ProtectState {
+                calls: AtomicUsize::new(0),
+                last_fd: AtomicI32::new(-1),
+                return_code: VM_OK,
+            };
+            assert_eq!(
+                vm_engine_set_protect_callback(
+                    engine,
+                    Some(on_protect),
+                    (&ok_state as *const ProtectState) as *mut c_void,
+                ),
+                VM_OK
+            );
+            assert_eq!(vm_engine_start(engine), VM_OK);
+            assert_eq!(ok_state.calls.load(Ordering::Acquire), 1);
+            assert!(ok_state.last_fd.load(Ordering::Acquire) >= 0);
+
+            let status = take_status_json(engine);
+            assert!(status["udp_listen_addr"].as_str().is_some());
+            assert_eq!(vm_engine_stop(engine), VM_OK);
+
+            // Non-zero return from protect must fail startup cleanly (anti-loop).
+            let fail_state = ProtectState {
+                calls: AtomicUsize::new(0),
+                last_fd: AtomicI32::new(-1),
+                return_code: -99,
+            };
+            assert_eq!(
+                vm_engine_set_protect_callback(
+                    engine,
+                    Some(on_protect),
+                    (&fail_state as *const ProtectState) as *mut c_void,
+                ),
+                VM_OK
+            );
+            assert_eq!(vm_engine_start(engine), VM_ERR_INTERNAL);
+            assert_eq!(fail_state.calls.load(Ordering::Acquire), 1);
+            let stopped = take_status_json(engine);
+            assert_eq!(stopped["state"], "stopped");
+            assert_eq!(stopped["runtime_active"], false);
+            assert!(stopped["udp_listen_addr"].is_null());
+
+            vm_engine_free(engine);
+        }
+    }
+
+    #[test]
+    fn dual_engine_real_udp_obfudp_bidirectional_data_plane() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct RxChannel {
+            tx: Mutex<mpsc::Sender<Vec<u8>>>,
+        }
+
+        unsafe extern "C" fn on_udp_decrypted(data: *const u8, len: usize, user_data: *mut c_void) {
+            let ch = &*(user_data as *const RxChannel);
+            let bytes = std::slice::from_raw_parts(data, len).to_vec();
+            if let Ok(tx) = ch.tx.lock() {
+                let _ = tx.send(bytes);
+            }
+        }
+
+        let root = RootKeyPair::generate();
+        let cfg = serde_json::json!({
+            "network_id_hex": root.network_id().to_hex(),
+            "node_name": "peer",
+            "listen_addr": "127.0.0.1:0",
+            "packet_pool_capacity": 64
+        });
+        let cfg_c = CString::new(cfg.to_string()).unwrap();
+
+        let (tx_a, rx_a) = mpsc::channel::<Vec<u8>>();
+        let (tx_b, rx_b) = mpsc::channel::<Vec<u8>>();
+        let ch_a = RxChannel { tx: Mutex::new(tx_a) };
+        let ch_b = RxChannel { tx: Mutex::new(tx_b) };
+
+        unsafe {
+            let eng_a = vm_engine_create(cfg_c.as_ptr());
+            let eng_b = vm_engine_create(cfg_c.as_ptr());
+            assert!(!eng_a.is_null() && !eng_b.is_null());
+
+            assert_eq!(
+                vm_engine_set_packet_flow_callback(
+                    eng_a,
+                    Some(on_udp_decrypted),
+                    (&ch_a as *const RxChannel) as *mut c_void,
+                ),
+                VM_OK
+            );
+            assert_eq!(
+                vm_engine_set_packet_flow_callback(
+                    eng_b,
+                    Some(on_udp_decrypted),
+                    (&ch_b as *const RxChannel) as *mut c_void,
+                ),
+                VM_OK
+            );
+
+            assert_eq!(vm_engine_start(eng_a), VM_OK);
+            assert_eq!(vm_engine_start(eng_b), VM_OK);
+
+            // Extract real bound UDP addresses and node identities from both engines.
+            let (node_a, xpub_a, addr_a, node_b, xpub_b, addr_b) = {
+                let map = registry().lock().unwrap();
+                let sa = map.get(&(eng_a as usize)).unwrap();
+                let sb = map.get(&(eng_b as usize)).unwrap();
+                (
+                    sa.node_keys.node_id(),
+                    sa.node_keys.x25519_public(),
+                    sa.runtime.as_ref().unwrap().listen_addr,
+                    sb.node_keys.node_id(),
+                    sb.node_keys.x25519_public(),
+                    sb.runtime.as_ref().unwrap().listen_addr,
+                )
+            };
+
+            // Register peers and trigger Noise-IK ObfUDP v2 handshake from A -> B.
+            {
+                let mut map = registry().lock().unwrap();
+                let sb = map.get_mut(&(eng_b as usize)).unwrap();
+                sb.has_active_peer = true;
+                assert!(sb.runtime.as_ref().unwrap().try_send_control(
+                    RuntimeControl::RegisterPeer {
+                        node_id: node_a,
+                        x25519_pub: xpub_a,
+                        addr: addr_a,
+                        initiate_handshake: false,
+                    }
+                ));
+
+                let sa = map.get_mut(&(eng_a as usize)).unwrap();
+                sa.has_active_peer = true;
+                assert!(sa.runtime.as_ref().unwrap().try_send_control(
+                    RuntimeControl::RegisterPeer {
+                        node_id: node_b,
+                        x25519_pub: xpub_b,
+                        addr: addr_b,
+                        initiate_handshake: true,
+                    }
+                ));
+            }
+
+            // Wait briefly for Noise-IK msg1/msg2 handshake completion over loopback UDP.
+            std::thread::sleep(Duration::from_millis(80));
+
+            // Push plaintext IP-like packet A -> B; verify B's VmPacketOutputFn receives it.
+            let pkt_ab = b"\x45\x00\x00\x20veilmesh-a-to-b-encrypted";
+            assert_eq!(
+                vm_engine_push_inbound_packet(eng_a, pkt_ab.as_ptr(), pkt_ab.len()),
+                VM_OK
+            );
+            let got_b = rx_b
+                .recv_timeout(Duration::from_secs(2))
+                .expect("B must receive decrypted packet from A over real UDP");
+            assert_eq!(got_b, pkt_ab);
+
+            // Reverse direction B -> A.
+            let pkt_ba = b"\x45\x00\x00\x20veilmesh-b-to-a-reply";
+            assert_eq!(
+                vm_engine_push_inbound_packet(eng_b, pkt_ba.as_ptr(), pkt_ba.len()),
+                VM_OK
+            );
+            let got_a = rx_a
+                .recv_timeout(Duration::from_secs(2))
+                .expect("A must receive decrypted reply from B over real UDP");
+            assert_eq!(got_a, pkt_ba);
+
+            // Pool counters must return to zero once packets are pumped out.
+            std::thread::sleep(Duration::from_millis(30));
+            let mut stats_a = VmMemoryStats::default();
+            let mut stats_b = VmMemoryStats::default();
+            assert_eq!(vm_engine_memory_stats(eng_a, &mut stats_a), VM_OK);
+            assert_eq!(vm_engine_memory_stats(eng_b, &mut stats_b), VM_OK);
+            assert_eq!(stats_a.pool_in_use_slots, 0);
+            assert_eq!(stats_b.pool_in_use_slots, 0);
+
+            vm_engine_free(eng_a);
+            vm_engine_free(eng_b);
+        }
+    }
+
+    #[test]
+    fn repeated_start_stop_destroy_zero_leak() {
+        let cfg = serde_json::json!({
+            "listen_addr": "127.0.0.1:0",
+            "packet_pool_capacity": 32
+        });
+        let cfg_c = CString::new(cfg.to_string()).unwrap();
+
+        unsafe {
+            for _ in 0..8 {
+                let engine = vm_engine_create(cfg_c.as_ptr());
+                assert!(!engine.is_null());
+
+                for _ in 0..3 {
+                    assert_eq!(vm_engine_start(engine), VM_OK);
+                    let running = take_status_json(engine);
+                    assert_eq!(running["runtime_active"], true);
+                    assert!(running["udp_listen_addr"].as_str().is_some());
+
+                    assert_eq!(vm_engine_stop(engine), VM_OK);
+                    let stopped = take_status_json(engine);
+                    assert_eq!(stopped["runtime_active"], false);
+                    assert!(stopped["udp_listen_addr"].is_null());
+
+                    let mut stats = VmMemoryStats::default();
+                    assert_eq!(vm_engine_memory_stats(engine, &mut stats), VM_OK);
+                    assert_eq!(stats.pool_in_use_slots, 0);
+                    assert_eq!(stats.pool_allocated_bytes, 0);
+                }
+
+                // Destroy while stopped, then confirm handle removed cleanly.
+                let key = engine as usize;
+                vm_engine_free(engine);
+                vm_engine_free(engine);
+                assert!(!registry().lock().unwrap().contains_key(&key));
+            }
         }
     }
 }

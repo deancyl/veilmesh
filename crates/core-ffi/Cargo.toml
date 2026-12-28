@@ -10,7 +10,10 @@ name = "veilmesh_ffi"
 crate-type = ["rlib", "staticlib", "cdylib"]
 
 [dependencies]
+blake3.workspace = true
 core-identity = { path = "../core-identity" }
+core-mesh = { path = "../core-mesh" }
+core-obfudp = { path = "../core-obfudp" }
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,10 +1,18 @@
-use core_identity::{verify_ed25519, NetworkId, NodeId};
+use core_identity::{verify_ed25519, NetworkId, NodeId, SignedPolicyDocument};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+pub const MAX_SPLIT_OUTBOUND_RESPONSE_BYTES: usize = 64 * 1024;
 pub const RDV_REG_DOMAIN: &[u8] = b"veilmesh-rdv-reg-v1";
 pub const RDV_POL_DOMAIN: &[u8] = b"veilmesh-rdv-pol-v1";
 pub const MAX_REG_CLOCK_SKEW_SEC: u64 = 120;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitOutboundPayload {
+    pub host: String,
+    pub port: u16,
+    pub request_hex: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEndpointEntry {
@@ -81,6 +89,11 @@ pub enum ServerMessage {
     },
     RelayDisabled,
     SplitOutboundDisabled,
+    SplitOutboundResponse {
+        request_id: String,
+        response_hex: String,
+        truncated: bool,
+    },
     Error {
         message: String,
     },
@@ -210,8 +223,10 @@ pub fn verify_registration_with_bucket(
 }
 
 /// Verifies an authenticated `PutPolicySnapshot` request by checking
-/// `NetworkId::from_root_public_key(&root_pubkey) == network_id` and the Ed25519
-/// signature over `policy_put_digest`, without inspecting policy plaintext.
+/// `NetworkId::from_root_public_key(&root_pubkey) == network_id` and either:
+/// 1. the Ed25519 signature over `policy_put_digest` (`veilmesh-rdv-pol-v1`, E2EE mailbox mode), or
+/// 2. a valid `core_identity::SignedPolicyDocument` JSON (`veilmesh-policy-v1` domain) matching
+///    `network_id`, `epoch`, and `signature_hex`.
 pub fn verify_policy_put(
     network_id_hex: &str,
     epoch: u64,
@@ -227,8 +242,30 @@ pub fn verify_policy_put(
     }
     let sig = decode_sig64_hex(signature_hex)?;
     let digest = policy_put_digest(&network_id, epoch, signed_e2ee_blob);
-    verify_ed25519(&root_pubkey, &digest, &sig)
-        .map_err(|_| "invalid policy signature".to_string())
+    if verify_ed25519(&root_pubkey, &digest, &sig).is_ok() {
+        return Ok(());
+    }
+
+    if let Ok(doc) = serde_json::from_str::<SignedPolicyDocument>(signed_e2ee_blob) {
+        if doc.document.network_id != network_id {
+            return Err("policy document network_id mismatch".to_string());
+        }
+        if doc.document.epoch != epoch {
+            return Err("policy document epoch mismatch".to_string());
+        }
+        if doc.signature != sig {
+            return Err("policy signature does not match document signature".to_string());
+        }
+        let doc_digest = doc
+            .document
+            .signing_digest()
+            .map_err(|e| format!("invalid policy document digest: {e}"))?;
+        if verify_ed25519(&root_pubkey, &doc_digest, &doc.signature).is_ok() {
+            return Ok(());
+        }
+    }
+
+    Err("invalid policy signature".to_string())
 }
 
 pub fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, serde_json::Error> {

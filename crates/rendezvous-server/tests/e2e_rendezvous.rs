@@ -1,7 +1,9 @@
-use core_identity::{NodeKeyPair, RootKeyPair};
+use core_identity::{NodeKeyPair, PolicyDocument, RootKeyPair};
 use core_nat::{probe_dual_port_reflector, DualPortReflector};
 use core_stealthtls::{PaddingScheme, StealthClientConfig, StealthServerConfig, StealthStream};
 use rand::rngs::OsRng;
+use rendezvous_server::protocol::SplitOutboundPayload;
+use rendezvous_server::server::run_server_with_options;
 use rendezvous_server::{
     current_unix_sec, encode_frame, policy_put_digest, registration_digest,
     registration_digest_with_bucket, run_server, ClientMessage, FrameBuffer, PeerEndpointEntry,
@@ -603,5 +605,251 @@ async fn live_vps_stealthtls_handshake_and_zero_knowledge_roundtrip() {
 
     println!(
         "LIVE_VPS_OK tcp_ms={tcp_ms} stealthtls_hs_ms={hs_ms} register_rtt_ms={reg_ms}"
+    );
+}
+
+#[tokio::test]
+async fn e2e_split_outbound_ssrf_guard_and_loopback_tcp_forward() {
+    let fallback_addr = spawn_mock_fallback().await;
+
+    // 1. Production mode (enable_split_outbound=true, allow_loopback_for_test=false)
+    // must block private & loopback targets via SSRF guard.
+    let sk_prod = StaticSecret::random_from_rng(OsRng);
+    let pk_prod = PublicKey::from(&sk_prod).to_bytes();
+    let short_id = *b"vmssrf01";
+
+    let prod_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prod_addr = prod_listener.local_addr().unwrap();
+    let prod_cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk_prod.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: true,
+    };
+    tokio::spawn(async move {
+        let _ = run_server(prod_listener, prod_cfg).await;
+    });
+
+    let prod_cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk_prod,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut prod_stream =
+        StealthStream::connect(TcpStream::connect(prod_addr).await.unwrap(), &prod_cli_cfg)
+            .await
+            .unwrap();
+
+    for blocked_host in ["192.168.1.1", "10.0.0.1", "127.0.0.1", "169.254.1.1", "::1"] {
+        let envelope = serde_json::to_string(&SplitOutboundPayload {
+            host: blocked_host.into(),
+            port: 80,
+            request_hex: hex::encode(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n"),
+        })
+        .unwrap();
+        send_req(
+            &mut prod_stream,
+            &ClientMessage::SplitOutboundRequest {
+                request_id: format!("ssrf-{blocked_host}"),
+                e2ee_envelope: envelope,
+            },
+        )
+        .await;
+        match recv_resp(&mut prod_stream).await {
+            ServerMessage::Error { message } => {
+                assert!(
+                    message.contains("SSRF blocked"),
+                    "expected SSRF blocked for {blocked_host}, got: {message}"
+                );
+            }
+            other => panic!("expected SSRF error for {blocked_host}, got: {other:?}"),
+        }
+    }
+
+    // 2. Test mode with allow_loopback_for_test=true forwards HTTP/TCP to loopback target.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut req_buf = [0u8; 512];
+            let n = sock.read(&mut req_buf).await.unwrap_or(0);
+            if n > 0 {
+                let body = b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\nLOOPBACK-TARGET!";
+                let _ = sock.write_all(body).await;
+                let _ = sock.flush().await;
+            }
+        }
+    });
+
+    let sk_test = StaticSecret::random_from_rng(OsRng);
+    let pk_test = PublicKey::from(&sk_test).to_bytes();
+    let test_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let test_srv_addr = test_listener.local_addr().unwrap();
+    let test_cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk_test.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: true,
+    };
+    tokio::spawn(async move {
+        let _ = run_server_with_options(test_listener, test_cfg, true).await;
+    });
+
+    let test_cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk_test,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut test_stream =
+        StealthStream::connect(TcpStream::connect(test_srv_addr).await.unwrap(), &test_cli_cfg)
+            .await
+            .unwrap();
+
+    let envelope = serde_json::to_string(&SplitOutboundPayload {
+        host: "127.0.0.1".into(),
+        port: target_addr.port(),
+        request_hex: hex::encode(b"GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"),
+    })
+    .unwrap();
+    send_req(
+        &mut test_stream,
+        &ClientMessage::SplitOutboundRequest {
+            request_id: "loopback-ok-1".into(),
+            e2ee_envelope: envelope,
+        },
+    )
+    .await;
+
+    match recv_resp(&mut test_stream).await {
+        ServerMessage::SplitOutboundResponse {
+            request_id,
+            response_hex,
+            truncated,
+        } => {
+            assert_eq!(request_id, "loopback-ok-1");
+            assert!(!truncated);
+            let body = hex::decode(response_hex).unwrap();
+            assert!(
+                String::from_utf8_lossy(&body).ends_with("LOOPBACK-TARGET!"),
+                "unexpected response body: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+        other => panic!("expected SplitOutboundResponse, got: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn e2e_dual_mode_policy_put_signed_document_json() {
+    let fallback_addr = spawn_mock_fallback().await;
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmpol001";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+    tokio::spawn(async move {
+        let _ = run_server(listener, cfg).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut stream =
+        StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+            .await
+            .unwrap();
+
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let net_id_hex = net_id.to_hex();
+    let root_pub_hex = hex::encode(root.public_key());
+
+    let doc = PolicyDocument::new(net_id, 3, current_unix_sec());
+    let signed = doc.sign(&root).unwrap();
+    let signed_json = serde_json::to_string(&signed).unwrap();
+    let sig_hex = hex::encode(signed.signature);
+
+    // 1. Tampered JSON (1 byte changed in issued_at / epoch) MUST be rejected.
+    let tampered_json = signed_json.replace("\"epoch\":3", "\"epoch\":4");
+    send_req(
+        &mut stream,
+        &ClientMessage::PutPolicySnapshot {
+            network_id: net_id_hex.clone(),
+            epoch: 3,
+            signed_e2ee_blob: tampered_json,
+            root_pubkey_hex: root_pub_hex.clone(),
+            signature_hex: sig_hex.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut stream).await,
+        ServerMessage::Error { .. }
+    ));
+
+    // 2. Epoch mismatch between envelope and document MUST be rejected.
+    send_req(
+        &mut stream,
+        &ClientMessage::PutPolicySnapshot {
+            network_id: net_id_hex.clone(),
+            epoch: 9,
+            signed_e2ee_blob: signed_json.clone(),
+            root_pubkey_hex: root_pub_hex.clone(),
+            signature_hex: sig_hex.clone(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        recv_resp(&mut stream).await,
+        ServerMessage::Error { .. }
+    ));
+
+    // 3. Valid SignedPolicyDocument JSON succeeds with doc.signature_hex.
+    send_req(
+        &mut stream,
+        &ClientMessage::PutPolicySnapshot {
+            network_id: net_id_hex.clone(),
+            epoch: 3,
+            signed_e2ee_blob: signed_json.clone(),
+            root_pubkey_hex: root_pub_hex,
+            signature_hex: sig_hex,
+        },
+    )
+    .await;
+    assert_eq!(recv_resp(&mut stream).await, ServerMessage::Ack);
+
+    // 4. GetPolicySnapshot returns the exact stored SignedPolicyDocument JSON.
+    send_req(
+        &mut stream,
+        &ClientMessage::GetPolicySnapshot {
+            network_id: net_id_hex.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::PolicySnapshot {
+            network_id: net_id_hex,
+            epoch: 3,
+            signed_e2ee_blob: signed_json,
+        }
     );
 }

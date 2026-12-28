@@ -5,9 +5,10 @@ pub mod reflector;
 pub mod stun;
 
 pub use executor::{
-    decode_punch_probe, encode_punch_probe, execute_punch_plan, execute_sym_predict_spray,
-    execute_udp_cone_punch, probe_direct_upgrade, PunchPlanContext, UpgradeToDirectConfig,
-    PROBE_KIND_ACK, PROBE_KIND_SYN, PUNCH_PROBE_LEN, PUNCH_PROBE_MAGIC,
+    decode_obf_punch_probe, decode_punch_probe, encode_obf_punch_probe, encode_punch_probe,
+    execute_punch_plan, execute_sym_predict_spray, execute_udp_cone_punch, probe_direct_upgrade,
+    PunchPlanContext, UpgradeToDirectConfig, OBF_PUNCH_MAX_LEN, OBF_PUNCH_MAX_PAD,
+    OBF_PUNCH_MIN_LEN, PROBE_KIND_ACK, PROBE_KIND_SYN, PUNCH_PROBE_LEN, PUNCH_PROBE_MAGIC,
 };
 pub use ipv6::{
     classify_candidates, classify_ip, has_global_ipv6, is_global_ipv6, prefer_ipv6_direct,

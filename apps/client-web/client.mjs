@@ -8,7 +8,7 @@ const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
 
 const DEFAULT_COMPETING_TUN_HINT =
-  "检测到本机正在运行其他代理软件的虚拟网卡（如 Clash / Mihomo / sing-box 的 198.18.0.1 FakeIP TUN），其更精细路由会覆盖 VeilMesh 出口路由。如需走家里路由器上网，请先暂时关闭其他代理软件的 TUN 模式。";
+  "检测到本机正在运行其他代理软件的虚拟网卡（如 Clash / Mihomo / sing-box 的 FakeIP TUN）。① 仅组网和平共存：只用内网互访时无需动原有代理；② 全流量走路由器出口：对方更精细路由（/3~/10 或 198.18.0.x）会覆盖 VeilMesh 出口路由，如需走家里路由器上网请先暂停其他代理的 TUN 模式。";
 
 /**
  * Validate a `veilmesh://join?...` URI format before submitting to POST /api/client/join.
@@ -242,12 +242,37 @@ export function normalizeClientStatus(raw) {
       : "仅设备互通（上网直连）";
 
   const competingTunDetected = Boolean(src.competing_tun_detected);
+  const competingTunRoutes = Array.isArray(src.competing_tun_routes)
+    ? src.competing_tun_routes.filter((r) => typeof r === "string" && r.trim()).map((r) => r.trim())
+    : [];
   const competingTunHint =
     typeof src.competing_tun_hint === "string" && src.competing_tun_hint.trim()
       ? src.competing_tun_hint.trim()
       : competingTunDetected
         ? DEFAULT_COMPETING_TUN_HINT
         : null;
+  const coexistenceMode =
+    src.coexistence_mode === "clean" ||
+    src.coexistence_mode === "mesh_coexist_ok" ||
+    src.coexistence_mode === "exit_conflict"
+      ? src.coexistence_mode
+      : !competingTunDetected
+        ? "clean"
+        : exitRoutesActive
+          ? "exit_conflict"
+          : "mesh_coexist_ok";
+  const coexistenceLabel =
+    coexistenceMode === "exit_conflict"
+      ? "全流量出口与代理 TUN 冲突"
+      : coexistenceMode === "mesh_coexist_ok"
+        ? "仅组网 · 与其他代理和平共存"
+        : "无冲突 · 可自由切换";
+  const coexistenceAdvice =
+    coexistenceMode === "exit_conflict"
+      ? "检测到其他代理 TUN 路由可能会覆盖 VeilMesh 的 /1 出口路由。建议先暂停 Clash/Mihomo/sing-box 的 TUN 模式，或点击「切回仅组网（和平共存）」。"
+      : coexistenceMode === "mesh_coexist_ok"
+        ? "当前仅用于虚拟内网组网互访，无需关闭原有代理软件（Clash/Mihomo/sing-box 可继续正常运行）；仅在开启「全流量走路由器出口」时需先暂停其他代理 TUN。"
+        : "未检测到冲突的代理虚拟网卡路由，可放心使用「仅组网」或「全流量走指定出口」。";
   const rendezvousConnected =
     typeof src.rendezvous_connected === "boolean" ? src.rendezvous_connected : null;
 
@@ -269,7 +294,11 @@ export function normalizeClientStatus(raw) {
     egressMode,
     egressModeLabel,
     competingTunDetected,
+    competingTunRoutes,
     competingTunHint,
+    coexistenceMode,
+    coexistenceLabel,
+    coexistenceAdvice,
     rendezvousConnected,
     activePeerEndpoints,
     peers,
@@ -371,6 +400,8 @@ export function createDemoClientStatus() {
     default_exit_node: null,
     exit_routes_active: false,
     competing_tun_detected: false,
+    competing_tun_routes: [],
+    coexistence_mode: "clean",
     competing_tun_hint: null,
     active_peer_endpoints: [
       {
@@ -504,13 +535,64 @@ function bootstrapClientUi() {
   function renderCompetingTunWarning(st) {
     const banner = el("competingTunBanner");
     if (!banner) return;
-    if (st.competingTunDetected) {
-      banner.hidden = false;
-      banner.className = "notice-banner warn";
-      banner.textContent = `⚠ 检测到冲突的本机代理虚拟网卡：${st.competingTunHint || DEFAULT_COMPETING_TUN_HINT}`;
-    } else {
+    banner.textContent = "";
+    if (!st.competingTunDetected) {
       banner.hidden = true;
-      banner.textContent = "";
+      return;
+    }
+
+    banner.hidden = false;
+    banner.className = st.coexistenceMode === "exit_conflict" ? "notice-banner danger" : "notice-banner warn";
+
+    const title = document.createElement("div");
+    title.className = "banner-title";
+    title.textContent =
+      st.coexistenceMode === "exit_conflict"
+        ? "⚠ 全流量出口与本机代理 TUN 存在路由冲突"
+        : "ℹ 检测到其他代理 TUN · 当前「仅组网」可和平共存（无需关闭原有代理）";
+    banner.appendChild(title);
+
+    const detail = document.createElement("div");
+    detail.textContent = st.competingTunHint || st.coexistenceAdvice || DEFAULT_COMPETING_TUN_HINT;
+    banner.appendChild(detail);
+
+    if (Array.isArray(st.competingTunRoutes) && st.competingTunRoutes.length > 0) {
+      const routesLine = document.createElement("div");
+      routesLine.className = "coexist-routes mono";
+      routesLine.textContent = `冲突路由：${st.competingTunRoutes.join(" · ")}`;
+      banner.appendChild(routesLine);
+    }
+
+    if (st.coexistenceMode === "exit_conflict") {
+      const actions = document.createElement("div");
+      actions.className = "banner-actions";
+      const btn = document.createElement("button");
+      btn.id = "btnSwitchMeshCoexist";
+      btn.type = "button";
+      btn.className = "btn btn-sm";
+      btn.textContent = "切回仅组网（和平共存）";
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          await applyClientExit(fetchJson, "direct", {
+            defaultExitNodeId: state.status.defaultExitNode,
+            peers: state.status.peers,
+            applySystemRoutes: false,
+          });
+          state.selectedExit = "direct";
+          const hint = el("exitHint");
+          if (hint) {
+            hint.textContent = "已切回仅组网模式，原有代理可继续正常运行。";
+          }
+          await refreshStatus();
+        } catch (err) {
+          showBanner(`切回仅组网失败：${err.message}`, "warn");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+      actions.appendChild(btn);
+      banner.appendChild(actions);
     }
   }
 
@@ -535,6 +617,10 @@ function bootstrapClientUi() {
     }
     if (el("valEgressMode")) {
       el("valEgressMode").textContent = st.egressModeLabel;
+    }
+    if (el("valCoexistence")) {
+      el("valCoexistence").textContent = st.coexistenceLabel;
+      el("valCoexistence").title = st.coexistenceAdvice;
     }
 
     el("valIpv4").textContent = st.ipv4;

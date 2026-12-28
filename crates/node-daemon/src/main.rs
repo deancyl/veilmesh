@@ -170,6 +170,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let policy_bridge_task = state.spawn_policy_sync_bridge(shutdown_rx.clone()).await;
     let rdv_bootstrap = state.rendezvous_bootstrap(&cfg).await?;
 
     #[cfg(target_os = "windows")]
@@ -248,6 +249,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = rdv_task {
         let _ = task.await;
     }
+    let _ = policy_bridge_task.await;
     if let Some(mut guard) = plane.exit_route_guard.lock().await.take() {
         guard.teardown();
     }

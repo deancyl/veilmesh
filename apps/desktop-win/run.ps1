@@ -84,8 +84,16 @@ function Get-CompetingProxyTunRoutes {
     try {
         $routes = Get-NetRoute -AddressFamily IPv4 -ErrorAction Stop | Where-Object {
             $_.DestinationPrefix -eq "198.18.0.0/15" -or
-            $_.NextHop -match '^198\.(18|19)\.'
-        }
+            $_.NextHop -match '^198\.(18|19)\.' -or
+            $_.NextHop -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.' -or
+            ($_.DestinationPrefix -match '/([3-9]|10)$' -and ($_.NextHop -match '^198\.(18|19)\.' -or $_.NextHop -match '^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.'))
+        } | ForEach-Object {
+            if ([string]::IsNullOrWhiteSpace($_.NextHop) -or $_.NextHop -eq "0.0.0.0") {
+                $_.DestinationPrefix
+            } else {
+                "$($_.DestinationPrefix) via $($_.NextHop)"
+            }
+        } | Sort-Object -Unique | Select-Object -First 8
         return @($routes)
     } catch {
         return @()
@@ -138,13 +146,25 @@ try {
     $isAdmin = Test-IsAdministrator
     $competingRoutes = Get-CompetingProxyTunRoutes
     $competingTunDetected = ($competingRoutes.Count -gt 0)
+    $coexistenceMode = if (-not $competingTunDetected) {
+        "clean"
+    } elseif ($ApplyExitRoutes) {
+        "exit_conflict"
+    } else {
+        "mesh_coexist_ok"
+    }
     $prelaunchWarnings = @()
 
     if (-not $isAdmin -and ($TunMode -eq "auto" -or $ApplyExitRoutes)) {
         $prelaunchWarnings += "当前未以管理员身份运行：创建 Windows 虚拟网卡 (WinTUN) 与安装全局出口路由需要管理员权限；无权限时程序将自动退回仅 API 模式。如需真实组网，请右键以管理员身份运行。"
     }
     if ($competingTunDetected) {
-        $prelaunchWarnings += "检测到本机存在冲突的 198.18.0.0/15 代理虚拟网卡路由（例如 Clash Verge / Mihomo / sing-box 的 FakeIP TUN），其更精细路由会覆盖 VeilMesh 的全局出口路由。如需走家里路由器上网，请先暂时关闭其他代理软件的 TUN 模式。"
+        $routeText = ($competingRoutes | Select-Object -First 4) -join ", "
+        if ($ApplyExitRoutes) {
+            $prelaunchWarnings += "检测到冲突的本机代理 TUN 路由（$routeText）。全流量走路由器出口时，对方更精细路由会覆盖 VeilMesh 的 /1 出口路由，请先暂停其他代理的 TUN 模式。"
+        } else {
+            $prelaunchWarnings += "检测到其他代理 TUN 路由（$routeText）。当前「仅组网」模式可与 Clash / Mihomo / sing-box 和平共存，无需关闭原有代理；仅在需要全流量走路由器出口时才需暂停其他代理 TUN。"
+        }
     }
 
     $browserExe = Find-AppBrowser
@@ -164,6 +184,8 @@ try {
             apply_exit_routes      = [bool]$ApplyExitRoutes
             is_admin               = $isAdmin
             competing_tun_detected = $competingTunDetected
+            competing_tun_routes   = $competingRoutes
+            coexistence_mode       = $coexistenceMode
             warnings               = $prelaunchWarnings
             script_dir             = $ScriptDir
             data_dir               = $DataDir

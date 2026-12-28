@@ -4,6 +4,60 @@
 
 ---
 
+## v0.1.5（2026-12-29）—— 抗审查明文特征归零、双 NAT 死锁与出口 Bug 根治、策略自动同步与演化引擎 v1
+
+> **一句话总结**：这一版通过真实抓包审计和双 NAT 内核沙箱闭环检测，把 **3 个上线必踩的硬核 Bug**（明文 `VMP1` 打洞包指纹、Linux 双 NAT `nf_conntrack` 源端口改写死锁、OpenWrt `masquerade` 被提前 `return` 跳过）一次性彻底根治；同时补齐了全网策略自动同步、`builtin_split` 出站转发、移动端 `core-ffi` 真实数据泵，并落地首批「基因编程 + 启发式算法 + 人类视角」升级。
+
+### 一、大白话解读：这版到底修掉了什么真坑、新增了什么能力？
+
+1. **抗审查彻底根治：消除线上明文 `VMP1` 打洞包指纹（`UDP_HITS=0`）**
+   - **白话**：首轮抓包审计抓出 12 个固定 21 字节、开头明文写着 `VMP1` 的 UDP 打洞包，审查规则一条就能认出来。这一版把打洞包改造成“每次长度随机、字节像纯随机噪声、没有固定暗号头”的高熵包，抓包零特征。
+   - **技术细节**：
+     - `crates/core-nat/src/executor.rs` 新增零依赖纯 Rust ARX 键控 PRF 编解码 `encode_obf_punch_probe` / `decode_obf_punch_probe`（线缆格式 `nonce[8] || masked(kind(1) || token[16] || pad[0..=40]) || mac[4]`，总长 `29..=69` 字节，常量时间 4B MAC 校验）。
+     - `crates/node-daemon/src/{runtime.rs, rendezvous_client.rs}` 全面切换至 `derive_punch_probe_key` + `build_obf_punch_probe`，线上明文 `VMP1` 包归零。
+     - 新增零依赖 C `AF_PACKET` 抓包审计脚本 `sandbox/test-dpi-stealth-audit.sh`：实测 **`PASS=14 FAIL=0`**（`TCP_HITS=0`、`UDP_HITS=0`、`ObfUDP` 香农熵 **`7.9362 bits/byte`**、变长 **`distinct=66`**, `min=33 max=1011`，三种主动探测 100% 透明回落或静默关闭）。
+2. **双 NAT 弱网打洞死锁根治：从“怎么调延迟都撞车”到“一次自动打通”**
+   - **白话**：两个普通家用/路由器 NAT 在弱网下同时打洞时，谁的包先到对方路由器，谁就会把对方路由器的连接记录弄脏，导致对方出口端口被偷偷改写，永远连不上。现在双方先发一个“只开自家门、不到达对方门口”的 `TTL=2` 探路包，等 120ms 再正式打洞，一次就稳稳连通。
+   - **技术细节**：
+     - `crates/node-daemon/src/rendezvous_client.rs` 新增 `OPENER_TTL_LOCK` 同步保护的 `send_low_ttl_openers`（无 `.await` 持锁、读取并无条件恢复 `orig_ttl`）：仅对公网 IPv4 候选发 `IP_TTL=2` 混淆 opener（穿过本端 NAT `masquerade` 建好源端口映射，在下一跳 WAN 路由器丢弃，绝不污染对端 `nf_conntrack`）。
+     - 统一 `spray_punch_syn_coordinated`：`120ms` 后发 2 包 `30ms` 间隔 burst 抗 3% 丢包，连续失败 2 次后退避 `35s`（超过 Linux 默认 30s UDP conntrack 超时）。
+3. **OpenWrt 出口转发内核级 Bug 修复（双 NAT HTTP 出口实测通包）**
+   - **白话**：之前把流量送进 OpenWrt 的 `vm0` 隧道后访问外网会超时。二分排查发现防火墙脚本里有一句提前返回的规则，把地址伪装（`masquerade`）跳过了，私网 IP 直接裸奔出公网导致回包找不到路。调整两行顺序后立刻打通，真机路由器已同步升级验证。
+   - **技术细节**：
+     - 修复 `openwrt/veilmesh-fw4.sh` `chain postrouting`：将 `iifname "${tun}" ... masquerade`（v4/v6）移至 `meta pkttype { host, broadcast, multicast } return` 之前，保留 `meta mark ${mark} return` 在最顶跳过 daemon 自身带标流量。
+     - 新增 `sandbox/test-full-closed-loop-netns.sh`（5 个隔离 `ip netns` + `tc netem delay 40ms 10ms loss 3%`）：使用原版未修改 `veilmesh-fw4.sh` 实测 **`PASS=16 FAIL=0`**，真实 HTTP 穿透出口返回 `HTTP/1.1 200 OK` / `VEILMESH_WAN_TARGET_OK src=203.0.113.2`，退出后 `table inet veilmesh` 与 `vm0` 原子清理无残留。
+4. **三大核心功能缺口补齐（策略同步 / 分流转发 / 移动端数据面）**
+   - **全网零知识策略自动同步**：`POST /api/policy` 后通过 `ObfUDP FrameType::Control`（`VMPOL1`）P2P gossip + `StealthTLS v2` 信令信箱（`PutPolicySnapshot` / `GetPolicySnapshot`）自动同步全网；`crates/rendezvous-server/src/protocol.rs` 升级 `verify_policy_put` 双模验签（保留 `veilmesh-rdv-pol-v1`，兼容 `SignedPolicyDocument` JSON `veilmesh-policy-v1` 域），拒绝篡改与 epoch 回滚；`POST /api/client/join` 切网时清理过期 `ip_to_node`。
+   - **内置 `builtin_split` 分流实装**：替换 `crates/rendezvous-server/src/server.rs` 占位代码，保持 `--enable-split-outbound=false` 默认关闭；开启时执行严格 SSRF 防护（拦截私网/回环/链路本地/CGNAT/FakeIP 及防 DNS rebinding）、5s 超时与 64 KiB 响应上限；新增 `crates/node-daemon/src/split_outbound.rs` 对接 `core-netstack` 分流规则。
+   - **移动端 `core-ffi` 真实数据面**：消除 `EngineRuntime::start()` 空转占位，接入真实 `core-obfudp::SessionTable` + `core-mesh::MeshRouter` + UDP Socket 双向数据泵、`VmProtectSocketFn`（Android `VpnService.protect` 防回环）与 `VmPacketOutputFn` 收包回调，保持 `<20 MiB` RSS 预算与有界包池（`<=256` slots）。
+5. **基因编程 + 启发式算法 + 人类视角升级**
+   - **演化混淆引擎 v1**：新建 `crates/core-obfudp/src/genome.rs`（纯 Rust clean-room 原创 `ObfGenome` + `FitnessSample` + `EvolutionaryEngine`），用确定性 `SplitMix64` 实现锦标赛选择、交叉变异与精英保留，25 代高丢包+阻断仿真验证单调收敛提升。
+   - **对称 NAT 步进预测喷射**：`crates/node-daemon/src/rendezvous_client.rs` 接通 `core_nat::infer_port_stride` / `predict_next_ports`，遇到 `SymmetricIncremental { stride }` 自动预测 `8..=16` 个有界去重端口并复用 `IP_TTL=2` opener + 高熵无特征打洞包。
+   - **Windows 竞争代理 TUN 和平共存 UX**：升级 `detect_competing_tun_proxy()` 精准采集 `/3`..`/10`、`198.18.0.0/15`、`100.64.0.0/10` 冲突路由，`GET /api/status`、`POST /api/client/exit`、`apps/client-web`、`apps/desktop-win/run.ps1` 明确区分「仅组网（与 Clash/代理和平共存）」与「全流量走出口节点」，并提供一键切回和平共存按钮。
+   - **全网调研与演进蓝图**：新增 `docs/WEAKNESS_AND_EVOLUTION_BLUEPRINT.md`，客观剖析当前 6 大弱点并梳理 Geneva、AmneziaWG 2.0、USENIX'23 豁免规则、REALITY/XHTTP、Hysteria2/MASQUE、Rosenpass、Tailscale、EasyTier、ZeroTier、Iroh 等理论对照与 P0/P1/P2 演进路线。
+
+### 二、实测验证汇总
+
+- **Windows Rust Workspace (`cargo test --workspace`)**：**`127 passed / 0 failed / 1 ignored`**（0 Rust 编译 warnings）
+- **Web 前端 (`node --test`)**：`panel.test.mjs` **`12/12`** + `client.test.mjs` **`9/9`**（合计 **`21/21`**）
+- **WSL2 四套内核/抓包沙箱**：
+  - `sandbox/test-dpi-stealth-audit.sh`：**`PASS=14 FAIL=0`**
+  - `sandbox/test-full-closed-loop-netns.sh`：**`PASS=16 FAIL=0`**
+  - `sandbox/test-nftables-openclash.sh`：**`PASS=22 FAIL=0`**
+  - `sandbox/test-nat-netem-topology.sh`：**`PASS=9 FAIL=0`**
+- **Windows 实进程探针 (`sandbox/test-windows-daemon-live.ps1`)**：**`PASS=12 FAIL=0`**
+- **真机升级与零回归**：物理 `iStoreOS 24.10.8` 已升级至 `v0.1.5` `.ipk`（`vm0` 正常、`masquerade` 顺序正确、`openclash_output` 置顶 `0x564d`）；境外 VPS 已无损升级 `veilmesh-rendezvous`（`vps-doctor.sh` **`OK=11 WARN=0 FAIL=0`**，EasyTier / Caddy / v2ray PID 未变）。
+- **GitHub Actions `v0.1.4`（Run `52336588209`）**：**`7/7 success`**（含 `Build iOS XCFramework (unsigned)`）。
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：暂存仓 / Git 跟踪代码与文档 **`0` 命中**。
+
+### 三、诚实边界（尚未真机验证，绝不虚标）
+
+- **Windows 全量走 OpenWrt 出口外网实测**：需在临时暂停本机其他代理 TUN（如 `198.18.0.x`）后复测确认公网出口 IP 与 DNS/IPv6 防泄露。
+- **Android / iOS 真机验证**：`core-ffi` 已接通真实 UDP 加密数据泵，但尚无物理手机装包测试（Wi-Fi ↔ 5G 切网、保活、iOS 50 MiB Jetsam 内存硬限）。
+- **真实 GFW 长期压测 & 跨运营商对称 NAT**：待后续公网长期观测与 5G 热点 ↔ 家庭宽带实测。
+
+---
+
 ## v0.1.4（2026-12-29）—— 首个完整正式预发布：三端实网自闭环 + GitHub CI 全绿 + 全平台大白话体验
 
 > **一句话总结**：这一版把 VeilMesh 从“能跑单测的原型”推进到了**Windows + OpenWrt/iStoreOS + 境外 VPS 三端真机全自动打洞联调跑通、GitHub Actions 构建转绿、普通人看一眼就能上手**的首个正式预发布（Pre-release）里程碑。

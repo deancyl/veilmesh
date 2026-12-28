@@ -177,11 +177,13 @@ fn ipv4_prefix_to_mask(prefix: u8) -> Ipv4Addr {
     Ipv4Addr::from(bits)
 }
 
-/// Report describing whether another local proxy/overlay TUN holds the default route.
+/// Report describing whether another local proxy/overlay TUN holds competing routes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompetingTunReport {
     pub detected: bool,
     pub gateway: Option<Ipv4Addr>,
+    pub competing_routes: Vec<String>,
+    pub coexistence_mode: String,
     pub hint_zh: String,
 }
 
@@ -195,23 +197,101 @@ pub fn is_competing_tun_ip(ip: Ipv4Addr) -> bool {
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn evaluate_competing_tun_gateway(next_hop: Option<Ipv4Addr>) -> CompetingTunReport {
-    if let Some(gw) = next_hop {
-        if is_competing_tun_ip(gw) {
-            return CompetingTunReport {
-                detected: true,
-                gateway: Some(gw),
-                hint_zh: format!(
-                    "检测到本机存在其他代理/虚拟网卡 TUN（下一跳 {gw}），其更精细路由（/3~/5）会覆盖 VeilMesh 的 /1 出口路由；测试 OpenWrt 出口时建议先暂停本机代理 TUN 模式。"
-                ),
+fn ipv4_mask_to_prefix(mask: Ipv4Addr) -> Option<u8> {
+    let bits = u32::from(mask);
+    let ones = bits.leading_ones();
+    let valid = if ones == 32 {
+        bits == u32::MAX
+    } else if ones == 0 {
+        bits == 0
+    } else {
+        bits == (u32::MAX << (32 - ones))
+    };
+    if valid {
+        Some(ones as u8)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn collect_competing_tun_routes(entries: &[ForwardRouteEntry]) -> Vec<String> {
+    let mut routes: Vec<String> = Vec::new();
+    for e in entries {
+        let Some(prefix) = ipv4_mask_to_prefix(e.mask) else {
+            continue;
+        };
+        let [a, b, _, _] = e.dest.octets();
+        let is_fakeip_dest = a == 198 && (b == 18 || b == 19);
+        let is_covering_next_hop = is_competing_tun_ip(e.next_hop) && prefix <= 15;
+        let is_fakeip_subnet = is_fakeip_dest && (8..=24).contains(&prefix);
+        if is_covering_next_hop || is_fakeip_subnet {
+            let label = if e.next_hop == Ipv4Addr::UNSPECIFIED {
+                format!("{}/{}", e.dest, prefix)
+            } else {
+                format!("{}/{} via {}", e.dest, prefix, e.next_hop)
             };
+            if !routes.contains(&label) {
+                routes.push(label);
+            }
         }
     }
-    CompetingTunReport {
-        detected: false,
-        gateway: None,
-        hint_zh: String::new(),
+    routes.sort();
+    routes.truncate(8);
+    routes
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn evaluate_competing_tun_entries(
+    best_next_hop: Option<Ipv4Addr>,
+    entries: &[ForwardRouteEntry],
+) -> CompetingTunReport {
+    let mut competing_routes = collect_competing_tun_routes(entries);
+    let gateway = best_next_hop
+        .filter(|gw| is_competing_tun_ip(*gw))
+        .or_else(|| {
+            entries
+                .iter()
+                .map(|e| e.next_hop)
+                .find(|gw| is_competing_tun_ip(*gw))
+        });
+
+    if gateway.is_none() && competing_routes.is_empty() {
+        return CompetingTunReport {
+            detected: false,
+            gateway: None,
+            competing_routes: Vec::new(),
+            coexistence_mode: "clean".to_string(),
+            hint_zh: String::new(),
+        };
     }
+
+    if competing_routes.is_empty() {
+        if let Some(gw) = gateway {
+            competing_routes.push(format!("default via {gw}"));
+        }
+    }
+
+    let route_summary = competing_routes.iter().take(4).cloned().collect::<Vec<_>>().join("、");
+    let gw_note = gateway
+        .map(|gw| format!("下一跳 {gw}，"))
+        .unwrap_or_default();
+    let hint_zh = format!(
+        "检测到本机存在其他代理/虚拟网卡 TUN（{gw_note}冲突路由：{route_summary}）。① 仅组网和平共存：仅用虚拟内网互访时无需动原有代理；② 全流量走路由器出口：对方更精细的覆盖路由（/3~/10 或 198.18.0.x）会抢占 VeilMesh 的 /1 出口路由，需先暂停其他代理的 TUN 模式。"
+    );
+
+    CompetingTunReport {
+        detected: true,
+        gateway,
+        competing_routes,
+        coexistence_mode: "mesh_coexist_ok".to_string(),
+        hint_zh,
+    }
+}
+
+#[cfg(test)]
+fn evaluate_competing_tun_gateway(next_hop: Option<Ipv4Addr>) -> CompetingTunReport {
+    evaluate_competing_tun_entries(next_hop, &[])
 }
 
 /// Routing table row used for pure-logic physical default gateway selection.
@@ -369,7 +449,7 @@ mod exit_guard {
 
     use super::{
         build_bypass_route_cmd, build_exit_route_cmds, build_exit_teardown_cmds,
-        decode_windows_console, evaluate_competing_tun_gateway, is_competing_tun_ip,
+        decode_windows_console, evaluate_competing_tun_entries, is_competing_tun_ip,
         select_physical_default_route, should_add_bypass_route, CompetingTunReport,
         ForwardRouteEntry,
     };
@@ -509,12 +589,13 @@ mod exit_guard {
     }
 
     /// Detects whether another local proxy/overlay TUN currently holds the Windows default route
-    /// to `8.8.8.8` (e.g., Clash Verge / Mihomo / sing-box FakeIP `198.18.0.0/15` or `100.64.0.0/10`).
+    /// or finer covering routes (e.g., `/3`..`/10` or `198.18.0.0/15` / `100.64.0.0/10`).
     pub fn detect_competing_tun_proxy() -> CompetingTunReport {
-        match get_best_route(Ipv4Addr::new(8, 8, 8, 8)) {
-            Ok((_, next_hop)) => evaluate_competing_tun_gateway(Some(next_hop)),
-            Err(_) => evaluate_competing_tun_gateway(None),
-        }
+        let best_next_hop = get_best_route(Ipv4Addr::new(8, 8, 8, 8))
+            .ok()
+            .map(|(_, next_hop)| next_hop);
+        let entries = get_ip_forward_table().unwrap_or_default();
+        evaluate_competing_tun_entries(best_next_hop, &entries)
     }
 
     fn run_netsh(cmd: &[String]) -> Result<(), TunError> {
@@ -657,6 +738,8 @@ mod exit_guard {
         CompetingTunReport {
             detected: false,
             gateway: None,
+            competing_routes: Vec::new(),
+            coexistence_mode: "clean".to_string(),
             hint_zh: String::new(),
         }
     }
@@ -1285,24 +1368,83 @@ mod tests {
         let detected = evaluate_competing_tun_gateway(Some(Ipv4Addr::new(198, 18, 0, 2)));
         assert!(detected.detected);
         assert_eq!(detected.gateway, Some(Ipv4Addr::new(198, 18, 0, 2)));
+        assert_eq!(detected.coexistence_mode, "mesh_coexist_ok");
+        assert_eq!(detected.competing_routes, vec!["default via 198.18.0.2"]);
         assert!(detected.hint_zh.contains("198.18.0.2"));
+        assert!(detected.hint_zh.contains("仅组网和平共存"));
         assert!(detected.hint_zh.contains("/1"));
 
         let clean = evaluate_competing_tun_gateway(Some(Ipv4Addr::new(192, 168, 2, 1)));
         assert!(!clean.detected);
         assert_eq!(clean.gateway, None);
+        assert!(clean.competing_routes.is_empty());
+        assert_eq!(clean.coexistence_mode, "clean");
         assert!(clean.hint_zh.is_empty());
 
         let none = evaluate_competing_tun_gateway(None);
         assert!(!none.detected);
         assert_eq!(none.gateway, None);
+        assert!(none.competing_routes.is_empty());
+        assert_eq!(none.coexistence_mode, "clean");
         assert!(none.hint_zh.is_empty());
+
+        // Detailed route table detection (/3, /10, 198.18.0.0/15, ignoring /32 and normal LAN).
+        let entries = vec![
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(0, 0, 0, 0),
+                mask: Ipv4Addr::new(224, 0, 0, 0), // /3
+                if_index: 40,
+                next_hop: Ipv4Addr::new(198, 18, 0, 2),
+                metric1: 1,
+            },
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(100, 64, 0, 0),
+                mask: Ipv4Addr::new(255, 192, 0, 0), // /10
+                if_index: 41,
+                next_hop: Ipv4Addr::new(100, 64, 0, 1),
+                metric1: 1,
+            },
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(198, 18, 0, 0),
+                mask: Ipv4Addr::new(255, 254, 0, 0), // /15
+                if_index: 40,
+                next_hop: Ipv4Addr::UNSPECIFIED,
+                metric1: 1,
+            },
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(198, 18, 0, 2),
+                mask: Ipv4Addr::new(255, 255, 255, 255), // /32 should be ignored
+                if_index: 40,
+                next_hop: Ipv4Addr::UNSPECIFIED,
+                metric1: 1,
+            },
+            ForwardRouteEntry {
+                dest: Ipv4Addr::new(0, 0, 0, 0),
+                mask: Ipv4Addr::UNSPECIFIED,
+                if_index: 12,
+                next_hop: Ipv4Addr::new(192, 168, 2, 1),
+                metric1: 25,
+            },
+        ];
+        let detailed = evaluate_competing_tun_entries(Some(Ipv4Addr::new(192, 168, 2, 1)), &entries);
+        assert!(detailed.detected);
+        assert_eq!(detailed.gateway, Some(Ipv4Addr::new(198, 18, 0, 2)));
+        assert_eq!(detailed.coexistence_mode, "mesh_coexist_ok");
+        assert!(detailed.competing_routes.contains(&"0.0.0.0/3 via 198.18.0.2".to_string()));
+        assert!(detailed.competing_routes.contains(&"100.64.0.0/10 via 100.64.0.1".to_string()));
+        assert!(detailed.competing_routes.contains(&"198.18.0.0/15".to_string()));
+        assert!(!detailed.competing_routes.iter().any(|r| r.contains("/32")));
+        assert!(detailed.hint_zh.contains("0.0.0.0/3 via 198.18.0.2"));
+        assert!(detailed.hint_zh.contains("无需动原有代理"));
+        assert!(detailed.hint_zh.contains("需先暂停其他代理的 TUN 模式"));
 
         #[cfg(not(target_os = "windows"))]
         {
             let non_win = detect_competing_tun_proxy();
             assert!(!non_win.detected);
             assert_eq!(non_win.gateway, None);
+            assert!(non_win.competing_routes.is_empty());
+            assert_eq!(non_win.coexistence_mode, "clean");
             assert!(non_win.hint_zh.is_empty());
         }
     }

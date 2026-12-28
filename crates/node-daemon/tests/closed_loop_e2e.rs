@@ -987,6 +987,8 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
 
     let make_plane = |sessions, router, ip_to_node, metrics| {
         let (punch_events_tx, _) = tokio::sync::broadcast::channel(64);
+        let (policy_broadcast_tx, _) = tokio::sync::broadcast::channel(32);
+        let (inbound_policy_tx, _) = tokio::sync::broadcast::channel(32);
         SharedDataPlane {
             sessions,
             router: Arc::new(RwLock::new(router)),
@@ -1003,10 +1005,14 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
             pending_handshakes: Arc::new(Mutex::new(Vec::new())),
             local_x25519_secret: Arc::new(RwLock::new([0u8; 32])),
             network_psk: Arc::new(RwLock::new([0u8; 32])),
+            punch_network_key: Arc::new(RwLock::new(None)),
             mesh_cidr_v4: Arc::new(RwLock::new(core_identity::Ipv4Cidr::CGNAT)),
             peer_endpoints: Arc::new(RwLock::new(HashMap::new())),
             rendezvous_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             exit_route_guard: Arc::new(Mutex::new(None)),
+            policy_broadcast_tx,
+            inbound_policy_tx,
+            local_policy_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     };
 
@@ -2371,4 +2377,414 @@ async fn client_exit_api_switches_exit_and_enforces_same_origin() {
 
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
+}
+
+// ============================================================================
+// Loop: Policy Auto-Sync (ObfUDP Control Gossip + Anti-Rollback + Tamper Reject)
+// ============================================================================
+#[tokio::test]
+async fn loop_policy_auto_sync_gossip_and_anti_rollback() {
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let fallback_site = spawn_mock_real_site().await;
+
+    let (srv_sk, srv_pk) = gen_x25519();
+    let short_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+    let rdv_cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(srv_sk, short_id, fallback_site),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+    let rdv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_listener.local_addr().unwrap();
+    let rdv_task = tokio::spawn(async move {
+        let _ = run_server(rdv_listener, rdv_cfg).await;
+    });
+
+    let reflector = DualPortReflector::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .expect("bind reflector");
+    let refl_ports = (
+        reflector.primary_addr().port(),
+        reflector.secondary_addr().port(),
+    );
+    let refl_handles = reflector.spawn_serve();
+
+    let cfg_a = DaemonConfig::default();
+    let cfg_b = DaemonConfig::default();
+    let state_a = DaemonState::new_with_root(&cfg_a, root.public_key());
+    let state_b = DaemonState::new_with_root(&cfg_b, root.public_key());
+
+    let (id_a, _, addrs_a) = state_a.runtime_bootstrap_info().await;
+    let (id_b, _, addrs_b) = state_b.runtime_bootstrap_info().await;
+    let st_a0 = state_a.status().await;
+    let st_b0 = state_b.status().await;
+    let x_pub_a: [u8; 32] = hex::decode(&st_a0.x25519_pubkey_hex).unwrap().try_into().unwrap();
+    let x_pub_b: [u8; 32] = hex::decode(&st_b0.x25519_pubkey_hex).unwrap().try_into().unwrap();
+
+    let sock_a = std::sync::Arc::new(bind_test_udp_socket("bind sock_a"));
+    let sock_b = std::sync::Arc::new(bind_test_udp_socket("bind sock_b"));
+    let udp_addr_a = sock_a.local_addr().unwrap();
+    let udp_addr_b = sock_b.local_addr().unwrap();
+
+    let plane_a = state_a.data_plane().await;
+    let plane_b = state_b.data_plane().await;
+
+    // Seed mutual known_peers so ObfUDP Noise_IK handshake establishes deterministically on loopback.
+    plane_a.known_peers.write().await.insert(
+        x_pub_b,
+        node_daemon::StaticPeerSpec {
+            node_id: id_b,
+            x25519_pub: x_pub_b,
+            addr: udp_addr_b,
+        },
+    );
+    plane_b.known_peers.write().await.insert(
+        x_pub_a,
+        node_daemon::StaticPeerSpec {
+            node_id: id_a,
+            x25519_pub: x_pub_a,
+            addr: udp_addr_a,
+        },
+    );
+
+    let (_app_a, rt_tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("vma-app", addrs_a.ipv4, 16, addrs_a.ipv6, 64),
+        TunConfig::with_dual_stack("vma", addrs_a.ipv4, 16, addrs_a.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let (_app_b, rt_tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("vmb-app", addrs_b.ipv4, 16, addrs_b.ipv6, 64),
+        TunConfig::with_dual_stack("vmb", addrs_b.ipv4, 16, addrs_b.ipv6, 64),
+        64,
+    )
+    .unwrap();
+
+    let mut rt_a = DaemonRuntime::start(rt_tun_a, std::sync::Arc::clone(&sock_a), id_a, plane_a.clone());
+    let mut rt_b = DaemonRuntime::start(rt_tun_b, std::sync::Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let bridge_a = state_a.spawn_policy_sync_bridge(shutdown_rx.clone()).await;
+    let bridge_b = state_b.spawn_policy_sync_bridge(shutdown_rx.clone()).await;
+
+    let api_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr_a = api_listener_a.local_addr().unwrap();
+    let http_a = tokio::spawn(serve_http(api_listener_a, state_a.clone(), shutdown_rx.clone()));
+
+    let rdv_client_cfg = node_daemon::RendezvousClientConfig {
+        rendezvous_addr: rdv_addr,
+        server_pubkey: srv_pk,
+        sni: "www.example.com".into(),
+        short_id,
+        reflector_ports: refl_ports,
+        so_mark: test_optional_so_mark(0x564D),
+        network_key: None,
+    };
+    let rdv_task_a = node_daemon::spawn_rendezvous_loop(
+        rdv_client_cfg.clone(),
+        NodeKeyPair::generate(),
+        net_id,
+        std::sync::Arc::clone(&sock_a),
+        plane_a.clone(),
+        shutdown_rx.clone(),
+    );
+    let rdv_task_b = node_daemon::spawn_rendezvous_loop(
+        rdv_client_cfg,
+        NodeKeyPair::generate(),
+        net_id,
+        std::sync::Arc::clone(&sock_b),
+        plane_b.clone(),
+        shutdown_rx.clone(),
+    );
+
+    // Wait for ObfUDP Noise_IK session between Node A and Node B to establish.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let a_active = plane_a.sessions.lock().await.active_receiver_index(id_b.as_bytes()).is_some();
+        let b_active = plane_b.sessions.lock().await.active_receiver_index(id_a.as_bytes()).is_some();
+        if a_active && b_active {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for ObfUDP session between node A and node B"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. POST /api/policy epoch 1 to Node A -> Node B auto-syncs via FrameType::Control gossip.
+    let mut doc1 = PolicyDocument::new(net_id, 1, 1_700_000_001);
+    doc1.nodes.push(NodeEntry {
+        node_id: id_a,
+        x25519_pub: x_pub_a,
+        name: "node-a".into(),
+        roles: vec![NodeRole::ExitNode],
+    });
+    doc1.nodes.push(NodeEntry {
+        node_id: id_b,
+        x25519_pub: x_pub_b,
+        name: "node-b".into(),
+        roles: vec![NodeRole::Client],
+    });
+    doc1.exit_policy.exit_mode = ExitMode::OpenwrtPassthrough;
+    let signed1 = doc1.sign(&root).unwrap();
+    let body1 = serde_json::to_string(&signed1).unwrap();
+    let (code, _, resp) = http_exchange(
+        api_addr_a,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body1.len(),
+            body1
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "POST /api/policy epoch 1 failed: {resp}");
+
+    let sync1_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st_b = state_b.status().await;
+        if st_b.epoch == 1 {
+            assert_eq!(st_b.policy_synced_epoch, 1);
+            assert_eq!(st_b.policy_sync_source.as_deref(), Some("p2p_gossip"));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sync1_deadline,
+            "node B did not auto-sync to epoch 1"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. POST /api/policy epoch 2 (BuiltinSplit) to Node A -> Node B auto-syncs to epoch 2.
+    let mut doc2 = doc1.clone();
+    doc2.epoch = 2;
+    doc2.issued_at = 1_700_000_002;
+    doc2.exit_policy.exit_mode = ExitMode::BuiltinSplit;
+    doc2.exit_policy.default_exit_node = Some(id_a);
+    let signed2 = doc2.sign(&root).unwrap();
+    let body2 = serde_json::to_string(&signed2).unwrap();
+    let (code, _, resp) = http_exchange(
+        api_addr_a,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body2.len(),
+            body2
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "POST /api/policy epoch 2 failed: {resp}");
+
+    let sync2_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let st_b = state_b.status().await;
+        if st_b.epoch == 2 {
+            assert_eq!(st_b.policy_synced_epoch, 2);
+            assert_eq!(st_b.policy_sync_source.as_deref(), Some("p2p_gossip"));
+            assert_eq!(st_b.exit_mode, ExitMode::BuiltinSplit);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sync2_deadline,
+            "node B did not auto-sync to epoch 2"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Tampered epoch 3 (flipped signature byte) MUST be rejected by Node B.
+    let mut doc3 = doc2.clone();
+    doc3.epoch = 3;
+    let mut tampered = doc3.sign(&root).unwrap();
+    tampered.signature[0] ^= 0xFF;
+    let tampered_payload = node_daemon::runtime::encode_policy_gossip_frame(&tampered).unwrap();
+    let tampered_frame = {
+        let mut table = plane_a.sessions.lock().await;
+        table
+            .encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &tampered_payload)
+            .unwrap()
+            .1
+    };
+    sock_a.send_to(&tampered_frame, udp_addr_b).await.unwrap();
+
+    // 4. Validly signed rollback epoch 1 MUST be rejected by Node B.
+    let rollback_payload = node_daemon::runtime::encode_policy_gossip_frame(&signed1).unwrap();
+    let rollback_frame = {
+        let mut table = plane_a.sessions.lock().await;
+        table
+            .encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &rollback_payload)
+            .unwrap()
+            .1
+    };
+    sock_a.send_to(&rollback_frame, udp_addr_b).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let st_b_final = state_b.status().await;
+    assert_eq!(st_b_final.epoch, 2, "tampered/rollback policies must be rejected");
+    assert_eq!(st_b_final.policy_synced_epoch, 2);
+    assert_eq!(st_b_final.exit_mode, ExitMode::BuiltinSplit);
+
+    let _ = shutdown_tx.send(true);
+    let _ = http_a.await;
+    let _ = bridge_a.await;
+    let _ = bridge_b.await;
+    let _ = rdv_task_a.await;
+    let _ = rdv_task_b.await;
+    rdv_task.abort();
+    reflector.shutdown();
+    for h in refl_handles {
+        let _ = h.await;
+    }
+    rt_a.shutdown().await;
+    rt_b.shutdown().await;
+}
+
+// ============================================================================
+// Loop: Policy Auto-Sync via Rendezvous Mailbox (PutPolicySnapshot -> GetPolicySnapshot)
+// ============================================================================
+#[tokio::test]
+async fn loop_policy_auto_sync_via_rendezvous_mailbox() {
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let fallback_site = spawn_mock_real_site().await;
+
+    let (srv_sk, srv_pk) = gen_x25519();
+    let short_id = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+    let rdv_cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(srv_sk, short_id, fallback_site),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+    let rdv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rdv_addr = rdv_listener.local_addr().unwrap();
+    let rdv_task = tokio::spawn(async move {
+        let _ = run_server(rdv_listener, rdv_cfg).await;
+    });
+
+    let reflector = DualPortReflector::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+    )
+    .await
+    .expect("bind reflector");
+    let refl_ports = (
+        reflector.primary_addr().port(),
+        reflector.secondary_addr().port(),
+    );
+    let refl_handles = reflector.spawn_serve();
+
+    let rdv_client_cfg = node_daemon::RendezvousClientConfig {
+        rendezvous_addr: rdv_addr,
+        server_pubkey: srv_pk,
+        sni: "www.example.com".into(),
+        short_id,
+        reflector_ports: refl_ports,
+        so_mark: test_optional_so_mark(0x564D),
+        network_key: None,
+    };
+
+    // Node A: API + rendezvous client (no P2P known_peers, no DaemonRuntime gossip).
+    let state_a = DaemonState::new_with_root(&DaemonConfig::default(), root.public_key());
+    let (id_a, _, _) = state_a.runtime_bootstrap_info().await;
+    let x_pub_a: [u8; 32] = hex::decode(&state_a.status().await.x25519_pubkey_hex)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let sock_a = std::sync::Arc::new(bind_test_udp_socket("bind sock_a mailbox"));
+    let plane_a = state_a.data_plane().await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let api_listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr_a = api_listener_a.local_addr().unwrap();
+    let http_a = tokio::spawn(serve_http(api_listener_a, state_a.clone(), shutdown_rx.clone()));
+    let rdv_task_a = node_daemon::spawn_rendezvous_loop(
+        rdv_client_cfg.clone(),
+        NodeKeyPair::generate(),
+        net_id,
+        std::sync::Arc::clone(&sock_a),
+        plane_a.clone(),
+        shutdown_rx.clone(),
+    );
+
+    // Wait for Node A to register on rendezvous-server.
+    let reg_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if state_a.status().await.rendezvous_connected {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reg_deadline,
+            "node A did not connect to rendezvous-server"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // POST /api/policy epoch 1 (NO rdv_signature_hex -> relies on dual-mode SignedPolicyDocument verification).
+    let mut doc1 = PolicyDocument::new(net_id, 1, 1_700_000_010);
+    doc1.nodes.push(NodeEntry {
+        node_id: id_a,
+        x25519_pub: x_pub_a,
+        name: "node-a-mailbox".into(),
+        roles: vec![NodeRole::ExitNode],
+    });
+    doc1.exit_policy.exit_mode = ExitMode::BuiltinSplit;
+    doc1.exit_policy.default_exit_node = Some(id_a);
+    let signed1 = doc1.sign(&root).unwrap();
+    let body1 = serde_json::to_string(&signed1).unwrap();
+    let (code, _, resp) = http_exchange(
+        api_addr_a,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr_a}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body1.len(),
+            body1
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "POST /api/policy epoch 1 failed: {resp}");
+
+    // Give Node A's StealthTLS client a brief moment to deliver PutPolicySnapshot.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Node B starts later with NO P2P peers; it must pull epoch 1 directly from rendezvous-server.
+    let state_b = DaemonState::new_with_root(&DaemonConfig::default(), root.public_key());
+    let sock_b = std::sync::Arc::new(bind_test_udp_socket("bind sock_b mailbox"));
+    let plane_b = state_b.data_plane().await;
+    let bridge_b = state_b.spawn_policy_sync_bridge(shutdown_rx.clone()).await;
+    let rdv_task_b = node_daemon::spawn_rendezvous_loop(
+        rdv_client_cfg,
+        NodeKeyPair::generate(),
+        net_id,
+        std::sync::Arc::clone(&sock_b),
+        plane_b.clone(),
+        shutdown_rx.clone(),
+    );
+
+    let sync_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let st_b = state_b.status().await;
+        if st_b.epoch == 1 {
+            assert_eq!(st_b.policy_synced_epoch, 1);
+            assert_eq!(st_b.policy_sync_source.as_deref(), Some("rendezvous"));
+            assert_eq!(st_b.exit_mode, ExitMode::BuiltinSplit);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < sync_deadline,
+            "node B did not pull epoch 1 via rendezvous GetPolicySnapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = http_a.await;
+    let _ = bridge_b.await;
+    let _ = rdv_task_a.await;
+    let _ = rdv_task_b.await;
+    rdv_task.abort();
+    reflector.shutdown();
+    for h in refl_handles {
+        let _ = h.await;
+    }
 }

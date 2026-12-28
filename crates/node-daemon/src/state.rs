@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, StaticPeerSpec, DEFAULT_MESH_CIDR_V4};
 use crate::openwrt_fw4::{generate_fw4_ruleset, generate_fw4_teardown, Fw4Config};
-use crate::runtime::{RuntimeMetrics, SharedDataPlane};
+use crate::runtime::{PolicySyncEvent, RuntimeMetrics, SharedDataPlane};
 
 const IDENTITY_FILE: &str = "identity.json";
 const CONFIG_FILE: &str = "config.json";
@@ -211,6 +211,10 @@ pub struct StatusResponse {
     pub exit_routes_active: bool,
     pub competing_tun_detected: bool,
     pub competing_tun_hint: Option<String>,
+    pub competing_tun_routes: Vec<String>,
+    pub coexistence_mode: String,
+    pub policy_sync_source: Option<String>,
+    pub policy_synced_epoch: u64,
     pub active_peer_endpoints: Vec<PeerEndpointStatus>,
     pub peers: Vec<PeerStatusEntry>,
 }
@@ -264,6 +268,8 @@ pub struct ClientExitResponse {
     pub exit_routes_active: bool,
     pub competing_tun_detected: bool,
     pub competing_tun_hint: Option<String>,
+    pub competing_tun_routes: Vec<String>,
+    pub coexistence_mode: String,
     pub message: String,
 }
 
@@ -322,6 +328,18 @@ pub struct DaemonInner {
     pub join_server_pubkey_hex: Option<String>,
     pub join_sni: Option<String>,
     pub join_network_key_hex: Option<String>,
+    pub policy_sync_source: Option<String>,
+    pub policy_synced_epoch: u64,
+}
+
+fn compute_coexistence_mode(competing_detected: bool, exit_routes_active: bool) -> String {
+    if !competing_detected {
+        "clean".to_string()
+    } else if exit_routes_active {
+        "exit_conflict".to_string()
+    } else {
+        "mesh_coexist_ok".to_string()
+    }
 }
 
 fn build_exit_resolver(doc: &PolicyDocument) -> ExitResolver {
@@ -691,6 +709,12 @@ impl DaemonState {
                     Ok(_) => {
                         has_persisted_policy = true;
                         inner.exit_mode = signed.document.exit_policy.exit_mode;
+                        inner.policy_sync_source = Some("disk".to_string());
+                        inner.policy_synced_epoch = signed.document.epoch;
+                        inner
+                            .plane
+                            .local_policy_epoch
+                            .store(signed.document.epoch, std::sync::atomic::Ordering::Relaxed);
                         let revoked = inner.policy_sync.revoked_node_ids();
                         sync_policy_to_plane_sync(
                             &inner.plane,
@@ -836,6 +860,8 @@ impl DaemonState {
             join_server_pubkey_hex: None,
             join_sni: None,
             join_network_key_hex: None,
+            policy_sync_source: None,
+            policy_synced_epoch: 0,
         }
     }
 
@@ -981,6 +1007,8 @@ impl DaemonState {
             tun_mode,
             tun_active,
             policy_doc,
+            policy_sync_source,
+            policy_synced_epoch,
         ) = {
             let inner = self.inner.read().await;
             (
@@ -998,6 +1026,8 @@ impl DaemonState {
                 inner.tun_mode.clone(),
                 inner.tun_active,
                 inner.policy_sync.current_policy().map(|s| s.document.clone()),
+                inner.policy_sync_source.clone(),
+                inner.policy_synced_epoch,
             )
         };
 
@@ -1011,6 +1041,8 @@ impl DaemonState {
         let exit_routes_active = plane.exit_route_guard.lock().await.is_some();
         let competing = core_tun::detect_competing_tun_proxy();
         let competing_tun_detected = competing.detected;
+        let competing_tun_routes = competing.competing_routes;
+        let coexistence_mode = compute_coexistence_mode(competing_tun_detected, exit_routes_active);
         let competing_tun_hint = if competing.detected && !competing.hint_zh.is_empty() {
             Some(competing.hint_zh)
         } else {
@@ -1132,6 +1164,10 @@ impl DaemonState {
             exit_routes_active,
             competing_tun_detected,
             competing_tun_hint,
+            competing_tun_routes,
+            coexistence_mode,
+            policy_sync_source,
+            policy_synced_epoch,
             active_peer_endpoints,
             peers,
         }
@@ -1142,14 +1178,54 @@ impl DaemonState {
     }
 
     pub async fn apply_policy_json(&self, body: &[u8]) -> Result<PolicyApplyResponse, ApplyPolicyError> {
+        let rdv_sig = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("rdv_signature_hex")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.to_string())
+            });
         let signed: SignedPolicyDocument = serde_json::from_slice(body)
             .map_err(|e| ApplyPolicyError::InvalidJson(format!("invalid policy JSON: {e}")))?;
+        self.apply_policy_doc_with_rdv_sig(signed, "api", rdv_sig)
+            .await
+    }
 
-        let (plane, network_id, mesh_cidr_v4, local_node_id, local_addrs, revoked, response) = {
+    pub async fn apply_policy_doc(
+        &self,
+        signed: SignedPolicyDocument,
+        source: &str,
+    ) -> Result<PolicyApplyResponse, ApplyPolicyError> {
+        self.apply_policy_doc_with_rdv_sig(signed, source, None)
+            .await
+    }
+
+    pub async fn apply_policy_doc_with_rdv_sig(
+        &self,
+        signed: SignedPolicyDocument,
+        source: &str,
+        rdv_signature_hex: Option<String>,
+    ) -> Result<PolicyApplyResponse, ApplyPolicyError> {
+        let (
+            plane,
+            network_id,
+            mesh_cidr_v4,
+            local_node_id,
+            local_addrs,
+            root_pubkey,
+            revoked,
+            response,
+        ) = {
             let mut inner = self.inner.write().await;
             match inner.policy_sync.apply_signed(signed.clone()) {
                 Ok(_applied) => {
                     inner.exit_mode = signed.document.exit_policy.exit_mode;
+                    inner.policy_sync_source = Some(source.to_string());
+                    inner.policy_synced_epoch = signed.document.epoch;
+                    inner
+                        .plane
+                        .local_policy_epoch
+                        .store(signed.document.epoch, std::sync::atomic::Ordering::Relaxed);
                     let revoked = inner.policy_sync.revoked_node_ids();
 
                     if let Some(dir) = &inner.data_dir {
@@ -1196,6 +1272,7 @@ impl DaemonState {
                         inner.mesh_cidr_v4,
                         inner.node_keys.node_id(),
                         inner.virtual_addrs,
+                        inner.root_pubkey,
                         revoked,
                         resp,
                     )
@@ -1218,7 +1295,52 @@ impl DaemonState {
         )
         .await;
 
+        let _ = plane.policy_broadcast_tx.send(PolicySyncEvent {
+            signed,
+            source: source.to_string(),
+            root_pubkey,
+            rdv_signature_hex,
+        });
+
         Ok(response)
+    }
+
+    /// Spawn a background task bridging inbound policy updates (`p2p_gossip` / `rendezvous`)
+    /// into `apply_policy_doc`, enforcing signature verification and strict monotonic epochs.
+    pub async fn spawn_policy_sync_bridge(
+        &self,
+        mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let mut rx = {
+            let inner = self.inner.read().await;
+            inner.plane.inbound_policy_tx.subscribe()
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    ev = rx.recv() => {
+                        match ev {
+                            Ok((doc, source)) => {
+                                let epoch = doc.document.epoch;
+                                match state.apply_policy_doc(doc, &source).await {
+                                    Ok(_) => info!(epoch, source = %source, "Auto-synced signed policy document"),
+                                    Err(ApplyPolicyError::StaleEpoch { .. }) => {}
+                                    Err(err) => warn!(epoch, source = %source, error = ?err, "Rejected inbound policy document"),
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+        })
     }
 
     pub async fn routes(&self) -> RoutesResponse {
@@ -1347,6 +1469,7 @@ impl DaemonState {
             }
             {
                 let mut ip_map = plane.ip_to_node.write().await;
+                ip_map.clear();
                 ip_map.insert(IpAddr::V4(new_addrs.ipv4), local_node_id);
                 ip_map.insert(IpAddr::V6(new_addrs.ipv6), local_node_id);
             }
@@ -1403,6 +1526,7 @@ impl DaemonState {
 
         let competing = core_tun::detect_competing_tun_proxy();
         let competing_tun_detected = competing.detected;
+        let competing_tun_routes = competing.competing_routes;
         let competing_tun_hint = if competing.detected && !competing.hint_zh.is_empty() {
             Some(competing.hint_zh)
         } else {
@@ -1522,12 +1646,13 @@ impl DaemonState {
             let msg = if active {
                 "已切换本机出口节点，现有系统全流量路由保持生效。".to_string()
             } else {
-                "已更新本机出口节点偏好（未改动系统路由表）。".to_string()
+                "已更新本机出口节点偏好（未改动系统路由表；如需全局接管系统流量，请以管理员身份加 --apply-exit-routes 或传 apply_system_routes=true）。".to_string()
             };
             (active, msg)
         };
 
         let exit_routes_active = plane.exit_route_guard.lock().await.is_some();
+        let coexistence_mode = compute_coexistence_mode(competing_tun_detected, exit_routes_active);
         Ok(ClientExitResponse {
             ok: true,
             exit_node_id: target_exit.map(|id| id.to_hex()),
@@ -1535,6 +1660,8 @@ impl DaemonState {
             exit_routes_active,
             competing_tun_detected,
             competing_tun_hint,
+            competing_tun_routes,
+            coexistence_mode,
             message,
         })
     }
@@ -1543,5 +1670,56 @@ impl DaemonState {
         let inner = self.inner.read().await;
         let fw4_cfg = Fw4Config::openwrt_default(inner.so_mark, inner.exit_mode);
         (generate_fw4_ruleset(&fw4_cfg), generate_fw4_teardown(&fw4_cfg))
+    }
+}
+
+#[cfg(test)]
+mod coexistence_tests {
+    use super::*;
+
+    #[test]
+    fn compute_coexistence_mode_distinguishes_clean_mesh_and_exit_conflict() {
+        assert_eq!(compute_coexistence_mode(false, false), "clean");
+        assert_eq!(compute_coexistence_mode(false, true), "clean");
+        assert_eq!(compute_coexistence_mode(true, false), "mesh_coexist_ok");
+        assert_eq!(compute_coexistence_mode(true, true), "exit_conflict");
+    }
+
+    #[tokio::test]
+    async fn status_and_client_exit_expose_coexistence_fields_backward_compatibly() {
+        let cfg = DaemonConfig::default();
+        let state = DaemonState::from_config(&cfg).expect("daemon state");
+
+        let status = state.status().await;
+        let status_json = serde_json::to_value(&status).expect("serialize status");
+        assert!(status_json.get("competing_tun_detected").is_some());
+        assert!(status_json.get("competing_tun_hint").is_some());
+        assert!(status_json
+            .get("competing_tun_routes")
+            .and_then(|v| v.as_array())
+            .is_some());
+        let mode = status_json
+            .get("coexistence_mode")
+            .and_then(|v| v.as_str())
+            .expect("coexistence_mode string");
+        assert!(matches!(mode, "clean" | "mesh_coexist_ok" | "exit_conflict"));
+
+        let exit_resp = state
+            .set_client_exit_json(br#"{"exit_node_id":null,"apply_system_routes":false}"#)
+            .await
+            .expect("direct exit response");
+        let exit_json = serde_json::to_value(&exit_resp).expect("serialize exit response");
+        assert_eq!(exit_json.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(exit_json.get("competing_tun_detected").is_some());
+        assert!(exit_json.get("competing_tun_hint").is_some());
+        assert!(exit_json
+            .get("competing_tun_routes")
+            .and_then(|v| v.as_array())
+            .is_some());
+        let exit_mode = exit_json
+            .get("coexistence_mode")
+            .and_then(|v| v.as_str())
+            .expect("exit coexistence_mode string");
+        assert!(matches!(exit_mode, "clean" | "mesh_coexist_ok"));
     }
 }

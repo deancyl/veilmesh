@@ -49,6 +49,10 @@
           <div id="valEgressMode" class="metric-value">仅设备互通</div>
         </div>
         <div class="metric-box">
+          <div class="metric-label">代理共存状态</div>
+          <div id="valCoexistence" class="metric-value">无冲突 · 可自由切换</div>
+        </div>
+        <div class="metric-box">
           <div class="metric-label">虚拟内网 IPv4</div>
           <div id="valIpv4" class="metric-value mono">—</div>
         </div>
@@ -105,7 +109,7 @@
       <div class="card-header">
         <div>
           <h2 class="card-title">出口节点切换（决定本机上网流量走哪里）</h2>
-          <p class="card-desc">选「直连」表示仅设备内网互通、正常走本机网络；选「家里路由器出口」或在线节点则让本机全部上网流量经加密隧道从该出口出去</p>
+          <p class="card-desc">「直连（仅组网）」与 Clash / Mihomo / sing-box 和平共存，无需关闭原有代理；选「家里路由器出口」全流量走出口时，如本机开着其他代理 TUN 请先暂停对方 TUN 模式</p>
         </div>
         <span id="exitCurrentBadge" class="badge badge-info">仅设备互通</span>
       </div>

@@ -10,10 +10,10 @@ use std::time::{Duration, Instant};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use core_identity::invite::network_bucket_id;
-use core_identity::{Ipv4Cidr, NetworkId, NodeId, NodeKeyPair};
+use core_identity::{Ipv4Cidr, NetworkId, NodeId, NodeKeyPair, SignedPolicyDocument};
 use core_nat::{
-    decode_stun_message, encode_binding_request, encode_punch_probe, NatType, PROBE_KIND_ACK,
-    PROBE_KIND_SYN,
+    decode_stun_message, encode_binding_request, infer_port_stride, predict_next_ports, NatType,
+    PROBE_KIND_ACK, PROBE_KIND_SYN,
 };
 use core_obfudp::FrameType;
 use core_stealthtls::{PaddingScheme, StealthClientConfig, StealthStream};
@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::StaticPeerSpec;
-use crate::runtime::SharedDataPlane;
+use crate::runtime::{build_obf_punch_probe, derive_punch_probe_key, SharedDataPlane};
 
 const STUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
@@ -44,8 +44,32 @@ pub const PATH_HYSTERESIS_MARGIN: i64 = 150;
 /// Minimum interval before re-exploring paths for a peer that already has a healthy active session.
 pub const HEALTHY_REEXPLORE_INTERVAL: Duration = Duration::from_secs(60);
 
+/// Stagger delay after sending `IP_TTL=2` opener probes so both peers establish their
+/// local NAT `masquerade` pinholes before normal-TTL probes traverse the WAN.
+pub const LOW_TTL_OPENER_DELAY: Duration = Duration::from_millis(120);
+
+/// Gap between redundant normal-TTL punch probes to survive lossy links (e.g. 3% netem loss).
+const PUNCH_BURST_GAP: Duration = Duration::from_millis(30);
+
+/// TTL used for opener probes: traverses local NAT `postrouting masquerade` (TTL 2->1)
+/// and expires at the next hop (TTL 1->0) without poisoning peer `nf_conntrack`.
+const LOW_TTL_OPENER_VALUE: u32 = 2;
+
+/// Global guard ensuring `set_ttl(2)` -> `try_send_to` -> `set_ttl(orig_ttl)` never overlaps.
+static OPENER_TTL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Backoff applied after 2 failed punch attempts so stale Linux 30s UDP conntrack entries expire naturally.
+pub const FAILED_PUNCH_BACKOFF: Duration = Duration::from_secs(35);
+
 /// Conservative default RTT (ms) used when an inbound probe lacks a matching outbound timestamp.
 const DEFAULT_UNMEASURED_RTT_MS: u32 = 100;
+
+/// Minimum number of heuristically predicted ports for `SymmetricIncremental` spraying.
+pub const SYM_PREDICT_PORT_COUNT_MIN: usize = 8;
+/// Maximum number of heuristically predicted ports for `SymmetricIncremental` spraying.
+pub const SYM_PREDICT_PORT_COUNT_MAX: usize = 16;
+/// Default number of heuristically predicted ports for `SymmetricIncremental` spraying.
+pub const DEFAULT_SYM_PREDICT_PORT_COUNT: usize = 12;
 
 /// Heuristic path tier classification for candidate endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -141,6 +165,7 @@ pub struct EndpointSelector {
     last_explored_at: HashMap<NodeId, Instant>,
     active_endpoint_score: HashMap<NodeId, PathFitness>,
     probe_sent_at: HashMap<([u8; 16], SocketAddr), Instant>,
+    failed_attempts: HashMap<NodeId, u32>,
 }
 
 impl EndpointSelector {
@@ -148,8 +173,10 @@ impl EndpointSelector {
         Self::default()
     }
 
-    /// Returns `true` when we should send `PunchSync` & `VMP1 SYN` probes for `peer_id`.
-    /// Skips re-probing already-healthy peers until `HEALTHY_REEXPLORE_INTERVAL` (60s) elapses.
+    /// Returns `true` when we should send `PunchSync` & obfuscated SYN probes for `peer_id`.
+    /// - Healthy active peers wait `HEALTHY_REEXPLORE_INTERVAL` (60s).
+    /// - After 2 consecutive failed attempts, backs off to `FAILED_PUNCH_BACKOFF` (35s)
+    ///   so stale Linux 30s `nf_conntrack` UDP entries can expire instead of being refreshed.
     pub fn should_explore_peer(
         &self,
         peer_id: &NodeId,
@@ -157,6 +184,12 @@ impl EndpointSelector {
         now: Instant,
     ) -> bool {
         if !has_active_session {
+            let attempts = self.failed_attempts.get(peer_id).copied().unwrap_or(0);
+            if attempts >= 2 {
+                if let Some(&last) = self.last_explored_at.get(peer_id) {
+                    return now.saturating_duration_since(last) >= FAILED_PUNCH_BACKOFF;
+                }
+            }
             return true;
         }
         match self.last_explored_at.get(peer_id) {
@@ -166,11 +199,14 @@ impl EndpointSelector {
     }
 
     /// Record that we just explored `peer_id`. If the peer currently has no active session,
-    /// clears any stale incumbent so a fresh reachable path can be adopted immediately.
+    /// clears any stale incumbent and increments the consecutive failed-attempt counter.
     pub fn mark_explored(&mut self, peer_id: NodeId, has_active_session: bool, now: Instant) {
         self.last_explored_at.insert(peer_id, now);
         if !has_active_session {
             self.active_endpoint_score.remove(&peer_id);
+            *self.failed_attempts.entry(peer_id).or_insert(0) += 1;
+        } else {
+            self.failed_attempts.remove(&peer_id);
         }
     }
 
@@ -208,6 +244,7 @@ impl EndpointSelector {
         has_active_session: bool,
         candidate: PathFitness,
     ) -> EndpointDecision {
+        self.failed_attempts.remove(&peer_id);
         match self.active_endpoint_score.get(&peer_id).copied() {
             None => {
                 self.active_endpoint_score.insert(peer_id, candidate);
@@ -577,6 +614,106 @@ fn format_nat_type(nat: NatType) -> String {
     }
 }
 
+/// Parse a peer's advertised `nat_type` string back into `NatType`.
+pub fn parse_nat_type(raw: &str) -> NatType {
+    let trimmed = raw.trim();
+    match trimmed {
+        "Open" => NatType::Open,
+        "FullCone" => NatType::FullCone,
+        "RestrictedCone" => NatType::RestrictedCone,
+        "PortRestricted" => NatType::PortRestricted,
+        "SymmetricRandom" => NatType::SymmetricRandom,
+        "Unknown" => NatType::Unknown,
+        other => {
+            if let Some(inner) = other
+                .strip_prefix("SymmetricIncremental(")
+                .and_then(|s| s.strip_suffix(')'))
+            {
+                if let Ok(stride) = inner.trim().parse::<i32>() {
+                    if stride != 0 {
+                        return NatType::SymmetricIncremental { stride };
+                    }
+                }
+            }
+            NatType::Unknown
+        }
+    }
+}
+
+/// Expand candidate endpoints with bounded heuristic port predictions when a peer is
+/// behind `NatType::SymmetricIncremental { stride }`, or when multiple public candidates
+/// on the same IP exhibit a fixed non-zero port stride (and the peer is not explicitly
+/// `NatType::SymmetricRandom`).
+///
+/// Guarantees:
+/// - Never predicts for `NatType::SymmetricRandom`.
+/// - Clamps predicted extra ports to `SYM_PREDICT_PORT_COUNT_MIN..=SYM_PREDICT_PORT_COUNT_MAX` (8..=16).
+/// - Keeps all predicted ports strictly within `1..=65535`.
+/// - Deduplicates against existing candidates while preserving original order first.
+pub fn expand_symmetric_candidates(
+    candidates: &[SocketAddr],
+    nat_type: NatType,
+    predict_count: usize,
+) -> Vec<SocketAddr> {
+    let mut out = Vec::with_capacity(candidates.len());
+    for &addr in candidates {
+        if !out.contains(&addr) {
+            out.push(addr);
+        }
+    }
+    if out.is_empty() || nat_type == NatType::SymmetricRandom {
+        return out;
+    }
+
+    let anchor_and_stride: Option<(SocketAddr, i32)> = match nat_type {
+        NatType::SymmetricIncremental { stride } if stride != 0 => out
+            .iter()
+            .copied()
+            .rev()
+            .find(|a| EndpointTier::classify(*a) != EndpointTier::LanPhysical)
+            .or_else(|| out.last().copied())
+            .map(|anchor| (anchor, stride)),
+        _ => {
+            // Infer stride only when at least 2 public candidates share the same IP.
+            let mut ports_by_ip: HashMap<IpAddr, Vec<u16>> = HashMap::new();
+            for &addr in &out {
+                if EndpointTier::classify(addr) != EndpointTier::LanPhysical {
+                    ports_by_ip.entry(addr.ip()).or_default().push(addr.port());
+                }
+            }
+            let mut inferred = None;
+            for &addr in &out {
+                if let Some(ports) = ports_by_ip.get(&addr.ip()) {
+                    if ports.len() >= 2 {
+                        if let Some(stride) = infer_port_stride(ports) {
+                            let last_port = *ports.last().unwrap_or(&addr.port());
+                            inferred = Some((SocketAddr::new(addr.ip(), last_port), stride));
+                            break;
+                        }
+                    }
+                }
+            }
+            inferred
+        }
+    };
+
+    let Some((anchor, stride)) = anchor_and_stride else {
+        return out;
+    };
+
+    let count = predict_count.clamp(SYM_PREDICT_PORT_COUNT_MIN, SYM_PREDICT_PORT_COUNT_MAX);
+    for port in predict_next_ports(anchor.port(), stride, count) {
+        if port == 0 {
+            continue;
+        }
+        let predicted = SocketAddr::new(anchor.ip(), port);
+        if !out.contains(&predicted) {
+            out.push(predicted);
+        }
+    }
+    out
+}
+
 /// Collect local LAN candidate `SocketAddr`s matching the bound UDP port, excluding loopback,
 /// link-local (`169.254.0.0/16`), FakeIP (`198.18.0.0/15`), and local virtual `mesh_cidr_v4`,
 /// ordered with RFC1918 physical LAN first and CGNAT/overlay last.
@@ -669,6 +806,11 @@ pub async fn probe_stun_via_shared_socket(
                 NatType::Open
             } else if a == b {
                 NatType::PortRestricted
+            } else if a.ip() == b.ip() {
+                match infer_port_stride(&[a.port(), b.port()]) {
+                    Some(stride) => NatType::SymmetricIncremental { stride },
+                    None => NatType::SymmetricRandom,
+                }
             } else {
                 NatType::SymmetricRandom
             };
@@ -719,14 +861,79 @@ fn deterministic_pair_token(a: &NodeId, b: &NodeId) -> [u8; 16] {
     tok
 }
 
-async fn spray_punch_syn(
+/// Send a single `IP_TTL=2` obfuscated opener probe to each public IPv4 candidate to open
+/// the local NAT `postrouting masquerade` pinhole without reaching/poisoning peer `nf_conntrack`.
+/// Holds `OPENER_TTL_LOCK` strictly synchronously (zero `.await` while TTL is lowered) and
+/// unconditionally restores the socket's original TTL.
+fn send_low_ttl_openers(
+    udp_sock: &UdpSocket,
+    public_v4_candidates: &[SocketAddr],
+    probe_key: &[u8; 32],
+    token: &[u8; 16],
+) {
+    if public_v4_candidates.is_empty() {
+        return;
+    }
+    let packets: Vec<(SocketAddr, Vec<u8>)> = public_v4_candidates
+        .iter()
+        .copied()
+        .filter(|a| a.is_ipv4())
+        .map(|addr| (addr, build_obf_punch_probe(probe_key, PROBE_KIND_SYN, token)))
+        .collect();
+    if packets.is_empty() {
+        return;
+    }
+    let Ok(_guard) = OPENER_TTL_LOCK.lock() else {
+        return;
+    };
+    let orig_ttl = udp_sock.ttl().unwrap_or(64);
+    if udp_sock.set_ttl(LOW_TTL_OPENER_VALUE).is_ok() {
+        for (addr, pkt) in &packets {
+            let _ = udp_sock.try_send_to(pkt, *addr);
+        }
+        let _ = udp_sock.set_ttl(orig_ttl);
+    }
+}
+
+async fn spray_punch_syn_coordinated(
     udp_sock: &UdpSocket,
     candidates: &[SocketAddr],
+    probe_key: &[u8; 32],
     token: &[u8; 16],
     selector: &mut EndpointSelector,
 ) {
-    let syn = encode_punch_probe(PROBE_KIND_SYN, token);
+    let (lan_candidates, public_candidates): (Vec<SocketAddr>, Vec<SocketAddr>) = candidates
+        .iter()
+        .copied()
+        .partition(|a| EndpointTier::classify(*a) == EndpointTier::LanPhysical);
+
+    // 1. LAN RFC1918 / loopback candidates go out immediately at normal TTL.
+    if !lan_candidates.is_empty() {
+        spray_punch_syn(udp_sock, &lan_candidates, probe_key, token, selector).await;
+    }
+
+    // 2. For public candidates, both initiator and responder first emit IP_TTL=2 openers
+    //    so each side opens its own NAT pinhole with its exact source port without
+    //    poisoning the peer's Linux nf_conntrack table.
+    if !public_candidates.is_empty() {
+        send_low_ttl_openers(udp_sock, &public_candidates, probe_key, token);
+        tokio::time::sleep(LOW_TTL_OPENER_DELAY).await;
+        // 3. Fire a 2-packet normal-TTL burst (30ms apart) to survive lossy WAN links.
+        spray_punch_syn(udp_sock, &public_candidates, probe_key, token, selector).await;
+        tokio::time::sleep(PUNCH_BURST_GAP).await;
+        spray_punch_syn(udp_sock, &public_candidates, probe_key, token, selector).await;
+    }
+}
+
+async fn spray_punch_syn(
+    udp_sock: &UdpSocket,
+    candidates: &[SocketAddr],
+    probe_key: &[u8; 32],
+    token: &[u8; 16],
+    selector: &mut EndpointSelector,
+) {
     for &addr in candidates {
+        let syn = build_obf_punch_probe(probe_key, PROBE_KIND_SYN, token);
         selector.record_probe_sent(*token, addr, Instant::now());
         let _ = udp_sock.send_to(&syn, addr).await;
     }
@@ -768,6 +975,7 @@ async fn handle_discovered_peers(
     local_node_id: &NodeId,
     local_candidates: &[SocketAddr],
     ep_key: &[u8; 32],
+    probe_key: &[u8; 32],
     stream: &mut StealthStream,
     udp_sock: &UdpSocket,
     plane: &SharedDataPlane,
@@ -835,12 +1043,18 @@ async fn handle_discovered_peers(
             };
             let _ = send_client_msg(stream, &punch_msg).await;
         }
-        spray_punch_syn(udp_sock, &candidates, &token, selector).await;
+        let peer_nat = parse_nat_type(&payload.nat_type);
+        let punch_candidates =
+            expand_symmetric_candidates(&candidates, peer_nat, DEFAULT_SYM_PREDICT_PORT_COUNT);
+        let predicted_extra = punch_candidates.len().saturating_sub(candidates.len());
+        spray_punch_syn_coordinated(udp_sock, &punch_candidates, probe_key, &token, selector).await;
         debug!(
             peer = %peer_id,
+            peer_nat = %payload.nat_type,
             candidates = candidates.len(),
+            predicted_extra,
             active_session = has_active_session,
-            "Sent PunchSync and sprayed VMP1 SYN candidates"
+            "Sent PunchSync and ran coordinated IP_TTL=2 opener + obfuscated SYN burst"
         );
     }
 }
@@ -978,10 +1192,14 @@ pub fn spawn_rendezvous_loop(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let ep_key = derive_endpoint_key(&network_id, cfg.network_key);
+        let probe_key = derive_punch_probe_key(network_id.as_bytes(), cfg.network_key.as_ref());
+        *plane.punch_network_key.write().await = cfg.network_key;
         let bucket_hex = hex::encode(network_bucket_id(&network_id));
+        let network_id_hex = network_id.to_hex();
         let local_node_id = node_keys.node_id();
         let x25519_pub_hex = hex::encode(node_keys.x25519_public());
         let mut punch_rx = plane.punch_events_tx.subscribe();
+        let mut policy_rx = plane.policy_broadcast_tx.subscribe();
         let mut pending_by_token: HashMap<[u8; 16], PendingPunchPeer> = HashMap::new();
         let mut selector = EndpointSelector::new();
 
@@ -1085,6 +1303,37 @@ pub fn spawn_rendezvous_loop(
                             Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
+                    pol_ev = policy_rx.recv() => {
+                        match pol_ev {
+                            Ok(ev) if ev.source == "api" && registered => {
+                                let (blob_opt, sig_hex) = if let Some(rdv_sig) = ev.rdv_signature_hex {
+                                    (encrypt_json_blob(&ep_key, &ev.signed).ok(), rdv_sig)
+                                } else {
+                                    (
+                                        serde_json::to_string(&ev.signed).ok(),
+                                        hex::encode(ev.signed.signature),
+                                    )
+                                };
+                                if let Some(signed_e2ee_blob) = blob_opt {
+                                    let put_msg = ClientMessage::PutPolicySnapshot {
+                                        network_id: network_id_hex.clone(),
+                                        epoch: ev.signed.document.epoch,
+                                        signed_e2ee_blob,
+                                        root_pubkey_hex: hex::encode(ev.root_pubkey),
+                                        signature_hex: sig_hex,
+                                    };
+                                    if let Err(e) = send_client_msg(&mut stream, &put_msg).await {
+                                        debug!(error = %e, "Failed to send PutPolicySnapshot");
+                                        break;
+                                    }
+                                    debug!(epoch = ev.signed.document.epoch, "Sent PutPolicySnapshot to rendezvous server");
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::RecvError::Closed) => {}
+                        }
+                    }
                     _ = discover_tick.tick() => {
                         if !registered {
                             continue;
@@ -1108,6 +1357,15 @@ pub fn spawn_rendezvous_loop(
                             debug!(error = %e, "Failed to send ListNetworkPeers");
                             break;
                         }
+                        if let Err(e) = send_client_msg(
+                            &mut stream,
+                            &ClientMessage::GetPolicySnapshot {
+                                network_id: network_id_hex.clone(),
+                            },
+                        ).await {
+                            debug!(error = %e, "Failed to send GetPolicySnapshot");
+                            break;
+                        }
                     }
                     recv_res = stream.recv_data() => {
                         match recv_res {
@@ -1126,6 +1384,13 @@ pub fn spawn_rendezvous_loop(
                                                     },
                                                 )
                                                 .await;
+                                                let _ = send_client_msg(
+                                                    &mut stream,
+                                                    &ClientMessage::GetPolicySnapshot {
+                                                        network_id: network_id_hex.clone(),
+                                                    },
+                                                )
+                                                .await;
                                             }
                                         }
                                         Ok(Some(ServerMessage::NetworkPeers { peers })) => {
@@ -1134,6 +1399,7 @@ pub fn spawn_rendezvous_loop(
                                                 &local_node_id,
                                                 &local_candidates,
                                                 &ep_key,
+                                                &probe_key,
                                                 &mut stream,
                                                 &udp_sock,
                                                 &plane,
@@ -1163,13 +1429,36 @@ pub fn spawn_rendezvous_loop(
                                                 .collect();
                                             addrs.sort_by_key(|a| std::cmp::Reverse(EndpointTier::classify(*a).bonus()));
                                             if !addrs.is_empty() {
-                                                spray_punch_syn(&udp_sock, &addrs, &token, &mut selector).await;
+                                                spray_punch_syn_coordinated(&udp_sock, &addrs, &probe_key, &token, &mut selector).await;
                                                 debug!(
                                                     from = %from_node_id,
                                                     candidates = addrs.len(),
-                                                    "Received PunchDeliver; sprayed VMP1 SYN replies"
+                                                    "Received PunchDeliver; ran coordinated IP_TTL=2 opener + obfuscated SYN burst"
                                                 );
                                             }
+                                        }
+                                        Ok(Some(ServerMessage::PolicySnapshot {
+                                            network_id: snap_net,
+                                            epoch,
+                                            signed_e2ee_blob,
+                                        })) => {
+                                            let local_epoch = plane.local_policy_epoch.load(Ordering::Relaxed);
+                                            if snap_net == network_id_hex && epoch > local_epoch {
+                                                let parsed = decrypt_json_blob::<SignedPolicyDocument>(&ep_key, &signed_e2ee_blob)
+                                                    .or_else(|_| serde_json::from_str::<SignedPolicyDocument>(&signed_e2ee_blob).map_err(|e| e.to_string()));
+                                                match parsed {
+                                                    Ok(doc) => {
+                                                        debug!(epoch, local_epoch, "Received newer PolicySnapshot from rendezvous server");
+                                                        let _ = plane.inbound_policy_tx.send((doc, "rendezvous".to_string()));
+                                                    }
+                                                    Err(e) => {
+                                                        trace!(epoch, error = %e, "Failed to decode PolicySnapshot payload");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(ServerMessage::StaleEpoch { current_epoch })) => {
+                                            debug!(current_epoch, "Rendezvous server rejected stale PutPolicySnapshot");
                                         }
                                         Ok(Some(ServerMessage::Error { message })) => {
                                             warn!(message = %message, "Rendezvous server returned error");
@@ -1204,4 +1493,105 @@ pub fn spawn_rendezvous_loop(
         }
         plane.rendezvous_connected.store(false, Ordering::Relaxed);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn parse_nat_type_roundtrips_all_variants() {
+        let cases = [
+            NatType::Open,
+            NatType::FullCone,
+            NatType::RestrictedCone,
+            NatType::PortRestricted,
+            NatType::SymmetricIncremental { stride: 1 },
+            NatType::SymmetricIncremental { stride: -2 },
+            NatType::SymmetricRandom,
+            NatType::Unknown,
+        ];
+        for nat in cases {
+            assert_eq!(parse_nat_type(&format_nat_type(nat)), nat);
+        }
+        assert_eq!(parse_nat_type("SymmetricIncremental(0)"), NatType::Unknown);
+        assert_eq!(parse_nat_type("garbage"), NatType::Unknown);
+    }
+
+    #[test]
+    fn expand_symmetric_candidates_incremental_predicts_bounded_ports() {
+        let base: SocketAddr = "203.0.113.10:40000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.20:40000".parse().unwrap();
+        let expanded = expand_symmetric_candidates(
+            &[lan, base],
+            NatType::SymmetricIncremental { stride: 2 },
+            10,
+        );
+        assert_eq!(expanded[0], lan);
+        assert_eq!(expanded[1], base);
+        assert_eq!(expanded.len(), 2 + 10);
+        for (i, addr) in expanded[2..].iter().enumerate() {
+            assert_eq!(addr.ip(), base.ip());
+            assert_eq!(addr.port(), 40002 + (i as u16) * 2);
+        }
+
+        // Clamps predict_count to 8..=16.
+        let low = expand_symmetric_candidates(
+            &[base],
+            NatType::SymmetricIncremental { stride: 1 },
+            2,
+        );
+        assert_eq!(low.len(), 1 + SYM_PREDICT_PORT_COUNT_MIN);
+        let high = expand_symmetric_candidates(
+            &[base],
+            NatType::SymmetricIncremental { stride: 1 },
+            99,
+        );
+        assert_eq!(high.len(), 1 + SYM_PREDICT_PORT_COUNT_MAX);
+    }
+
+    #[test]
+    fn expand_symmetric_candidates_infers_stride_from_candidate_ports() {
+        let c1: SocketAddr = "198.51.100.5:50000".parse().unwrap();
+        let c2: SocketAddr = "198.51.100.5:50003".parse().unwrap();
+        let c3: SocketAddr = "198.51.100.5:50006".parse().unwrap();
+        let expanded = expand_symmetric_candidates(&[c1, c2, c3], NatType::Unknown, 8);
+        assert_eq!(expanded.len(), 3 + 8);
+        assert_eq!(expanded[3], "198.51.100.5:50009".parse::<SocketAddr>().unwrap());
+        assert_eq!(expanded[10], "198.51.100.5:50030".parse::<SocketAddr>().unwrap());
+    }
+
+    #[test]
+    fn expand_symmetric_candidates_clamps_wrap_and_dedups() {
+        let near_max: SocketAddr = "203.0.113.7:65532".parse().unwrap();
+        let dup: SocketAddr = "203.0.113.7:65532".parse().unwrap();
+        let expanded = expand_symmetric_candidates(
+            &[near_max, dup],
+            NatType::SymmetricIncremental { stride: 3 },
+            10,
+        );
+        let unique: HashSet<SocketAddr> = expanded.iter().copied().collect();
+        assert_eq!(unique.len(), expanded.len(), "no duplicate SocketAddrs");
+        for addr in &expanded {
+            assert!(addr.port() >= 1, "predicted port must be in 1..=65535");
+        }
+        assert!(expanded.contains(&"203.0.113.7:65535".parse::<SocketAddr>().unwrap()));
+    }
+
+    #[test]
+    fn expand_symmetric_candidates_skips_symmetric_random_and_cone() {
+        let c1: SocketAddr = "198.51.100.9:50000".parse().unwrap();
+        let c2: SocketAddr = "198.51.100.9:50002".parse().unwrap();
+
+        // Explicit SymmetricRandom must NEVER trigger port spraying even if 2 ports look sequential.
+        let rand_out = expand_symmetric_candidates(&[c1, c2], NatType::SymmetricRandom, 12);
+        assert_eq!(rand_out, vec![c1, c2]);
+
+        // Single-port PortRestricted/FullCone must not expand.
+        let cone_out = expand_symmetric_candidates(&[c1], NatType::PortRestricted, 12);
+        assert_eq!(cone_out, vec![c1]);
+        let full_out = expand_symmetric_candidates(&[c1], NatType::FullCone, 12);
+        assert_eq!(full_out, vec![c1]);
+    }
 }

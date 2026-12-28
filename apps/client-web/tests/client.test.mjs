@@ -256,6 +256,8 @@ test("normalizeClientStatus maps path tiers, egress mode, and competing TUN warn
     exit_routes_active: true,
     rendezvous_connected: true,
     competing_tun_detected: true,
+    competing_tun_routes: ["0.0.0.0/3 via 198.18.0.2", "198.18.0.0/15"],
+    coexistence_mode: "exit_conflict",
     competing_tun_hint: "Clash Verge FakeIP TUN (198.18.0.1) 正在运行",
     active_peer_endpoints: [
       { node_id: "aa".repeat(32), endpoint: "192.168.2.1:51820", path_tier: "LanPhysical", fitness_score: 990, rtt_ms: 5 },
@@ -267,8 +269,23 @@ test("normalizeClientStatus maps path tiers, egress mode, and competing TUN warn
   assert.ok(st.egressModeLabel.includes("全流量走指定出口"));
   assert.ok(st.egressModeLabel.includes("openwrt-home"));
   assert.equal(st.competingTunDetected, true);
+  assert.deepEqual(st.competingTunRoutes, ["0.0.0.0/3 via 198.18.0.2", "198.18.0.0/15"]);
+  assert.equal(st.coexistenceMode, "exit_conflict");
+  assert.ok(st.coexistenceLabel.includes("冲突"));
   assert.equal(st.competingTunHint, "Clash Verge FakeIP TUN (198.18.0.1) 正在运行");
   assert.equal(st.rendezvousConnected, true);
+
+  // Backward-compatibility fallback when server omits coexistence_mode (mesh-only coexist).
+  const meshCoexist = normalizeClientStatus({
+    tun_mode: "auto",
+    tun_active: true,
+    default_exit_node: null,
+    exit_routes_active: false,
+    competing_tun_detected: true,
+  });
+  assert.equal(meshCoexist.coexistenceMode, "mesh_coexist_ok");
+  assert.ok(meshCoexist.coexistenceLabel.includes("和平共存"));
+  assert.ok(meshCoexist.coexistenceAdvice.includes("无需关闭原有代理"));
 });
 
 test("static client-web assets expose required UI sections and API hooks", () => {
@@ -284,12 +301,15 @@ test("static client-web assets expose required UI sections and API hooks", () =>
   assert.ok(html.includes('id="competingTunBanner"'));
   assert.ok(html.includes('id="valPathTier"'));
   assert.ok(html.includes('id="valEgressMode"'));
+  assert.ok(html.includes('id="valCoexistence"'));
   assert.ok(html.includes('id="chkApplySystemRoutes"'));
   assert.ok(css.includes(".client-shell"));
   assert.ok(css.includes(".preview-card"));
+  assert.ok(css.includes(".coexist-routes"));
   assert.ok(js.includes("/api/client/join"));
   assert.ok(js.includes("/api/client/exit"));
   assert.ok(js.includes("formatInvitePreview"));
+  assert.ok(js.includes("btnSwitchMeshCoexist"));
   assert.ok(js.includes("window.confirm"));
   assert.ok(js.includes("/api/health"));
   assert.ok(js.includes("/api/status"));
