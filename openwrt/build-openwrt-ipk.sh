@@ -168,6 +168,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run]   init:     $SCRIPT_DIR/veilmesh.init -> /etc/init.d/veilmesh"
     echo "[dry-run]   fw4:      $SCRIPT_DIR/veilmesh-fw4.sh -> /usr/libexec/veilmesh/veilmesh-fw4.sh"
     echo "[dry-run]   hook:     $SCRIPT_DIR/openclash-bypass-hook.sh -> /usr/libexec/veilmesh/openclash-bypass-hook.sh"
+    echo "[dry-run]   panel:    $REPO_DIR/apps/panel-web -> /usr/share/veilmesh/panel-web"
+    echo "[dry-run]   client:   $REPO_DIR/apps/client-web -> /usr/share/veilmesh/client-web"
     echo "[dry-run]   archive:  debian-binary (2.0), control.tar.gz, data.tar.gz"
     if [ "$INCLUDE_LUCI" -eq 1 ]; then
         validate_luci_layout
@@ -196,6 +198,7 @@ trap 'rm -rf "$STAGE_DIR"' EXIT INT TERM
 
 mkdir -p "$STAGE_DIR/control" "$STAGE_DIR/data/usr/bin" \
     "$STAGE_DIR/data/etc/init.d" "$STAGE_DIR/data/usr/libexec/veilmesh" \
+    "$STAGE_DIR/data/usr/share/veilmesh" \
     "$OUT_DIR"
 
 printf '2.0\n' > "$STAGE_DIR/debian-binary"
@@ -236,6 +239,15 @@ cp "$SCRIPT_DIR/veilmesh-fw4.sh" "$STAGE_DIR/data/usr/libexec/veilmesh/veilmesh-
 chmod 0755 "$STAGE_DIR/data/usr/libexec/veilmesh/veilmesh-fw4.sh"
 cp "$SCRIPT_DIR/openclash-bypass-hook.sh" "$STAGE_DIR/data/usr/libexec/veilmesh/openclash-bypass-hook.sh"
 chmod 0755 "$STAGE_DIR/data/usr/libexec/veilmesh/openclash-bypass-hook.sh"
+
+if [ -d "$REPO_DIR/apps/panel-web" ]; then
+    mkdir -p "$STAGE_DIR/data/usr/share/veilmesh/panel-web"
+    cp -R "$REPO_DIR/apps/panel-web/." "$STAGE_DIR/data/usr/share/veilmesh/panel-web/"
+fi
+if [ -d "$REPO_DIR/apps/client-web" ]; then
+    mkdir -p "$STAGE_DIR/data/usr/share/veilmesh/client-web"
+    cp -R "$REPO_DIR/apps/client-web/." "$STAGE_DIR/data/usr/share/veilmesh/client-web/"
+fi
 
 tar --numeric-owner --owner=0 --group=0 -czf "$STAGE_DIR/control.tar.gz" -C "$STAGE_DIR/control" .
 tar --numeric-owner --owner=0 --group=0 -czf "$STAGE_DIR/data.tar.gz" -C "$STAGE_DIR/data" .

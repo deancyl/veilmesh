@@ -11,7 +11,7 @@
 		"write": {
 			"uci": [ "veilmesh" ],
 			"ubus": {
-				"luci.veilmesh": [ "fw4_apply", "fw4_teardown" ]
+				"luci.veilmesh": [ "fw4_apply", "fw4_teardown", "set_exit_mode", "set_routes" ]
 			}
 		}
 	}

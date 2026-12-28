@@ -9,6 +9,20 @@ var callRoutes = rpc.declare({
 	expect: {}
 });
 
+var callSetExitMode = rpc.declare({
+	object: 'luci.veilmesh',
+	method: 'set_exit_mode',
+	params: [ 'exit_mode' ],
+	expect: {}
+});
+
+var callSetRoutes = rpc.declare({
+	object: 'luci.veilmesh',
+	method: 'set_routes',
+	params: [ 'subnet_routes' ],
+	expect: {}
+});
+
 function pickArray(obj, keys) {
 	if (!obj || typeof obj !== 'object') {
 		return [];
@@ -156,31 +170,95 @@ return view.extend({
 
 	render: function (loaded) {
 		var res = loaded[1] || { ok: false, source: 'offline', data: null };
-		var apiPort = uci.get('veilmesh', 'main', 'api_port') || res.api_port || '18920';
 		var payload = (res.data && typeof res.data === 'object') ? res.data : {};
-		var consoleUrl = 'http://' + window.location.hostname + ':' + apiPort + '/';
+		var currentExitMode = uci.get('veilmesh', 'main', 'exit_mode') || 'openwrt_passthrough';
+		var currentSubnetRoutes = uci.get('veilmesh', 'main', 'subnet_routes') || '';
 
 		var sourceHint;
 		if (res.source === 'routes') {
-			sourceHint = '数据来源：守护进程 /api/routes';
+			sourceHint = '数据来源：ubus/rpcd → 守护进程 /api/routes';
 		} else if (res.source === 'policy') {
-			sourceHint = '数据来源：守护进程 /api/policy（/api/routes 尚未返回数据，已回退展示已签名策略）';
+			sourceHint = '数据来源：ubus/rpcd → 守护进程 /api/policy（/api/routes 尚未返回数据，已回退展示已签名策略）';
 		} else {
-			sourceHint = '当前未能连接守护进程 /api/routes 或 /api/policy。请确认服务已启动。';
+			sourceHint = '当前未能经 ubus/rpcd 连接守护进程 /api/routes 或 /api/policy。请确认服务已启动。';
 		}
+
+		var statusBox = E('div', { 'class': 'alert-message notice', 'style': 'display:none;margin-top:8px;' });
+		var showNotice = function (ok, msg) {
+			statusBox.className = 'alert-message ' + (ok ? 'notice' : 'warning');
+			statusBox.textContent = msg;
+			statusBox.style.display = 'block';
+		};
+
+		var exitModeSelect = E('select', { 'class': 'cbi-input-select', 'style': 'min-width:220px;margin-right:8px;' }, [
+			E('option', { 'value': 'openwrt_passthrough', 'selected': currentExitMode === 'openwrt_passthrough' ? 'selected' : null }, 'openwrt_passthrough（OpenClash 共存透传）'),
+			E('option', { 'value': 'builtin_split', 'selected': currentExitMode === 'builtin_split' ? 'selected' : null }, 'builtin_split（内置分流）')
+		]);
+
+		var saveExitBtn = E('button', {
+			'class': 'cbi-button cbi-button-apply',
+			'click': function () {
+				var mode = exitModeSelect.value;
+				saveExitBtn.disabled = true;
+				callSetExitMode(mode).then(function (out) {
+					if (out && out.ok) {
+						showNotice(true, '出口模式已保存为 ' + out.exit_mode + (out.reloaded ? ' 并已重载服务。' : '（服务未重载，请稍后手动启动/重载）。'));
+					} else {
+						showNotice(false, '保存出口模式失败：' + ((out && out.error) || 'unknown_error'));
+					}
+				}).catch(function (err) {
+					showNotice(false, 'ubus 调用失败：' + String(err));
+				}).finally(function () {
+					saveExitBtn.disabled = false;
+				});
+			}
+		}, '保存出口模式');
+
+		var routesInput = E('input', {
+			'type': 'text',
+			'class': 'cbi-input-text',
+			'style': 'min-width:320px;margin-right:8px;font-family:monospace;',
+			'value': currentSubnetRoutes,
+			'placeholder': '例如：10.0.0.0/8,192.168.10.0/24'
+		});
+
+		var saveRoutesBtn = E('button', {
+			'class': 'cbi-button cbi-button-apply',
+			'click': function () {
+				var routesStr = routesInput.value.trim();
+				saveRoutesBtn.disabled = true;
+				callSetRoutes(routesStr).then(function (out) {
+					if (out && out.ok) {
+						showNotice(true, '子网路由配置已保存' + (out.reloaded ? ' 并已重载服务。' : '。'));
+					} else {
+						showNotice(false, '保存子网路由失败：' + ((out && out.error) || 'unknown_error'));
+					}
+				}).catch(function (err) {
+					showNotice(false, 'ubus 调用失败：' + String(err));
+				}).finally(function () {
+					saveRoutesBtn.disabled = false;
+				});
+			}
+		}, '保存子网路由');
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, '路由与出口策略'),
-			E('div', { 'class': 'cbi-map-descr' }, [
-				'只读展示子网路由、分流规则、默认与按节点出口策略。 ',
-				E('a', {
-					'href': consoleUrl,
-					'target': '_blank',
-					'rel': 'noopener noreferrer',
-					'class': 'cbi-button cbi-button-action'
-				}, '打开完整 Admin Console ↗')
-			]),
+			E('div', { 'class': 'cbi-map-descr' }, '所有查询与修改均严格经由 ubus/rpcd (luci.veilmesh) 执行，不直接暴露守护进程 LAN 端口。'),
 			E('div', { 'class': 'alert-message ' + (res.ok ? 'notice' : 'warning'), 'style': 'margin-bottom:12px;' }, sourceHint),
+			E('div', { 'class': 'cbi-section' }, [
+				E('h3', {}, '策略控制（经 ubus/rpcd）'),
+				E('div', { 'style': 'margin-bottom:10px;display:flex;align-items:center;flex-wrap:wrap;gap:6px;' }, [
+					E('label', { 'style': 'min-width:96px;font-weight:600;' }, '出口模式'),
+					exitModeSelect,
+					saveExitBtn
+				]),
+				E('div', { 'style': 'display:flex;align-items:center;flex-wrap:wrap;gap:6px;' }, [
+					E('label', { 'style': 'min-width:96px;font-weight:600;' }, '子网路由'),
+					routesInput,
+					saveRoutesBtn
+				]),
+				statusBox
+			]),
 			E('div', { 'class': 'cbi-section' }, [
 				E('h3', {}, '子网路由'),
 				renderSubnetRoutes(payload)

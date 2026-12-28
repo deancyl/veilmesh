@@ -1,15 +1,15 @@
 //! Live bidirectional data-plane runtime bridging `TunDevice`, marked `UdpSocket`,
 //! `core_obfudp::SessionTable` (v2), and `core_mesh::MeshRouter`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use core_identity::NodeId;
-use core_mesh::MeshRouter;
-use core_obfudp::{FrameType, RelayPacket, SessionTable};
+use core_identity::{ExitPolicy, NetworkId, NodeId, VirtualAddrs};
+use core_mesh::{ExitResolver, MeshRouter};
+use core_obfudp::{FrameType, ObfConfig, RelayPacket, SessionTable};
 use core_tun::TunDevice;
 use tokio::net::UdpSocket;
 use tokio::sync::{watch, Mutex, RwLock};
@@ -85,57 +85,70 @@ pub fn extract_destination_ip(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// Shared live data-plane state referenced simultaneously by `DaemonState` (control plane)
+/// and `DaemonRuntime` (TUN <-> ObfUDP pump loop) so policy hot-updates take effect immediately.
+#[derive(Clone)]
+pub struct SharedDataPlane {
+    pub sessions: Arc<Mutex<SessionTable>>,
+    pub router: Arc<RwLock<MeshRouter>>,
+    pub exit_resolver: Arc<RwLock<ExitResolver>>,
+    pub ip_to_node: Arc<RwLock<HashMap<IpAddr, NodeId>>>,
+    pub revoked_nodes: Arc<RwLock<BTreeSet<String>>>,
+    pub metrics: Arc<RuntimeMetrics>,
+}
+
+impl SharedDataPlane {
+    pub fn new(local_node_id: NodeId, network_id: NetworkId, virtual_addrs: VirtualAddrs) -> Self {
+        let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
+        let mut ip_map = HashMap::new();
+        ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
+        ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
+
+        Self {
+            sessions: Arc::new(Mutex::new(SessionTable::new(obf_cfg))),
+            router: Arc::new(RwLock::new(MeshRouter::new(local_node_id))),
+            exit_resolver: Arc::new(RwLock::new(ExitResolver::new(ExitPolicy::default()))),
+            ip_to_node: Arc::new(RwLock::new(ip_map)),
+            revoked_nodes: Arc::new(RwLock::new(BTreeSet::new())),
+            metrics: Arc::new(RuntimeMetrics::new()),
+        }
+    }
+}
+
 /// Live async data-plane runtime owning the TUN <-> ObfUDP v2 pump task.
 pub struct DaemonRuntime {
     local_node_id: NodeId,
     local_addr: SocketAddr,
-    metrics: Arc<RuntimeMetrics>,
-    sessions: Arc<Mutex<SessionTable>>,
-    router: Arc<RwLock<MeshRouter>>,
-    ip_to_node: Arc<RwLock<HashMap<IpAddr, NodeId>>>,
+    plane: SharedDataPlane,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
 
 impl DaemonRuntime {
-    #[allow(clippy::too_many_arguments)]
     pub fn start<T: TunDevice + 'static>(
         tun: T,
         udp_sock: Arc<UdpSocket>,
         local_node_id: NodeId,
-        sessions: Arc<Mutex<SessionTable>>,
-        router: Arc<RwLock<MeshRouter>>,
-        ip_to_node: Arc<RwLock<HashMap<IpAddr, NodeId>>>,
-        metrics: Arc<RuntimeMetrics>,
+        plane: SharedDataPlane,
     ) -> Self {
         let local_addr = udp_sock
             .local_addr()
             .unwrap_or_else(|_| "0.0.0.0:0".parse().expect("valid fallback addr"));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let task_sessions = Arc::clone(&sessions);
-        let task_router = Arc::clone(&router);
-        let task_ip_map = Arc::clone(&ip_to_node);
-        let task_metrics = Arc::clone(&metrics);
-
+        let task_plane = plane.clone();
         let task = tokio::spawn(run_pump_loop(
             tun,
             udp_sock,
             local_node_id,
-            task_sessions,
-            task_router,
-            task_ip_map,
-            task_metrics,
+            task_plane,
             shutdown_rx,
         ));
 
         Self {
             local_node_id,
             local_addr,
-            metrics,
-            sessions,
-            router,
-            ip_to_node,
+            plane,
             shutdown_tx,
             task: Some(task),
         }
@@ -149,20 +162,32 @@ impl DaemonRuntime {
         self.local_addr
     }
 
+    pub fn plane(&self) -> &SharedDataPlane {
+        &self.plane
+    }
+
     pub fn metrics(&self) -> &Arc<RuntimeMetrics> {
-        &self.metrics
+        &self.plane.metrics
     }
 
     pub fn sessions(&self) -> &Arc<Mutex<SessionTable>> {
-        &self.sessions
+        &self.plane.sessions
     }
 
     pub fn router(&self) -> &Arc<RwLock<MeshRouter>> {
-        &self.router
+        &self.plane.router
+    }
+
+    pub fn exit_resolver(&self) -> &Arc<RwLock<ExitResolver>> {
+        &self.plane.exit_resolver
     }
 
     pub fn ip_to_node(&self) -> &Arc<RwLock<HashMap<IpAddr, NodeId>>> {
-        &self.ip_to_node
+        &self.plane.ip_to_node
+    }
+
+    pub fn revoked_nodes(&self) -> &Arc<RwLock<BTreeSet<String>>> {
+        &self.plane.revoked_nodes
     }
 
     /// Gracefully stop the background pump task and wait for clean exit (zero orphan tasks).
@@ -183,15 +208,11 @@ impl Drop for DaemonRuntime {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_pump_loop<T: TunDevice + 'static>(
     mut tun: T,
     udp_sock: Arc<UdpSocket>,
     local_node_id: NodeId,
-    sessions: Arc<Mutex<SessionTable>>,
-    router: Arc<RwLock<MeshRouter>>,
-    ip_to_node: Arc<RwLock<HashMap<IpAddr, NodeId>>>,
-    metrics: Arc<RuntimeMetrics>,
+    plane: SharedDataPlane,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let buf_len = tun.mtu().max(2048);
@@ -201,8 +222,9 @@ async fn run_pump_loop<T: TunDevice + 'static>(
     prune_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     {
-        let table = sessions.lock().await;
-        metrics
+        let table = plane.sessions.lock().await;
+        plane
+            .metrics
             .active_sessions
             .store(table.active_session_count(), Ordering::Relaxed);
     }
@@ -215,12 +237,13 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                 }
             }
             _ = prune_tick.tick() => {
-                let mut table = sessions.lock().await;
+                let mut table = plane.sessions.lock().await;
                 let pruned = table.prune_expired();
                 if pruned > 0 {
                     debug!(pruned, "Pruned expired draining ObfUDP session slots");
                 }
-                metrics
+                plane
+                    .metrics
                     .active_sessions
                     .store(table.active_session_count(), Ordering::Relaxed);
             }
@@ -232,10 +255,7 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                             pkt,
                             local_node_id,
                             &udp_sock,
-                            &sessions,
-                            &router,
-                            &ip_to_node,
-                            &metrics,
+                            &plane,
                         ).await;
                     }
                     Ok(_) => {}
@@ -254,9 +274,9 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                             local_node_id,
                             &mut tun,
                             &udp_sock,
-                            &sessions,
-                            &router,
-                            &metrics,
+                            &plane.sessions,
+                            &plane.router,
+                            &plane.metrics,
                         ).await;
                     }
                     Ok(_) => {}
@@ -275,27 +295,47 @@ async fn handle_tun_outbound(
     pkt: &[u8],
     local_node_id: NodeId,
     udp_sock: &UdpSocket,
-    sessions: &Arc<Mutex<SessionTable>>,
-    router: &Arc<RwLock<MeshRouter>>,
-    ip_to_node: &Arc<RwLock<HashMap<IpAddr, NodeId>>>,
-    metrics: &RuntimeMetrics,
+    plane: &SharedDataPlane,
 ) {
     let Some(dst_ip) = extract_destination_ip(pkt) else {
         trace!(len = pkt.len(), "Dropping non-IP packet from TUN");
         return;
     };
 
-    let dst_node = {
-        let map = ip_to_node.read().await;
+    // Tier 1: Direct Mesh peer IP (`ip_to_node`).
+    let direct_dst = {
+        let map = plane.ip_to_node.read().await;
         map.get(&dst_ip).copied()
     };
-    let Some(dst_node) = dst_node else {
-        trace!(%dst_ip, "No peer mapping for destination IP");
-        return;
+
+    let dst_node = if let Some(node) = direct_dst {
+        if node == local_node_id {
+            trace!(%dst_ip, "Dropping TUN packet addressed to local virtual IP");
+            return;
+        }
+        node
+    } else {
+        // Tier 2: Longest-prefix match in policy `subnet_routes` -> `via_node_id`.
+        // Tier 3: Public/default IP -> `ExitResolver::resolve_for_node(&local_node_id)`.
+        let revoked = plane.revoked_nodes.read().await;
+        let resolver = plane.exit_resolver.read().await;
+        match resolver.resolve_for_destination(&local_node_id, &dst_ip, &revoked) {
+            Some(resolved) => {
+                if resolved.exit_node == local_node_id {
+                    trace!(%dst_ip, "Resolved exit/subnet gateway is local node; skipping self-loop");
+                    return;
+                }
+                resolved.exit_node
+            }
+            None => {
+                trace!(%dst_ip, "No peer mapping, subnet route, or active exit node for destination IP");
+                return;
+            }
+        }
     };
 
     let route = {
-        let r = router.read().await;
+        let r = plane.router.read().await;
         r.select_domestic_path(&dst_node, false)
     };
     let Some(route) = route else {
@@ -317,9 +357,10 @@ async fn handle_tun_outbound(
     };
 
     let encrypted = {
-        let mut table = sessions.lock().await;
+        let mut table = plane.sessions.lock().await;
         let res = table.encrypt_for_peer(next_hop.as_bytes(), frame_type, &wire_payload);
-        metrics
+        plane
+            .metrics
             .active_sessions
             .store(table.active_session_count(), Ordering::Relaxed);
         res
@@ -331,8 +372,8 @@ async fn handle_tun_outbound(
                 trace!(error = %e, %peer_addr, "Failed to send ObfUDP frame");
                 return;
             }
-            metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
-            let mut r = router.write().await;
+            plane.metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
+            let mut r = plane.router.write().await;
             r.record_link_sent(local_node_id, next_hop, !route.via_relay);
         }
         Err(e) => {

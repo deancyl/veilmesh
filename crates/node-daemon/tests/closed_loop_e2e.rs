@@ -35,7 +35,7 @@ use core_stealthtls::{
 use core_tun::{create_marked_udp_socket, mock_tun_pair, TunConfig, TunDevice};
 use node_daemon::{
     generate_fw4_ruleset, generate_fw4_teardown, run_openwrt_doctor, serve_http, DaemonConfig,
-    DaemonRuntime, DaemonState, DoctorStatus, Fw4Config, RuntimeMetrics,
+    DaemonRuntime, DaemonState, DoctorStatus, Fw4Config, RuntimeMetrics, SharedDataPlane,
 };
 use rand::rngs::OsRng;
 use rendezvous_server::{
@@ -967,41 +967,45 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
     let sessions_relay = Arc::new(Mutex::new(table_relay));
     let sessions_c = Arc::new(Mutex::new(table_c));
 
+    let make_plane = |sessions, router, ip_to_node, metrics| SharedDataPlane {
+        sessions,
+        router: Arc::new(RwLock::new(router)),
+        exit_resolver: Arc::new(RwLock::new(core_mesh::ExitResolver::new(
+            core_identity::ExitPolicy::default(),
+        ))),
+        ip_to_node: Arc::new(RwLock::new(ip_to_node)),
+        revoked_nodes: Arc::new(RwLock::new(std::collections::BTreeSet::new())),
+        metrics,
+    };
+
     let mut rt_a = DaemonRuntime::start(
         tun_a,
         sock_a.clone(),
         id_a,
-        sessions_a.clone(),
-        Arc::new(RwLock::new(router_a)),
-        Arc::new(RwLock::new(ip_map.clone())),
-        metrics_a.clone(),
+        make_plane(sessions_a.clone(), router_a, ip_map.clone(), metrics_a.clone()),
     );
     let mut rt_b = DaemonRuntime::start(
         tun_b,
         sock_b.clone(),
         id_b,
-        sessions_b.clone(),
-        Arc::new(RwLock::new(router_b)),
-        Arc::new(RwLock::new(ip_map.clone())),
-        metrics_b.clone(),
+        make_plane(sessions_b.clone(), router_b, ip_map.clone(), metrics_b.clone()),
     );
     let mut rt_relay = DaemonRuntime::start(
         tun_relay,
         sock_relay.clone(),
         id_relay,
-        sessions_relay.clone(),
-        Arc::new(RwLock::new(router_relay)),
-        Arc::new(RwLock::new(ip_map.clone())),
-        metrics_relay.clone(),
+        make_plane(
+            sessions_relay.clone(),
+            router_relay,
+            ip_map.clone(),
+            metrics_relay.clone(),
+        ),
     );
     let mut rt_c = DaemonRuntime::start(
         tun_c,
         sock_c.clone(),
         id_c,
-        sessions_c.clone(),
-        Arc::new(RwLock::new(router_c)),
-        Arc::new(RwLock::new(ip_map.clone())),
-        metrics_c.clone(),
+        make_plane(sessions_c.clone(), router_c, ip_map.clone(), metrics_c.clone()),
     );
 
     // 1. Live direct delivery: TUN_A -> ObfUDP v2 -> TUN_B.
@@ -1372,4 +1376,301 @@ async fn loop7_doctor_routes_client_join_and_client_static_jail() {
     let _ = shutdown_tx.send(true);
     let _ = server_task.await;
     let _ = std::fs::remove_dir_all(&base_dir);
+}
+
+// ============================================================================
+// N5: Live POST /api/policy hot-updates DaemonRuntime 3-tier routing
+//     (public IP -> default exit node, subnet CIDR -> subnet gateway)
+// ============================================================================
+#[tokio::test]
+async fn n5_policy_hot_update_routes_public_and_subnet_in_live_runtime() {
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let cfg = DaemonConfig::default();
+    let state = DaemonState::new_with_root(&cfg, root.public_key());
+    let (local_id, _, local_addrs) = state.runtime_bootstrap_info().await;
+    let plane = state.data_plane().await;
+
+    let exit_keys = NodeKeyPair::generate();
+    let exit_id = exit_keys.node_id();
+    let gw_keys = NodeKeyPair::generate();
+    let gw_id = gw_keys.node_id();
+
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let sock_local = Arc::new(
+        create_marked_udp_socket("127.0.0.1:0".parse().unwrap(), Some(0x564D))
+            .expect("marked udp local"),
+    );
+    let sock_exit = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let sock_gw = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr_local = sock_local.local_addr().unwrap();
+    let addr_exit = sock_exit.local_addr().unwrap();
+    let addr_gw = sock_gw.local_addr().unwrap();
+
+    let (le_l, le_e) = establish_v2_pair(&obf_cfg, psk, 1001, 2001);
+    let (lg_l, lg_g) = establish_v2_pair(&obf_cfg, psk, 1002, 3001);
+
+    let mut exit_table = SessionTable::new(obf_cfg.clone());
+    exit_table.insert_session(*local_id.as_bytes(), addr_local, le_e);
+    let mut gw_table = SessionTable::new(obf_cfg.clone());
+    gw_table.insert_session(*local_id.as_bytes(), addr_local, lg_g);
+
+    {
+        let mut s = plane.sessions.lock().await;
+        s.insert_session(*exit_id.as_bytes(), addr_exit, le_l);
+        s.insert_session(*gw_id.as_bytes(), addr_gw, lg_l);
+    }
+    {
+        let mut r = plane.router.write().await;
+        r.upsert_bidirectional_link(local_id, exit_id, LinkMetrics::direct(12));
+        r.upsert_bidirectional_link(local_id, gw_id, LinkMetrics::direct(8));
+    }
+
+    let (mut app_tun, rt_tun) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-n5", local_addrs.ipv4, 10, local_addrs.ipv6, 64),
+        TunConfig::with_dual_stack("rt-n5", local_addrs.ipv4, 10, local_addrs.ipv6, 64),
+        16,
+    )
+    .unwrap();
+    let mut rt = DaemonRuntime::start(rt_tun, sock_local.clone(), local_id, plane.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state.clone(), shutdown_rx));
+
+    // Hot-apply signed policy via POST /api/policy assigning OpenWrt exit & 192.168.50.0/24 subnet route.
+    let mut doc = PolicyDocument::new(net_id, 1, 1_700_000_500);
+    doc.nodes.push(NodeEntry {
+        node_id: exit_id,
+        x25519_pub: exit_keys.x25519_public(),
+        name: "openwrt-exit".into(),
+        roles: vec![NodeRole::ExitNode, NodeRole::Relay],
+    });
+    doc.nodes.push(NodeEntry {
+        node_id: gw_id,
+        x25519_pub: gw_keys.x25519_public(),
+        name: "office-gw".into(),
+        roles: vec![NodeRole::Relay],
+    });
+    doc.exit_policy.default_exit_node = Some(exit_id);
+    doc.exit_policy.exit_mode = ExitMode::OpenwrtPassthrough;
+    doc.subnet_routes.push(SubnetRouteRule {
+        cidr: "192.168.50.0/24".into(),
+        via_node_id: gw_id,
+        comment: Some("office-lan".into()),
+    });
+    let payload = serde_json::to_string(&doc.sign(&root).unwrap()).unwrap();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "POST /api/policy failed: {body}");
+
+    // Tier 3: Public IP 1.1.1.1 MUST route immediately to OpenWrt exit node.
+    let pub_pkt = make_ipv4_packet(local_addrs.ipv4, Ipv4Addr::new(1, 1, 1, 1), b"n5-public-exit");
+    app_tun.write_packet(&pub_pkt).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let (n, from) = tokio::time::timeout(Duration::from_secs(2), sock_exit.recv_from(&mut rx_buf))
+        .await
+        .expect("timeout waiting for public IP packet at OpenWrt exit")
+        .unwrap();
+    let dec_exit = exit_table.decrypt_from_addr(&rx_buf[..n], from).unwrap();
+    assert_eq!(dec_exit.frame_type, FrameType::IpPacket);
+    assert_eq!(dec_exit.payload, pub_pkt);
+
+    // Tier 2: Subnet IP 192.168.50.10 MUST route immediately to subnet_routes gateway.
+    let sub_pkt = make_ipv4_packet(
+        local_addrs.ipv4,
+        Ipv4Addr::new(192, 168, 50, 10),
+        b"n5-subnet-gw",
+    );
+    app_tun.write_packet(&sub_pkt).await.unwrap();
+    let (n2, from2) = tokio::time::timeout(Duration::from_secs(2), sock_gw.recv_from(&mut rx_buf))
+        .await
+        .expect("timeout waiting for subnet packet at gateway")
+        .unwrap();
+    let dec_gw = gw_table.decrypt_from_addr(&rx_buf[..n2], from2).unwrap();
+    assert_eq!(dec_gw.frame_type, FrameType::IpPacket);
+    assert_eq!(dec_gw.payload, sub_pkt);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+    rt.shutdown().await;
+}
+
+// ============================================================================
+// N6: join_root_pubkey_hex updates trust root immediately AND across restart
+// ============================================================================
+#[tokio::test]
+async fn n6_client_join_persists_root_trust_across_restart() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+        .hash(&mut hasher);
+    std::process::id().hash(&mut hasher);
+    let data_dir = std::env::temp_dir().join(format!("veilmesh-n6-{:x}", hasher.finish()));
+    let _ = std::fs::remove_dir_all(&data_dir);
+    std::fs::create_dir_all(&data_dir).unwrap();
+
+    // No --root-pubkey-hex CLI override: starts with its own random key.
+    let cfg = DaemonConfig {
+        data_dir: Some(data_dir.clone()),
+        root_pubkey_hex: None,
+        ..DaemonConfig::default()
+    };
+    let state1 = DaemonState::from_config(&cfg).expect("init n6 state1");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state1.clone(), shutdown_rx));
+
+    // Real admin root key creates an invite.
+    let admin_root = RootKeyPair::generate();
+    let admin_net_id = admin_root.network_id();
+    let now_sec = current_unix_sec();
+    let invite = sign_invite(
+        &admin_root,
+        "rdv.admin.example:8443",
+        [0x77; 8],
+        now_sec + 3600,
+        Some("Admin Mesh".into()),
+    )
+    .unwrap();
+    let join_payload = serde_json::json!({ "join_uri": invite.to_uri() }).to_string();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/client/join HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            join_payload.len(),
+            join_payload
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "POST /api/client/join failed: {body}");
+
+    // Immediately verify state1 trusts admin_root for signed policies.
+    let mut doc1 = PolicyDocument::new(admin_net_id, 1, 1_700_000_600);
+    doc1.exit_policy.exit_mode = ExitMode::OpenwrtPassthrough;
+    let signed1 = doc1.sign(&admin_root).unwrap();
+    let p1 = serde_json::to_string(&signed1).unwrap();
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!(
+            "POST /api/policy HTTP/1.1\r\nHost: {api_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            p1.len(),
+            p1
+        ),
+    )
+    .await;
+    assert_eq!(code, 200, "joined node must immediately accept admin-signed policy: {body}");
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
+
+    // Reload from disk with NO --root-pubkey-hex CLI override.
+    let state2 = DaemonState::from_config(&cfg).expect("reload n6 state2");
+    assert_eq!(state2.status().await.network_id, admin_net_id.to_hex());
+    assert_eq!(state2.status().await.epoch, 1);
+
+    // Reloaded daemon must accept epoch 2 signed by admin_root.
+    let mut doc2 = doc1.clone();
+    doc2.epoch = 2;
+    doc2.issued_at = 1_700_000_601;
+    let signed2 = doc2.sign(&admin_root).unwrap();
+    let p2 = serde_json::to_vec(&signed2).unwrap();
+    let applied2 = state2
+        .apply_policy_json(&p2)
+        .await
+        .expect("reloaded state must accept admin-signed policy epoch 2");
+    assert_eq!(applied2.epoch, 2);
+
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+// ============================================================================
+// N7: GET /api/status reflects real online/RTT/hops from shared SessionTable & MeshRouter
+// ============================================================================
+#[tokio::test]
+async fn n7_status_reports_real_online_rtt_and_hops() {
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let state = DaemonState::new_with_root(&DaemonConfig::default(), root.public_key());
+    let (local_id, _, _) = state.runtime_bootstrap_info().await;
+    let plane = state.data_plane().await;
+
+    let peer = NodeKeyPair::generate();
+    let peer_id = peer.node_id();
+    let mut doc = PolicyDocument::new(net_id, 1, 1_700_000_700);
+    doc.nodes.push(NodeEntry {
+        node_id: peer_id,
+        x25519_pub: peer.x25519_public(),
+        name: "openwrt-peer".into(),
+        roles: vec![NodeRole::ExitNode, NodeRole::Relay],
+    });
+    let signed = doc.sign(&root).unwrap();
+    state
+        .apply_policy_json(&serde_json::to_vec(&signed).unwrap())
+        .await
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server_task = tokio::spawn(serve_http(listener, state.clone(), shutdown_rx));
+
+    // Before any session exists -> online: false, rtt_ms: 0, hops: 0.
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st_offline: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st_offline["active_sessions"], 0);
+    assert_eq!(st_offline["peers"][0]["online"], false);
+    assert_eq!(st_offline["peers"][0]["rtt_ms"], 0);
+    assert_eq!(st_offline["peers"][0]["hops"], 0);
+
+    // Insert real session and LinkStats into the shared plane.
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+    let (sess_local, _sess_peer) = establish_v2_pair(&obf_cfg, psk, 5001, 6001);
+    {
+        let mut s = plane.sessions.lock().await;
+        s.insert_session(*peer_id.as_bytes(), "127.0.0.1:41234".parse().unwrap(), sess_local);
+    }
+    {
+        let mut r = plane.router.write().await;
+        r.record_link_received(local_id, peer_id, true, Some(27));
+    }
+
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st_online: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st_online["active_sessions"], 1);
+    assert_eq!(st_online["peers"][0]["online"], true);
+    assert_eq!(st_online["peers"][0]["rtt_ms"], 27);
+    assert_eq!(st_online["peers"][0]["hops"], 1);
+
+    let _ = shutdown_tx.send(true);
+    let _ = server_task.await;
 }

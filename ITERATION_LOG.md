@@ -96,3 +96,11 @@
 - Executed real WSL2 Linux `6.6.87.2` kernel sandbox tests (`test-nat-netem-topology.sh` `PASS=9 FAIL=0`, `test-nftables-openclash.sh` `PASS=15 FAIL=0`), Windows live daemon probe (`PASS=12 FAIL=0`), and recorded honest readiness in `docs/VERIFICATION_MATRIX.md`.
 - Known non-blocking findings logged for next patch: `fib daddr type` vs `meta pkttype` on kernels without `CONFIG_NFT_FIB_IPV6`; loopback port spray flake in `nat_tests.rs` under parallel test threads (`--test-threads=1` passes 85/85).
 - Bumped version to `0.1.0` for `main` sync and annotated tag `v0.1.0` (tag only, no GitHub Release).
+
+## 2026-12-28 — Sync `v0.1.1` (OpenWrt/OpenClash/Tailscale Safety Fixes & SharedDataPlane)
+
+- Fixed N1–N4 in `openwrt/` and `openwrt_fw4.rs`: split `nft` `family`/`table` args + IPv6 bypass chains + idempotent pre-`exit 0` custom hook installer; `iifname` masquerade guard (prevents hijacking CGNAT-overlapping Tailscale) + `meta pkttype` portability; removed `all.rp_filter=2` tightening; aligned `.ipk` / `veilmesh.init` paths to `/usr/libexec/veilmesh/` + packaged `panel-web`/`client-web` + UCI `enabled` & `service_triggers`.
+- Fixed N5–N7 in `node-daemon`: unified `SharedDataPlane` across `DaemonState` and `DaemonRuntime`, implemented 3-tier `handle_tun_outbound` routing, persisted `join_root_pubkey_hex` trust root across restarts, and replaced hardcoded status flags with live `SessionTable`/`MeshRouter` telemetry.
+- Added LuCI writable `set_exit_mode` / `set_routes` RPC controls via `ubus/rpcd`, and eliminated parallel loopback port-spray flake in `core-nat/tests/nat_tests.rs`.
+- Added plain-Chinese `CHANGELOG.md`, bumped version to `0.1.1`, and verified `cargo test --workspace` (88/88 default parallel), WSL2 `test-nftables-openclash.sh` (`PASS=22 FAIL=0`), `panel-web` (11/11), `client-web` (5/5), and `privacy-scan.ps1` (`PRIVACY_HITS=0`).
+- Synced `main` and annotated tag `v0.1.1` only (no GitHub Release).

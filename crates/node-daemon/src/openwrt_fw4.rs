@@ -122,7 +122,7 @@ table inet {table} {{
         # Return local, broadcast, multicast, private LAN, and marked VeilMesh transport traffic
         # within this table.
         meta mark {mark_hex} return
-        fib daddr type {{ local, broadcast, multicast }} return
+        meta pkttype {{ host, broadcast, multicast }} return
         ip daddr {{ 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} return
         ip6 daddr {{ ::1/128, fe80::/10, fc00::/7 }} return
     }}
@@ -147,11 +147,11 @@ table inet {table} {{
     chain postrouting {{
         type nat hook postrouting priority srcnat - 5; policy accept;
         # Return local, broadcast, multicast, and marked VeilMesh transport traffic untouched.
-        fib daddr type {{ local, broadcast, multicast }} return
+        meta pkttype {{ host, broadcast, multicast }} return
         meta mark {mark_hex} return
-        # Masquerade decrypted Mesh peer exit traffic entering WAN / OpenClash pipeline.
-        ip saddr {cidr_v4} oifname != "{tun}" masquerade
-        ip6 saddr {cidr_v6} oifname != "{tun}" masquerade
+        # Masquerade only decrypted Mesh peer exit traffic entering via {tun} (never hijack tailscale0).
+        iifname "{tun}" ip saddr {cidr_v4} oifname != "{tun}" masquerade
+        iifname "{tun}" ip6 saddr {cidr_v6} oifname != "{tun}" masquerade
     }}
 }}
 "#,
@@ -207,14 +207,12 @@ run_cmd() {{
     fi
 }}
 
-# Relax reverse-path filtering for asymmetric Mesh/TUN return paths and ensure IP forwarding.
+# Relax reverse-path filtering on the TUN interface only (do NOT tighten all.rp_filter=0 hosts).
 if [ "$DRY_RUN" -eq 1 ]; then
     printf '[dry-run] sysctl -w net.ipv4.ip_forward=1\n'
-    printf '[dry-run] sysctl -w net.ipv4.conf.all.rp_filter=2\n'
     printf '[dry-run] sysctl -w net.ipv4.conf.%s.rp_filter=2\n' "$TUN_IFACE"
 elif command -v sysctl >/dev/null 2>&1; then
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-    sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
     if [ -e "/proc/sys/net/ipv4/conf/$TUN_IFACE/rp_filter" ]; then
         sysctl -w "net.ipv4.conf.$TUN_IFACE.rp_filter=2" >/dev/null 2>&1 || true
     fi
@@ -229,27 +227,28 @@ if command -v uci >/dev/null 2>&1; then
 fi
 
 inject_top_return() {{
-    table="$1"
-    chain="$2"
+    family="$1"
+    table="$2"
+    chain="$3"
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] nft insert rule %s %s meta mark %s return comment "%s"\n' "$table" "$chain" "$SO_MARK" "$COMMENT"
+        printf '[dry-run] nft insert rule %s %s %s meta mark %s return comment "%s"\n' "$family" "$table" "$chain" "$SO_MARK" "$COMMENT"
         return 0
     fi
-    nft list chain "$table" "$chain" >/dev/null 2>&1 || return 0
-    if nft list chain "$table" "$chain" 2>/dev/null | grep -q "$COMMENT"; then
+    nft list chain "$family" "$table" "$chain" >/dev/null 2>&1 || return 0
+    if nft list chain "$family" "$table" "$chain" 2>/dev/null | grep -q "$COMMENT"; then
         return 0
     fi
-    nft insert rule "$table" "$chain" meta mark "$SO_MARK" return comment "$COMMENT" || true
+    nft insert rule "$family" "$table" "$chain" meta mark "$SO_MARK" return comment "$COMMENT" || true
 }}
 
 if [ "$DRY_RUN" -eq 1 ] || command -v nft >/dev/null 2>&1; then
     # OpenClash chains inside inet fw4 (OpenWrt 23.05/24.10 default)
-    for chain in openclash openclash_mangle openclash_output openclash_mangle_output openclash_divert openclash_upnp; do
-        inject_top_return "inet fw4" "$chain"
+    for chain in openclash openclash_mangle openclash_output openclash_mangle_output openclash_output_v6 openclash_mangle_output_v6 openclash_divert openclash_upnp; do
+        inject_top_return "inet" "fw4" "$chain"
     done
     # Standalone OpenClash nftables table (some OpenClash builds/modes)
     for chain in prerouting output mangle_prerouting mangle_output nat_output; do
-        inject_top_return "inet openclash" "$chain"
+        inject_top_return "inet" "openclash" "$chain"
     done
 else
     echo "warn: nft command not found; OpenClash bypass hook skipped." >&2
@@ -605,8 +604,11 @@ mod tests {
 
         assert!(rules.contains("table inet veilmesh"));
         assert!(rules.contains("meta mark 0x564d return"));
+        assert!(rules.contains("meta pkttype { host, broadcast, multicast } return"));
+        assert!(!rules.contains("fib daddr type"));
+        assert!(rules.contains("iifname \"vm0\" ip saddr 100.64.0.0/10 oifname != \"vm0\" masquerade"));
+        assert!(rules.contains("iifname \"vm0\" ip6 saddr fd00::/8 oifname != \"vm0\" masquerade"));
         assert!(rules.contains("CANNOT bypass base chains"));
-        assert!(rules.contains("masquerade"));
         assert!(rules.contains("maxseg size set rt mtu"));
 
         let mss_pos = rules
@@ -635,9 +637,14 @@ mod tests {
         assert!(hook.contains("SO_MARK=\"0x564d\""));
         assert!(hook.contains("TUN_IFACE=\"vm0\""));
         assert!(hook.contains("veilmesh-so-mark-bypass"));
-        assert!(hook.contains("rp_filter=2"));
+        assert!(hook.contains("net.ipv4.conf.$TUN_IFACE.rp_filter=2"));
+        assert!(!hook.contains("net.ipv4.conf.all.rp_filter"));
         assert!(hook.contains("ip_forward=1"));
-        assert!(hook.contains("nft insert rule"));
+        assert!(hook.contains("nft insert rule \"$family\" \"$table\" \"$chain\""));
+        assert!(hook.contains("openclash_output_v6"));
+        assert!(hook.contains("openclash_mangle_output_v6"));
+        assert!(hook.contains("inject_top_return \"inet\" \"fw4\""));
+        assert!(hook.contains("inject_top_return \"inet\" \"openclash\""));
     }
 
     #[test]

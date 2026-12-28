@@ -1,14 +1,15 @@
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use core_identity::{
-    DnsPolicy, ExitMode, ExitPolicy, IdentityError, InviteUri, NetworkId, NodeId, NodeKeyPair,
-    RootKeyPair, SignedPolicyDocument, SplitRouteRule, SubnetRouteRule, VirtualAddrs,
+    DnsPolicy, ExitMode, IdentityError, InviteUri, NetworkId, NodeId, NodeKeyPair, NodeRole,
+    PolicyDocument, RootKeyPair, SignedPolicyDocument, SplitRouteRule, SubnetRouteRule,
+    VirtualAddrs,
 };
-use core_mesh::{ExitResolver, MeshRouter, PolicySyncState};
+use core_mesh::{ExitResolver, NodeClass, PolicySyncState, SubnetPrefix};
 use core_netstack::{FakeIpPool, RouteAction, SplitRuleSet, DEFAULT_FAKEIP_CAPACITY};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -17,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
 use crate::openwrt_fw4::{generate_fw4_ruleset, generate_fw4_teardown, Fw4Config};
-use crate::runtime::RuntimeMetrics;
+use crate::runtime::{RuntimeMetrics, SharedDataPlane};
 
 const IDENTITY_FILE: &str = "identity.json";
 const CONFIG_FILE: &str = "config.json";
@@ -235,11 +236,11 @@ pub enum ApplyPolicyError {
 pub struct DaemonInner {
     pub node_keys: NodeKeyPair,
     pub root_pubkey: [u8; 32],
+    pub has_cli_root_override: bool,
     pub network_id: NetworkId,
     pub virtual_addrs: VirtualAddrs,
     pub policy_sync: PolicySyncState,
-    pub exit_resolver: ExitResolver,
-    pub router: MeshRouter,
+    pub plane: SharedDataPlane,
     pub fakeip_pool: FakeIpPool,
     pub split_rules: SplitRuleSet,
     pub exit_mode: ExitMode,
@@ -253,12 +254,104 @@ pub struct DaemonInner {
     pub client_dir: Option<PathBuf>,
     pub data_dir: Option<PathBuf>,
     pub api_token: Option<String>,
-    pub runtime_metrics: Arc<RuntimeMetrics>,
     pub join_network_id: Option<String>,
     pub join_rendezvous_addr: Option<String>,
     pub join_expiry_sec: Option<u64>,
     pub join_network_name: Option<String>,
     pub join_root_pubkey_hex: Option<String>,
+}
+
+fn build_exit_resolver(doc: &PolicyDocument) -> ExitResolver {
+    let mut resolver = ExitResolver::new(doc.exit_policy.clone());
+    for rule in &doc.subnet_routes {
+        match SubnetPrefix::parse(&rule.cidr) {
+            Ok(prefix) => resolver.add_subnet_route(prefix, rule.via_node_id),
+            Err(err) => warn!(cidr = %rule.cidr, error = %err, "Ignoring invalid subnet route CIDR in policy"),
+        }
+    }
+    resolver
+}
+
+fn sync_policy_to_plane_sync(
+    plane: &SharedDataPlane,
+    network_id: &NetworkId,
+    local_node_id: NodeId,
+    local_addrs: VirtualAddrs,
+    doc: &PolicyDocument,
+    revoked_ids: BTreeSet<NodeId>,
+) {
+    if let Ok(mut resolver) = plane.exit_resolver.try_write() {
+        *resolver = build_exit_resolver(doc);
+    }
+    if let Ok(mut revoked) = plane.revoked_nodes.try_write() {
+        *revoked = doc.revoked_nodes.clone();
+    }
+    if let Ok(mut router) = plane.router.try_write() {
+        router.set_revoked_nodes(revoked_ids);
+        for n in &doc.nodes {
+            let class = if n.roles.contains(&NodeRole::Relay) {
+                NodeClass::DomesticRelay
+            } else {
+                NodeClass::DomesticPeer
+            };
+            router.set_node_class(n.node_id, class);
+        }
+    }
+    if let Ok(mut ip_map) = plane.ip_to_node.try_write() {
+        ip_map.clear();
+        ip_map.insert(IpAddr::V4(local_addrs.ipv4), local_node_id);
+        ip_map.insert(IpAddr::V6(local_addrs.ipv6), local_node_id);
+        for n in &doc.nodes {
+            if !doc.is_node_revoked(&n.node_id) {
+                let addrs = VirtualAddrs::derive(network_id, &n.node_id);
+                ip_map.insert(IpAddr::V4(addrs.ipv4), n.node_id);
+                ip_map.insert(IpAddr::V6(addrs.ipv6), n.node_id);
+            }
+        }
+    }
+}
+
+async fn sync_policy_to_plane(
+    plane: &SharedDataPlane,
+    network_id: &NetworkId,
+    local_node_id: NodeId,
+    local_addrs: VirtualAddrs,
+    doc: &PolicyDocument,
+    revoked_ids: BTreeSet<NodeId>,
+) {
+    {
+        let mut resolver = plane.exit_resolver.write().await;
+        *resolver = build_exit_resolver(doc);
+    }
+    {
+        let mut revoked = plane.revoked_nodes.write().await;
+        *revoked = doc.revoked_nodes.clone();
+    }
+    {
+        let mut router = plane.router.write().await;
+        router.set_revoked_nodes(revoked_ids);
+        for n in &doc.nodes {
+            let class = if n.roles.contains(&NodeRole::Relay) {
+                NodeClass::DomesticRelay
+            } else {
+                NodeClass::DomesticPeer
+            };
+            router.set_node_class(n.node_id, class);
+        }
+    }
+    {
+        let mut ip_map = plane.ip_to_node.write().await;
+        ip_map.clear();
+        ip_map.insert(IpAddr::V4(local_addrs.ipv4), local_node_id);
+        ip_map.insert(IpAddr::V6(local_addrs.ipv6), local_node_id);
+        for n in &doc.nodes {
+            if !doc.is_node_revoked(&n.node_id) {
+                let addrs = VirtualAddrs::derive(network_id, &n.node_id);
+                ip_map.insert(IpAddr::V4(addrs.ipv4), n.node_id);
+                ip_map.insert(IpAddr::V6(addrs.ipv6), n.node_id);
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -272,6 +365,7 @@ impl DaemonState {
             Some(hex_str) => Some(decode_hex32(hex_str, "--root-pubkey-hex")?),
             None => None,
         };
+        let has_cli_root_override = cli_root_pubkey.is_some();
 
         if let Some(dir) = &cfg.data_dir {
             std::fs::create_dir_all(dir)
@@ -281,6 +375,16 @@ impl DaemonState {
             let config_path = dir.join(CONFIG_FILE);
             let policy_path = dir.join(POLICY_FILE);
 
+            // If a corrupted config.json exists, quarantine it without silently overwriting before backup.
+            let existing_cfg: Option<PersistedConfig> = read_json_or_quarantine(&config_path)?;
+            let joined_root_pubkey = match existing_cfg
+                .as_ref()
+                .and_then(|c| c.join_root_pubkey_hex.as_deref())
+            {
+                Some(hex_str) => Some(decode_hex32(hex_str, "config.join_root_pubkey_hex")?),
+                None => None,
+            };
+
             let loaded_identity: Option<PersistedIdentity> =
                 read_json_or_quarantine(&identity_path)?;
 
@@ -288,7 +392,9 @@ impl DaemonState {
                 let ed_sk = decode_hex32(&id.ed25519_secret_hex, "identity.ed25519_secret_hex")?;
                 let x_sk = decode_hex32(&id.x25519_secret_hex, "identity.x25519_secret_hex")?;
                 let persisted_root = decode_hex32(&id.root_pubkey_hex, "identity.root_pubkey_hex")?;
-                let root = cli_root_pubkey.unwrap_or(persisted_root);
+                let root = cli_root_pubkey
+                    .or(joined_root_pubkey)
+                    .unwrap_or(persisted_root);
                 info!(
                     node_id = %NodeKeyPair::from_secrets(ed_sk, x_sk).node_id(),
                     path = %identity_path.display(),
@@ -297,7 +403,9 @@ impl DaemonState {
                 (NodeKeyPair::from_secrets(ed_sk, x_sk), root)
             } else {
                 let keys = NodeKeyPair::generate();
-                let root = cli_root_pubkey.unwrap_or_else(|| RootKeyPair::generate().public_key());
+                let root = cli_root_pubkey
+                    .or(joined_root_pubkey)
+                    .unwrap_or_else(|| RootKeyPair::generate().public_key());
                 let persisted = PersistedIdentity {
                     ed25519_secret_hex: hex::encode(keys.ed25519_secret_bytes()),
                     x25519_secret_hex: hex::encode(keys.x25519_secret_bytes()),
@@ -307,8 +415,6 @@ impl DaemonState {
                 (keys, root)
             };
 
-            // If a corrupted config.json exists, quarantine it without silently overwriting before backup.
-            let existing_cfg: Option<PersistedConfig> = read_json_or_quarantine(&config_path)?;
             let persisted_cfg = PersistedConfig {
                 exit_mode: ExitMode::from(cfg.exit_mode),
                 so_mark: cfg.so_mark,
@@ -331,7 +437,8 @@ impl DaemonState {
             let loaded_policy: Option<SignedPolicyDocument> =
                 read_json_or_quarantine(&policy_path)?;
 
-            let mut inner = Self::build_inner_struct(cfg, node_keys, root_pubkey);
+            let mut inner =
+                Self::build_inner_struct(cfg, node_keys, root_pubkey, has_cli_root_override);
             inner.join_network_id = persisted_cfg.join_network_id;
             inner.join_rendezvous_addr = persisted_cfg.join_rendezvous_addr;
             inner.join_expiry_sec = persisted_cfg.join_expiry_sec;
@@ -341,11 +448,15 @@ impl DaemonState {
                 match inner.policy_sync.apply_signed(signed.clone()) {
                     Ok(_) => {
                         inner.exit_mode = signed.document.exit_policy.exit_mode;
-                        inner
-                            .exit_resolver
-                            .update_policy(signed.document.exit_policy.clone());
                         let revoked = inner.policy_sync.revoked_node_ids();
-                        inner.router.set_revoked_nodes(revoked);
+                        sync_policy_to_plane_sync(
+                            &inner.plane,
+                            &inner.network_id,
+                            inner.node_keys.node_id(),
+                            inner.virtual_addrs,
+                            &signed.document,
+                            revoked,
+                        );
                         info!(
                             epoch = signed.document.epoch,
                             path = %policy_path.display(),
@@ -367,7 +478,14 @@ impl DaemonState {
         }
 
         let root_pubkey = cli_root_pubkey.unwrap_or_else(|| RootKeyPair::generate().public_key());
-        Ok(Self::new_with_root(cfg, root_pubkey))
+        Ok(Self {
+            inner: Arc::new(RwLock::new(Self::build_inner_struct(
+                cfg,
+                NodeKeyPair::generate(),
+                root_pubkey,
+                has_cli_root_override,
+            ))),
+        })
     }
 
     pub fn new_with_root(cfg: &DaemonConfig, root_pubkey: [u8; 32]) -> Self {
@@ -376,27 +494,32 @@ impl DaemonState {
                 cfg,
                 NodeKeyPair::generate(),
                 root_pubkey,
+                cfg.root_pubkey_hex.is_some(),
             ))),
         }
     }
 
-    fn build_inner_struct(cfg: &DaemonConfig, node_keys: NodeKeyPair, root_pubkey: [u8; 32]) -> DaemonInner {
+    fn build_inner_struct(
+        cfg: &DaemonConfig,
+        node_keys: NodeKeyPair,
+        root_pubkey: [u8; 32],
+        has_cli_root_override: bool,
+    ) -> DaemonInner {
         let network_id = NetworkId::from_root_public_key(&root_pubkey);
         let virtual_addrs = VirtualAddrs::derive(&network_id, &node_keys.node_id());
         let policy_sync = PolicySyncState::new(root_pubkey);
-        let router = MeshRouter::new(node_keys.node_id());
-        let exit_resolver = ExitResolver::new(ExitPolicy::default());
+        let plane = SharedDataPlane::new(node_keys.node_id(), network_id, virtual_addrs);
         let fakeip_pool = FakeIpPool::new(DEFAULT_FAKEIP_CAPACITY).expect("valid default fakeip");
         let split_rules = SplitRuleSet::new(RouteAction::Direct);
 
         DaemonInner {
             node_keys,
             root_pubkey,
+            has_cli_root_override,
             network_id,
             virtual_addrs,
             policy_sync,
-            exit_resolver,
-            router,
+            plane,
             fakeip_pool,
             split_rules,
             exit_mode: ExitMode::from(cfg.exit_mode),
@@ -410,7 +533,6 @@ impl DaemonState {
             client_dir: cfg.client_dir.clone(),
             data_dir: cfg.data_dir.clone(),
             api_token: cfg.api_token.clone(),
-            runtime_metrics: Arc::new(RuntimeMetrics::new()),
             join_network_id: None,
             join_rendezvous_addr: None,
             join_expiry_sec: None,
@@ -419,12 +541,16 @@ impl DaemonState {
         }
     }
 
+    pub async fn data_plane(&self) -> SharedDataPlane {
+        self.inner.read().await.plane.clone()
+    }
+
     pub async fn runtime_metrics(&self) -> Arc<RuntimeMetrics> {
-        Arc::clone(&self.inner.read().await.runtime_metrics)
+        Arc::clone(&self.inner.read().await.plane.metrics)
     }
 
     pub async fn set_runtime_metrics(&self, metrics: Arc<RuntimeMetrics>) {
-        self.inner.write().await.runtime_metrics = metrics;
+        self.inner.write().await.plane.metrics = metrics;
     }
 
     pub async fn set_tun_status(&self, tun_mode: String, tun_active: bool) {
@@ -467,18 +593,79 @@ impl DaemonState {
     }
 
     pub async fn status(&self) -> StatusResponse {
-        let inner = self.inner.read().await;
-        let epoch = inner.policy_sync.local_epoch();
-        let m = inner.runtime_metrics.snapshot();
+        let (
+            plane,
+            network_id,
+            local_node_id,
+            virtual_addrs,
+            epoch,
+            exit_mode,
+            so_mark,
+            listen_udp,
+            dry_run_fw4,
+            tun_mode,
+            tun_active,
+            policy_doc,
+        ) = {
+            let inner = self.inner.read().await;
+            (
+                inner.plane.clone(),
+                inner.network_id,
+                inner.node_keys.node_id(),
+                inner.virtual_addrs,
+                inner.policy_sync.local_epoch(),
+                inner.exit_mode,
+                inner.so_mark,
+                inner.listen_udp,
+                inner.dry_run_fw4,
+                inner.tun_mode.clone(),
+                inner.tun_active,
+                inner.policy_sync.current_policy().map(|s| s.document.clone()),
+            )
+        };
+
+        let m = plane.metrics.snapshot();
+        let sessions = plane.sessions.lock().await;
+        let router = plane.router.read().await;
+        let active_sessions = m.active_sessions.max(sessions.active_session_count());
+
         let (default_exit_node, follow_exit_dns, upstream_dns, peers) =
-            if let Some(signed) = inner.policy_sync.current_policy() {
-                let doc = &signed.document;
+            if let Some(doc) = policy_doc {
                 let peers = doc
                     .nodes
                     .iter()
                     .map(|n| {
-                        let addrs = VirtualAddrs::derive(&inner.network_id, &n.node_id);
+                        let addrs = VirtualAddrs::derive(&network_id, &n.node_id);
                         let revoked = doc.is_node_revoked(&n.node_id);
+                        let online = !revoked
+                            && sessions.active_receiver_index(n.node_id.as_bytes()).is_some();
+                        let (rtt_ms, hops) = if online {
+                            let route = router.select_domestic_path(&n.node_id, false);
+                            let hops = route.as_ref().map(|r| r.hops as u32).unwrap_or(0);
+                            let rtt_ms = router
+                                .link_stats(&local_node_id, &n.node_id)
+                                .or_else(|| router.link_stats(&n.node_id, &local_node_id))
+                                .map(|s| s.rtt_ewma_ms())
+                                .unwrap_or_else(|| {
+                                    route
+                                        .as_ref()
+                                        .map(|r| {
+                                            r.path
+                                                .windows(2)
+                                                .filter_map(|w| {
+                                                    router
+                                                        .link_stats(&w[0], &w[1])
+                                                        .or_else(|| router.link_stats(&w[1], &w[0]))
+                                                        .map(|s| s.rtt_ewma_ms())
+                                                })
+                                                .sum()
+                                        })
+                                        .unwrap_or(0)
+                                });
+                            (rtt_ms, hops)
+                        } else {
+                            (0, 0)
+                        };
                         PeerStatusEntry {
                             node_id: n.node_id.to_hex(),
                             name: n.name.clone(),
@@ -490,9 +677,9 @@ impl DaemonState {
                             } else {
                                 "Unknown".to_string()
                             },
-                            rtt_ms: 0,
-                            hops: 0,
-                            online: !revoked,
+                            rtt_ms,
+                            hops,
+                            online,
                             revoked,
                         }
                     })
@@ -510,25 +697,25 @@ impl DaemonState {
         StatusResponse {
             app: "veilmesh",
             version: env!("CARGO_PKG_VERSION"),
-            network_id: inner.network_id.to_hex(),
-            node_id: inner.node_keys.node_id().to_hex(),
-            virtual_ipv4: inner.virtual_addrs.ipv4.to_string(),
-            virtual_ipv6: inner.virtual_addrs.ipv6.to_string(),
+            network_id: network_id.to_hex(),
+            node_id: local_node_id.to_hex(),
+            virtual_ipv4: virtual_addrs.ipv4.to_string(),
+            virtual_ipv6: virtual_addrs.ipv6.to_string(),
             epoch,
-            exit_mode: inner.exit_mode,
+            exit_mode,
             default_exit_node,
             follow_exit_dns,
             upstream_dns,
-            so_mark: format!("0x{:x}", inner.so_mark),
-            listen_udp: inner.listen_udp.to_string(),
-            dry_run_fw4: inner.dry_run_fw4,
-            tun_mode: inner.tun_mode.clone(),
-            tun_active: inner.tun_active,
+            so_mark: format!("0x{:x}", so_mark),
+            listen_udp: listen_udp.to_string(),
+            dry_run_fw4,
+            tun_mode,
+            tun_active,
             tx_packets: m.tx_packets,
             rx_packets: m.rx_packets,
             relayed_packets: m.relayed_packets,
             roamed_events: m.roamed_events,
-            active_sessions: m.active_sessions,
+            active_sessions,
             rtt_ewma_ms: m.rtt_ewma_ms,
             peers,
         }
@@ -542,52 +729,70 @@ impl DaemonState {
         let signed: SignedPolicyDocument = serde_json::from_slice(body)
             .map_err(|e| ApplyPolicyError::InvalidJson(format!("invalid policy JSON: {e}")))?;
 
-        let mut inner = self.inner.write().await;
-        match inner.policy_sync.apply_signed(signed.clone()) {
-            Ok(_applied) => {
-                inner.exit_mode = signed.document.exit_policy.exit_mode;
-                inner
-                    .exit_resolver
-                    .update_policy(signed.document.exit_policy.clone());
-                let revoked = inner.policy_sync.revoked_node_ids();
-                inner.router.set_revoked_nodes(revoked);
+        let (plane, network_id, local_node_id, local_addrs, revoked, response) = {
+            let mut inner = self.inner.write().await;
+            match inner.policy_sync.apply_signed(signed.clone()) {
+                Ok(_applied) => {
+                    inner.exit_mode = signed.document.exit_policy.exit_mode;
+                    let revoked = inner.policy_sync.revoked_node_ids();
 
-                if let Some(dir) = &inner.data_dir {
-                    atomic_write_json(&dir.join(POLICY_FILE), &signed)
-                        .map_err(ApplyPolicyError::PersistenceFailed)?;
-                    let persisted_cfg = PersistedConfig {
-                        exit_mode: inner.exit_mode,
-                        so_mark: inner.so_mark,
-                        listen_udp: inner.listen_udp.to_string(),
-                        tun_name: inner.tun_name.clone(),
-                        join_network_id: inner.join_network_id.clone(),
-                        join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
-                        join_expiry_sec: inner.join_expiry_sec,
-                        join_network_name: inner.join_network_name.clone(),
-                        join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                    if let Some(dir) = &inner.data_dir {
+                        atomic_write_json(&dir.join(POLICY_FILE), &signed)
+                            .map_err(ApplyPolicyError::PersistenceFailed)?;
+                        let persisted_cfg = PersistedConfig {
+                            exit_mode: inner.exit_mode,
+                            so_mark: inner.so_mark,
+                            listen_udp: inner.listen_udp.to_string(),
+                            tun_name: inner.tun_name.clone(),
+                            join_network_id: inner.join_network_id.clone(),
+                            join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
+                            join_expiry_sec: inner.join_expiry_sec,
+                            join_network_name: inner.join_network_name.clone(),
+                            join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                        };
+                        atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
+                            .map_err(ApplyPolicyError::PersistenceFailed)?;
+                    }
+
+                    let resp = PolicyApplyResponse {
+                        status: "applied",
+                        epoch: signed.document.epoch,
+                        exit_mode: signed.document.exit_policy.exit_mode,
+                        default_exit_node: signed
+                            .document
+                            .exit_policy
+                            .default_exit_node
+                            .map(|id| id.to_hex()),
+                        follow_exit_dns: signed.document.dns_policy.follow_exit_dns,
+                        upstream_dns: signed.document.dns_policy.upstream_dns.clone(),
                     };
-                    atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
-                        .map_err(ApplyPolicyError::PersistenceFailed)?;
+                    (
+                        inner.plane.clone(),
+                        inner.network_id,
+                        inner.node_keys.node_id(),
+                        inner.virtual_addrs,
+                        revoked,
+                        resp,
+                    )
                 }
+                Err(core_mesh::MeshError::Identity(IdentityError::StaleEpoch { got, min_exclusive })) => {
+                    return Err(ApplyPolicyError::StaleEpoch { got, min_exclusive });
+                }
+                Err(e) => return Err(ApplyPolicyError::VerificationFailed(e.to_string())),
+            }
+        };
 
-                Ok(PolicyApplyResponse {
-                    status: "applied",
-                    epoch: signed.document.epoch,
-                    exit_mode: signed.document.exit_policy.exit_mode,
-                    default_exit_node: signed
-                        .document
-                        .exit_policy
-                        .default_exit_node
-                        .map(|id| id.to_hex()),
-                    follow_exit_dns: signed.document.dns_policy.follow_exit_dns,
-                    upstream_dns: signed.document.dns_policy.upstream_dns.clone(),
-                })
-            }
-            Err(core_mesh::MeshError::Identity(IdentityError::StaleEpoch { got, min_exclusive })) => {
-                Err(ApplyPolicyError::StaleEpoch { got, min_exclusive })
-            }
-            Err(e) => Err(ApplyPolicyError::VerificationFailed(e.to_string())),
-        }
+        sync_policy_to_plane(
+            &plane,
+            &network_id,
+            local_node_id,
+            local_addrs,
+            &signed.document,
+            revoked,
+        )
+        .await;
+
+        Ok(response)
     }
 
     pub async fn routes(&self) -> RoutesResponse {
@@ -641,27 +846,48 @@ impl DaemonState {
         let network_id_hex = invite.network_id.to_hex();
         let root_pubkey_hex = hex::encode(invite.root_pubkey);
 
-        let mut inner = self.inner.write().await;
-        inner.join_network_id = Some(network_id_hex.clone());
-        inner.join_rendezvous_addr = Some(invite.rendezvous_addr.clone());
-        inner.join_expiry_sec = Some(invite.expiry_sec);
-        inner.join_network_name = invite.network_name.clone();
-        inner.join_root_pubkey_hex = Some(root_pubkey_hex.clone());
+        let (plane_to_reip, local_node_id, new_addrs) = {
+            let mut inner = self.inner.write().await;
+            inner.join_network_id = Some(network_id_hex.clone());
+            inner.join_rendezvous_addr = Some(invite.rendezvous_addr.clone());
+            inner.join_expiry_sec = Some(invite.expiry_sec);
+            inner.join_network_name = invite.network_name.clone();
+            inner.join_root_pubkey_hex = Some(root_pubkey_hex.clone());
 
-        if let Some(dir) = &inner.data_dir {
-            let persisted_cfg = PersistedConfig {
-                exit_mode: inner.exit_mode,
-                so_mark: inner.so_mark,
-                listen_udp: inner.listen_udp.to_string(),
-                tun_name: inner.tun_name.clone(),
-                join_network_id: inner.join_network_id.clone(),
-                join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
-                join_expiry_sec: inner.join_expiry_sec,
-                join_network_name: inner.join_network_name.clone(),
-                join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+            let reip = if !inner.has_cli_root_override {
+                let local_node_id = inner.node_keys.node_id();
+                let new_addrs = VirtualAddrs::derive(&invite.network_id, &local_node_id);
+                inner.root_pubkey = invite.root_pubkey;
+                inner.network_id = invite.network_id;
+                inner.virtual_addrs = new_addrs;
+                inner.policy_sync = PolicySyncState::new(invite.root_pubkey);
+                (Some(inner.plane.clone()), local_node_id, new_addrs)
+            } else {
+                (None, inner.node_keys.node_id(), inner.virtual_addrs)
             };
-            atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
-                .map_err(ClientJoinError::PersistenceFailed)?;
+
+            if let Some(dir) = &inner.data_dir {
+                let persisted_cfg = PersistedConfig {
+                    exit_mode: inner.exit_mode,
+                    so_mark: inner.so_mark,
+                    listen_udp: inner.listen_udp.to_string(),
+                    tun_name: inner.tun_name.clone(),
+                    join_network_id: inner.join_network_id.clone(),
+                    join_rendezvous_addr: inner.join_rendezvous_addr.clone(),
+                    join_expiry_sec: inner.join_expiry_sec,
+                    join_network_name: inner.join_network_name.clone(),
+                    join_root_pubkey_hex: inner.join_root_pubkey_hex.clone(),
+                };
+                atomic_write_json(&dir.join(CONFIG_FILE), &persisted_cfg)
+                    .map_err(ClientJoinError::PersistenceFailed)?;
+            }
+            reip
+        };
+
+        if let Some(plane) = plane_to_reip {
+            let mut ip_map = plane.ip_to_node.write().await;
+            ip_map.insert(IpAddr::V4(new_addrs.ipv4), local_node_id);
+            ip_map.insert(IpAddr::V6(new_addrs.ipv6), local_node_id);
         }
 
         Ok(ClientJoinResponse {

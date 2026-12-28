@@ -1,13 +1,9 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 
 use clap::Parser;
-use core_mesh::MeshRouter;
-use core_obfudp::{ObfConfig, SessionTable};
 use core_tun::{create_marked_udp_socket, mock_tun_pair, MockTun, TunConfig};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use node_daemon::{
@@ -47,8 +43,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Marked ObfUDP socket bound"
     );
 
-    let (local_node_id, network_id, virtual_addrs) = state.runtime_bootstrap_info().await;
-    let metrics = state.runtime_metrics().await;
+    let (local_node_id, _network_id, virtual_addrs) = state.runtime_bootstrap_info().await;
+    let plane = state.data_plane().await;
     let mut mock_app_tun: Option<MockTun> = None;
     let mut runtime: Option<DaemonRuntime> = None;
 
@@ -73,22 +69,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 64,
             );
             let (app_end, rt_end) = mock_tun_pair(tun_cfg_app, tun_cfg_rt, 64)?;
-            let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
-            let sessions = Arc::new(Mutex::new(SessionTable::new(obf_cfg)));
-            let router = Arc::new(RwLock::new(MeshRouter::new(local_node_id)));
-            let mut ip_map = HashMap::new();
-            ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
-            ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
-            let ip_to_node = Arc::new(RwLock::new(ip_map));
 
             let rt = DaemonRuntime::start(
                 rt_end,
                 Arc::clone(&udp_sock),
                 local_node_id,
-                sessions,
-                router,
-                ip_to_node,
-                metrics,
+                plane.clone(),
             );
             mock_app_tun = Some(app_end);
             runtime = Some(rt);
@@ -115,22 +101,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             match real_tun_res {
                 Ok(real_tun) => {
-                    let obf_cfg = ObfConfig::derive_from_psk(network_id.as_bytes());
-                    let sessions = Arc::new(Mutex::new(SessionTable::new(obf_cfg)));
-                    let router = Arc::new(RwLock::new(MeshRouter::new(local_node_id)));
-                    let mut ip_map = HashMap::new();
-                    ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
-                    ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
-                    let ip_to_node = Arc::new(RwLock::new(ip_map));
-
                     let rt = DaemonRuntime::start(
                         real_tun,
                         Arc::clone(&udp_sock),
                         local_node_id,
-                        sessions,
-                        router,
-                        ip_to_node,
-                        metrics,
+                        plane.clone(),
                     );
                     runtime = Some(rt);
                     state.set_tun_status("auto".into(), true).await;

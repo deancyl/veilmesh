@@ -2,7 +2,7 @@
 
 Clean-room, decentralized, censorship-resistant Mesh VPN written in Rust.
 
-**Current version:** `v0.1.0` (Real dataplane, `ObfUDP v2`, `StealthTLS v2`, `smoltcp` netstack, OpenWrt/iStoreOS LuCI JS app, Admin Routing Console, Client Panel, CI/CD, and WSL2 Linux 6.6 kernel sandbox verification)
+**Current version:** `v0.1.1` (OpenWrt/OpenClash/Tailscale coexistence safety fixes, unified live `SharedDataPlane`, LuCI writable routing control, `ObfUDP v2`, `StealthTLS v2`, `smoltcp` netstack, CI/CD, and WSL2 Linux 6.6 kernel sandbox verification)
 
 ## Design Goals
 
@@ -41,8 +41,8 @@ Clean-room, decentralized, censorship-resistant Mesh VPN written in Rust.
 ## Build & Verification
 
 ```bash
-# Rust workspace (10 crates, single-threaded for deterministic loopback port tests)
-cargo test --workspace -- --test-threads=1
+# Rust workspace (10 crates, default parallel threads)
+cargo test --workspace
 
 # Web UI tests
 node --test apps/panel-web/tests/panel.test.mjs
@@ -54,15 +54,15 @@ wsl -d Debian -- sh sandbox/test-nftables-openclash.sh
 pwsh -File sandbox/test-windows-daemon-live.ps1
 ```
 
-## Verification Status (`v0.1.0`)
+## Verification Status (`v0.1.1`)
 
 See [VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md) for strict classification:
 
 - **Sandbox / Automated Verified:**
-  - Rust workspace (`10` crates): `85/85` passed (including `closed_loop_e2e.rs` `8/8`)
+  - Rust workspace (`10` crates, default parallel threads): `88/88` passed (including `closed_loop_e2e.rs` `11/11`)
   - Web panels: `panel-web` `11/11`, `client-web` `5/5`
   - WSL2 Linux `6.6.87.2` dual-NAT + `tc netem` + `fwmark` + `/dev/net/tun`: `PASS=9 FAIL=0`
-  - WSL2 Linux `6.6.87.2` `nftables` + OpenClash coexistence: `PASS=15 FAIL=0`
+  - WSL2 Linux `6.6.87.2` `nftables` + OpenClash/Tailscale coexistence (unmodified scripts): `PASS=22 FAIL=0`
   - Windows live `veilmesh-daemon.exe` HTTP/security probe: `PASS=12 FAIL=0`
   - Privacy scan (`scripts/privacy-scan.ps1`): `PRIVACY_HITS=0`
 - **Experimental / Pending Hardware (NOT marked production-ready):**
@@ -73,6 +73,7 @@ See [VERIFICATION_MATRIX.md](docs/VERIFICATION_MATRIX.md) for strict classificat
 
 ## Documentation
 
+- [Changelog (Plain Chinese)](CHANGELOG.md)
 - [Verification Matrix](docs/VERIFICATION_MATRIX.md)
 - [Console & Clients Architecture](docs/CONSOLE_AND_CLIENTS_ARCHITECTURE.md)
 - [Wire Protocol Specification v1](docs/wire-protocol-v1.md)

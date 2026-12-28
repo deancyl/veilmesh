@@ -249,14 +249,102 @@ do_fw4_teardown() {
     fi
 }
 
+json_get_string() {
+    payload="$1"
+    key="$2"
+    if command -v jsonfilter >/dev/null 2>&1; then
+        printf '%s' "$payload" | jsonfilter -e "@.${key}" 2>/dev/null || true
+        return 0
+    fi
+    printf '%s' "$payload" | sed -n "s/.*\"${key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" | head -n 1
+}
+
+do_set_exit_mode() {
+    payload="$(cat 2>/dev/null || true)"
+    raw_mode="$(json_get_string "$payload" "exit_mode")"
+    case "$raw_mode" in
+        openwrt_passthrough|openwrt-passthrough)
+            uci_mode="openwrt_passthrough"
+            cli_mode="openwrt-passthrough"
+            ;;
+        builtin_split|builtin-split)
+            uci_mode="builtin_split"
+            cli_mode="builtin-split"
+            ;;
+        *)
+            printf '{"ok":false,"error":"invalid_exit_mode","allowed":["openwrt_passthrough","builtin_split"]}\n'
+            return 0
+            ;;
+    esac
+
+    if ! command -v uci >/dev/null 2>&1; then
+        printf '{"ok":false,"error":"uci_not_available"}\n'
+        return 0
+    fi
+
+    if ! uci set "veilmesh.main.exit_mode=${uci_mode}" >/dev/null 2>&1 || ! uci commit veilmesh >/dev/null 2>&1; then
+        printf '{"ok":false,"error":"uci_commit_failed"}\n'
+        return 0
+    fi
+
+    reloaded=false
+    if [ -x /etc/init.d/veilmesh ]; then
+        if /etc/init.d/veilmesh reload >/dev/null 2>&1; then
+            reloaded=true
+        fi
+    fi
+
+    printf '{"ok":true,"exit_mode":"%s","cli_exit_mode":"%s","reloaded":%s}\n' \
+        "$uci_mode" "$cli_mode" "$reloaded"
+}
+
+do_set_routes() {
+    payload="$(cat 2>/dev/null || true)"
+    raw_routes="$(json_get_string "$payload" "subnet_routes")"
+    if [ -z "$raw_routes" ]; then
+        raw_routes="$(json_get_string "$payload" "routes")"
+    fi
+
+    # Allow only CIDR/IP/separator characters (digits, hex, dot, colon, slash, comma, space, hyphen).
+    sanitized="$(printf '%s' "$raw_routes" | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    if [ -n "$sanitized" ]; then
+        case "$sanitized" in
+            *[!0-9a-fA-F:.,/\ -]*)
+                printf '{"ok":false,"error":"invalid_routes_characters"}\n'
+                return 0
+                ;;
+        esac
+    fi
+
+    if ! command -v uci >/dev/null 2>&1; then
+        printf '{"ok":false,"error":"uci_not_available"}\n'
+        return 0
+    fi
+
+    if ! uci set "veilmesh.main.subnet_routes=${sanitized}" >/dev/null 2>&1 || ! uci commit veilmesh >/dev/null 2>&1; then
+        printf '{"ok":false,"error":"uci_commit_failed"}\n'
+        return 0
+    fi
+
+    reloaded=false
+    if [ -x /etc/init.d/veilmesh ]; then
+        if /etc/init.d/veilmesh reload >/dev/null 2>&1; then
+            reloaded=true
+        fi
+    fi
+
+    printf '{"ok":true,"subnet_routes":"%s","reloaded":%s}\n' \
+        "$(json_escape "$sanitized")" "$reloaded"
+}
+
 case "$ACTION" in
     list)
         cat <<'EOF'
-{"status":{},"doctor":{},"routes":{},"fw4_apply":{},"fw4_teardown":{}}
+{"status":{},"doctor":{},"routes":{},"fw4_apply":{},"fw4_teardown":{},"set_exit_mode":{"exit_mode":"str"},"set_routes":{"subnet_routes":"str"}}
 EOF
         ;;
     call)
-        # All methods accept empty {} payloads; avoid blocking on stdin if a caller keeps it open.
+        # Read-only and fw4 actions accept empty {} payloads; avoid blocking on stdin if a caller keeps it open.
         case "$METHOD" in
             status)
                 emit_status
@@ -272,6 +360,12 @@ EOF
                 ;;
             fw4_teardown)
                 do_fw4_teardown
+                ;;
+            set_exit_mode)
+                do_set_exit_mode
+                ;;
+            set_routes)
+                do_set_routes
                 ;;
             *)
                 printf '{"error":"unknown method"}\n'

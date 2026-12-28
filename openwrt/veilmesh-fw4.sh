@@ -55,7 +55,7 @@ table inet ${TABLE} {
     chain prerouting_bypass {
         type filter hook prerouting priority mangle - 10; policy accept;
         meta mark ${mark} return
-        fib daddr type { local, broadcast, multicast } return
+        meta pkttype { host, broadcast, multicast } return
         ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
         ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return
     }
@@ -76,10 +76,10 @@ table inet ${TABLE} {
 
     chain postrouting {
         type nat hook postrouting priority srcnat - 5; policy accept;
-        fib daddr type { local, broadcast, multicast } return
+        meta pkttype { host, broadcast, multicast } return
         meta mark ${mark} return
-        ip saddr 100.64.0.0/10 oifname != "${tun}" masquerade
-        ip6 saddr fd00::/8 oifname != "${tun}" masquerade
+        iifname "${tun}" ip saddr 100.64.0.0/10 oifname != "${tun}" masquerade
+        iifname "${tun}" ip6 saddr fd00::/8 oifname != "${tun}" masquerade
     }
 }
 EOF

@@ -8,17 +8,60 @@ STOP=10
 USE_PROCD=1
 
 PROG=/usr/bin/veilmesh-daemon
-FW4_HELPER=/usr/libexec/veilmesh-fw4.sh
-OC_HOOK=/usr/libexec/openclash-bypass-hook.sh
+FW4_HELPER=/usr/libexec/veilmesh/veilmesh-fw4.sh
+OC_HOOK=/usr/libexec/veilmesh/openclash-bypass-hook.sh
 PANEL_DIR=/usr/share/veilmesh/panel-web
+CLIENT_DIR=/usr/share/veilmesh/client-web
 CONFIG_DATA_DIR=/etc/veilmesh
-CONFIG_LISTEN_UDP="0.0.0.0:45821"
-CONFIG_API_LISTEN="127.0.0.1:18920"
-CONFIG_EXIT_MODE="openwrt-passthrough"
-CONFIG_SO_MARK="0x564D"
-CONFIG_TUN_IFACE="vm0"
+
+normalize_exit_mode() {
+    case "$1" in
+        openwrt_passthrough|openwrt-passthrough)
+            printf '%s' "openwrt-passthrough"
+            ;;
+        builtin_split|builtin-split)
+            printf '%s' "builtin-split"
+            ;;
+        *)
+            printf '%s' "openwrt-passthrough"
+            ;;
+    esac
+}
+
+load_veilmesh_config() {
+    CONFIG_ENABLED="0"
+    CONFIG_LISTEN_UDP="0.0.0.0:45821"
+    CONFIG_API_PORT="18920"
+    CONFIG_API_LISTEN="127.0.0.1:18920"
+    CONFIG_EXIT_MODE="openwrt-passthrough"
+    CONFIG_SO_MARK="0x564D"
+    CONFIG_TUN_IFACE="vm0"
+    CONFIG_OPENCLASH_COMPAT="1"
+
+    config_load veilmesh
+    config_get CONFIG_ENABLED main enabled "0"
+    config_get CONFIG_LISTEN_UDP main listen_udp "0.0.0.0:45821"
+    config_get CONFIG_API_PORT main api_port "18920"
+    config_get CONFIG_EXIT_MODE main exit_mode "openwrt_passthrough"
+    config_get CONFIG_SO_MARK main so_mark "0x564D"
+    config_get CONFIG_TUN_IFACE main tun_name "vm0"
+    config_get CONFIG_OPENCLASH_COMPAT main openclash_compat "1"
+
+    case "$CONFIG_API_PORT" in
+        ''|*[!0-9]*) CONFIG_API_PORT="18920" ;;
+    esac
+    CONFIG_API_LISTEN="127.0.0.1:${CONFIG_API_PORT}"
+    CONFIG_EXIT_MODE="$(normalize_exit_mode "$CONFIG_EXIT_MODE")"
+}
 
 start_service() {
+    load_veilmesh_config
+
+    if [ "$CONFIG_ENABLED" != "1" ]; then
+        logger -t veilmesh "Service disabled in UCI (veilmesh.main.enabled=${CONFIG_ENABLED}); skipping start"
+        return 0
+    fi
+
     [ -x "$PROG" ] || {
         logger -t veilmesh "Binary not found: $PROG"
         return 1
@@ -33,7 +76,7 @@ start_service() {
         }
     fi
 
-    if [ -x "$OC_HOOK" ]; then
+    if [ "$CONFIG_OPENCLASH_COMPAT" = "1" ] && [ -x "$OC_HOOK" ]; then
         "$OC_HOOK" "$CONFIG_SO_MARK" "$CONFIG_TUN_IFACE" || {
             logger -t veilmesh "OpenClash bypass hook returned non-zero (continuing)"
         }
@@ -44,11 +87,14 @@ start_service() {
         --listen-udp "$CONFIG_LISTEN_UDP" \
         --api-listen "$CONFIG_API_LISTEN" \
         --exit-mode "$CONFIG_EXIT_MODE" \
-        --so-mark "$CONFIG_SO_MARK"
+        --so-mark "$CONFIG_SO_MARK" \
+        --tun-mode auto \
+        --tun-name "$CONFIG_TUN_IFACE"
     if "$PROG" --help 2>&1 | grep -q -- '--data-dir'; then
         procd_append_param command --data-dir "$CONFIG_DATA_DIR"
     fi
     [ -d "$PANEL_DIR" ] && procd_append_param command --panel-dir "$PANEL_DIR"
+    [ -d "$CLIENT_DIR" ] && procd_append_param command --client-dir "$CLIENT_DIR"
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1
     procd_set_param stderr 1
@@ -59,6 +105,10 @@ stop_service() {
     if [ -x "$FW4_HELPER" ]; then
         "$FW4_HELPER" down || true
     fi
+}
+
+service_triggers() {
+    procd_add_reload_trigger "veilmesh"
 }
 
 reload_service() {

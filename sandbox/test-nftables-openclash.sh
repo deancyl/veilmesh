@@ -63,9 +63,10 @@ ip netns exec "$NS" ip link set vm0 up
 ip netns exec "$NS" ip link add wan0 type dummy
 ip netns exec "$NS" ip addr add 192.0.2.1/24 dev wan0
 ip netns exec "$NS" ip link set wan0 up
-ok "Isolated netns '$NS' created with dummy vm0 (100.64.0.1/24) and wan0 (192.0.2.1/24)"
+ip netns exec "$NS" sysctl -w net.ipv4.conf.all.rp_filter=0 >/dev/null
+ok "Isolated netns '$NS' created with dummy vm0 (100.64.0.1/24), wan0 (192.0.2.1/24), all.rp_filter=0"
 
-# 2. Load realistic simulated table inet openclash AND table inet fw4 (OpenClash chains)
+# 2. Load realistic simulated table inet openclash AND table inet fw4 (including v6 OpenClash chains)
 cat <<'EOF' > "$TMP_DIR/sim-openclash.nft"
 table inet openclash {
     chain prerouting {
@@ -87,49 +88,33 @@ table inet fw4 {
         type route hook output priority mangle + 1; policy accept;
         ip daddr 192.168.0.0/16 return
     }
+    chain openclash_output_v6 {
+        type route hook output priority mangle + 2; policy accept;
+        ip6 daddr ::1/128 return
+    }
+    chain openclash_mangle_output_v6 {
+        type route hook output priority mangle + 3; policy accept;
+        ip6 daddr fe80::/10 return
+    }
 }
 EOF
 
 if ip netns exec "$NS" nft -f "$TMP_DIR/sim-openclash.nft"; then
-    ok "Loaded simulated table inet openclash and table inet fw4 into real kernel nft"
+    ok "Loaded simulated table inet openclash and table inet fw4 (with v6 chains) into real kernel nft"
 else
     fail "Failed to load simulated OpenClash tables"
     exit 1
 fi
 
-# 3. Run real veilmesh-fw4.sh up (unmodified)
-UP_ERR=""
+# 3. Run UNMODIFIED veilmesh-fw4.sh up (no fib->pkttype substitution!)
 if UP_ERR="$(ip netns exec "$NS" "$FW4" up vm0 0x564d openwrt-passthrough 2>&1)"; then
-    ok "veilmesh-fw4.sh up vm0 0x564d openwrt-passthrough exited 0 (unmodified)"
+    ok "veilmesh-fw4.sh up vm0 0x564d openwrt-passthrough exited 0 (UNMODIFIED)"
 else
-    printf '[WARN] Unmodified veilmesh-fw4.sh up failed on kernel %s:\n%s\n' "$(uname -r)" "$UP_ERR"
-    # Diagnose whether failure is specifically missing CONFIG_NFT_FIB_INET / CONFIG_NFT_FIB_IPV6 in WSL2
-    ip netns exec "$NS" "$FW4" up vm0 0x564d openwrt-passthrough --dry-run | grep -v '^# \[dry-run\]' > "$TMP_DIR/vm-raw.nft"
-    RAW_CHECK="$(ip netns exec "$NS" nft -c -f "$TMP_DIR/vm-raw.nft" 2>&1 || true)"
-    printf '[DIAG] nft -c -f diagnostic:\n%s\n' "$RAW_CHECK"
-    # Diagnose against raw ruleset (note: when another inet table exists, nftables v1.1.3
-    # may print a misleading "did you mean table 'openclash'" on missing nft_fib_inet)
-    if printf '%s\n' "$RAW_CHECK" | grep -qE 'fib daddr type|No such file or directory'; then
-        if grep -q 'fib daddr type' "$TMP_DIR/vm-raw.nft"; then
-            printf '[WARN] Kernel lacks nft_fib_inet/ipv6 (WSL2 CONFIG_NFT_FIB_IPV6 is not set). Substituting meta pkttype for fib daddr type to verify remaining rules...\n'
-            sed 's/fib daddr type { local, broadcast, multicast } return/meta pkttype { host, broadcast, multicast } return/g' "$TMP_DIR/vm-raw.nft" > "$TMP_DIR/vm-compat.nft"
-            if ip netns exec "$NS" nft -f "$TMP_DIR/vm-compat.nft"; then
-                ok "All remaining veilmesh-fw4.sh rules (MSS clamp, masquerade, IPv6, bypass) loaded cleanly into real kernel nft (meta pkttype compat)"
-            else
-                fail "Even with meta pkttype instead of fib daddr type, veilmesh-fw4.sh ruleset failed in real kernel nft"
-                exit 1
-            fi
-        else
-            fail "veilmesh-fw4.sh up failed for an unexpected reason"
-            exit 1
-        fi
-    else
-        fail "veilmesh-fw4.sh up failed for an unexpected reason"
-        exit 1
-    fi
+    fail "Unmodified veilmesh-fw4.sh up failed on kernel $(uname -r): $UP_ERR"
+    exit 1
 fi
 
-# 4. Run real openclash-bypass-hook.sh (twice to verify idempotency)
+# 4. Run UNMODIFIED openclash-bypass-hook.sh (twice to verify idempotency)
 if ip netns exec "$NS" "$HOOK" 0x564d vm0; then
     ok "openclash-bypass-hook.sh 0x564d vm0 exited 0 (first run)"
 else
@@ -142,46 +127,89 @@ else
     fail "openclash-bypass-hook.sh second run failed"
 fi
 
-# 5. Verify meta mark 0x564d return appears in OpenClash chains (and only once per chain)
-OC_PRE_OUT="$(ip netns exec "$NS" nft list chain inet openclash prerouting)"
-OC_PRE_COUNT="$(printf '%s\n' "$OC_PRE_OUT" | grep -ciE 'meta mark 0x0*564d return' || true)"
-if [ "$OC_PRE_COUNT" -eq 1 ]; then
-    ok "inet openclash prerouting has exactly 1 'meta mark 0x564d return' rule"
+# 4b. Verify net.ipv4.conf.all.rp_filter stayed 0 (N3) while vm0.rp_filter became 2
+ALL_RP="$(ip netns exec "$NS" cat /proc/sys/net/ipv4/conf/all/rp_filter)"
+VM0_RP="$(ip netns exec "$NS" cat /proc/sys/net/ipv4/conf/vm0/rp_filter)"
+if [ "$ALL_RP" = "0" ]; then
+    ok "net.ipv4.conf.all.rp_filter remained 0 (N3 fixed)"
 else
-    fail "Expected 1 bypass rule in inet openclash prerouting, found $OC_PRE_COUNT"
-    printf '%s\n' "$OC_PRE_OUT" >&2
+    fail "Expected all.rp_filter=0, got $ALL_RP (N3 regression!)"
+fi
+if [ "$VM0_RP" = "2" ]; then
+    ok "net.ipv4.conf.vm0.rp_filter set to 2"
+else
+    fail "Expected vm0.rp_filter=2, got $VM0_RP"
 fi
 
-OC_OUT_OUT="$(ip netns exec "$NS" nft list chain inet openclash output)"
-OC_OUT_COUNT="$(printf '%s\n' "$OC_OUT_OUT" | grep -ciE 'meta mark 0x0*564d return' || true)"
-if [ "$OC_OUT_COUNT" -eq 1 ]; then
-    ok "inet openclash output has exactly 1 'meta mark 0x564d return' rule"
-else
-    fail "Expected 1 bypass rule in inet openclash output, found $OC_OUT_COUNT"
-    printf '%s\n' "$OC_OUT_OUT" >&2
-fi
+# 5. Verify meta mark 0x564d return appears in OpenClash v4 & v6 chains (exact count = 1)
+for spec in \
+    "inet:openclash:prerouting" \
+    "inet:openclash:output" \
+    "inet:fw4:openclash" \
+    "inet:fw4:openclash_output" \
+    "inet:fw4:openclash_output_v6" \
+    "inet:fw4:openclash_mangle_output_v6"; do
+    fam="$(printf '%s' "$spec" | cut -d: -f1)"
+    tbl="$(printf '%s' "$spec" | cut -d: -f2)"
+    chn="$(printf '%s' "$spec" | cut -d: -f3)"
+    out="$(ip netns exec "$NS" nft list chain "$fam" "$tbl" "$chn")"
+    cnt="$(printf '%s\n' "$out" | grep -ciE 'meta mark 0x0*564d return' || true)"
+    if [ "$cnt" -eq 1 ]; then
+        ok "$fam $tbl $chn has exactly 1 'meta mark 0x564d return' rule"
+    else
+        fail "Expected 1 bypass rule in $fam $tbl $chn, found $cnt"
+        printf '%s\n' "$out" >&2
+    fi
+done
 
-FW4_OC_OUT="$(ip netns exec "$NS" nft list chain inet fw4 openclash)"
-FW4_OC_COUNT="$(printf '%s\n' "$FW4_OC_OUT" | grep -ciE 'meta mark 0x0*564d return' || true)"
-if [ "$FW4_OC_COUNT" -eq 1 ]; then
-    ok "inet fw4 openclash has exactly 1 'meta mark 0x564d return' rule"
-else
-    fail "Expected 1 bypass rule in inet fw4 openclash, found $FW4_OC_COUNT"
-    printf '%s\n' "$FW4_OC_OUT" >&2
-fi
-
-# 6. Verify table inet veilmesh contains masquerade & maxseg size set rt mtu
+# 6. Verify table inet veilmesh contains iifname "vm0" scoped masquerade & maxseg size set rt mtu
 VM_TABLE="$(ip netns exec "$NS" nft list table inet veilmesh)"
-if printf '%s\n' "$VM_TABLE" | grep -q 'masquerade'; then
-    ok "table inet veilmesh contains masquerade rule"
+if printf '%s\n' "$VM_TABLE" | grep -q 'iifname "vm0".*masquerade'; then
+    ok "table inet veilmesh scopes masquerade to iifname \"vm0\" (N2 Tailscale safe)"
 else
-    fail "table inet veilmesh missing masquerade rule"
+    fail "table inet veilmesh masquerade missing iifname \"vm0\" guard!"
+    printf '%s\n' "$VM_TABLE" >&2
 fi
 
 if printf '%s\n' "$VM_TABLE" | grep -q 'maxseg size set rt mtu'; then
     ok "table inet veilmesh contains TCP MSS clamp (maxseg size set rt mtu)"
 else
     fail "table inet veilmesh missing maxseg size set rt mtu rule"
+fi
+
+# 6b. Test install_custom_hook_block / remove_custom_hook_block preserving Tailscale + exit 0
+MOCK_HOOK="$TMP_DIR/openclash_custom_firewall_rules.sh"
+cat <<'EOF' > "$MOCK_HOOK"
+#!/bin/sh
+# Existing Tailscale custom rule (MUST be preserved)
+iptables -I FORWARD -i tailscale0 -j ACCEPT
+nft insert rule inet fw4 openclash ip saddr 100.84.6.74/32 return comment "tailscale"
+exit 0
+EOF
+chmod 0755 "$MOCK_HOOK"
+
+"$HOOK" --install-hook "$MOCK_HOOK" 0x564d vm0
+"$HOOK" --install-hook "$MOCK_HOOK" 0x564d vm0
+BEGIN_CNT="$(grep -c '^# BEGIN VEILMESH BYPASS$' "$MOCK_HOOK" || true)"
+TAILSCALE_OK="$(grep -c '100.84.6.74/32' "$MOCK_HOOK" || true)"
+BEGIN_LINE="$(grep -n '^# BEGIN VEILMESH BYPASS$' "$MOCK_HOOK" | cut -d: -f1)"
+EXIT_LINE="$(grep -n '^exit 0$' "$MOCK_HOOK" | tail -n 1 | cut -d: -f1)"
+if [ "$BEGIN_CNT" -eq 1 ] && [ "$TAILSCALE_OK" -eq 1 ] && [ "$BEGIN_LINE" -lt "$EXIT_LINE" ]; then
+    ok "install_custom_hook_block is idempotent, preserves Tailscale rules, and inserts before exit 0"
+else
+    fail "install_custom_hook_block assertion failed (begin_cnt=$BEGIN_CNT tailscale=$TAILSCALE_OK begin=$BEGIN_LINE exit=$EXIT_LINE)"
+    cat "$MOCK_HOOK" >&2
+fi
+
+"$HOOK" --remove-hook "$MOCK_HOOK"
+AFTER_VM="$(grep -c 'VEILMESH BYPASS' "$MOCK_HOOK" || true)"
+AFTER_TS="$(grep -c '100.84.6.74/32' "$MOCK_HOOK" || true)"
+AFTER_EXIT="$(grep -c '^exit 0$' "$MOCK_HOOK" || true)"
+if [ "$AFTER_VM" -eq 0 ] && [ "$AFTER_TS" -eq 1 ] && [ "$AFTER_EXIT" -eq 1 ]; then
+    ok "remove_custom_hook_block removes VeilMesh block while preserving Tailscale and exit 0"
+else
+    fail "remove_custom_hook_block assertion failed (vm=$AFTER_VM ts=$AFTER_TS exit=$AFTER_EXIT)"
+    cat "$MOCK_HOOK" >&2
 fi
 
 # 7. Run veilmesh-fw4.sh doctor inside netns

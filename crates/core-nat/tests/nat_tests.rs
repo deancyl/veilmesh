@@ -319,9 +319,11 @@ async fn sym_predict_spray_hits_listener() {
     let target_port = target_addr.port();
     let token = [0x5Au8; 16];
 
-    // Pick a last_port such that predict_next_ports with stride=2 includes target_port.
-    let last_port = target_port.saturating_sub(10);
-    let predicted = predict_next_ports(last_port, 2, 16);
+    // Use a wide stride so predicted ports do not collide with adjacent ephemeral ports
+    // allocated by parallel tests on loopback.
+    let stride = 100;
+    let last_port = target_port.saturating_sub(stride as u16 * 2);
+    let predicted = predict_next_ports(last_port, stride, 4);
     assert!(predicted.contains(&target_port));
 
     let responder = tokio::spawn(async move {

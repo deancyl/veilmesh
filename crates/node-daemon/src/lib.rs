@@ -14,7 +14,7 @@ pub use openwrt_fw4::{
 };
 pub use runtime::{
     extract_destination_ip, DaemonRuntime, RuntimeMetrics, RuntimeMetricsSnapshot,
-    DEFAULT_RELAY_TTL,
+    SharedDataPlane, DEFAULT_RELAY_TTL,
 };
 pub use state::{
     ApplyPolicyError, ClientJoinError, ClientJoinResponse, DaemonState, HealthResponse,
