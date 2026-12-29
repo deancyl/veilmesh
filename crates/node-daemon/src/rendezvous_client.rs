@@ -1,5 +1,5 @@
 //! Authenticated StealthTLS rendezvous client with shared-socket STUN probing,
-//! zero-knowledge E2EE endpoint discovery, and `VMP1` UDP hole-punching.
+//! zero-knowledge E2EE endpoint discovery, and obfuscated UDP hole-punching (`obf-punch`).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -40,6 +40,12 @@ const EP_FALLBACK_DOMAIN: &[u8] = b"veilmesh-ep-fallback-v1";
 
 /// Minimum fitness score advantage required to migrate an active session to a new endpoint.
 pub const PATH_HYSTERESIS_MARGIN: i64 = 150;
+
+/// Extra hysteresis margin preventing active `LanPhysical` paths from flapping down to public/CGNAT.
+pub const LAN_DEMOTION_HYSTERESIS_MARGIN: i64 = 250;
+
+/// Grace window protecting a freshly adopted incumbent from premature eviction while Noise_IK completes.
+pub const INCUMBENT_HANDSHAKE_GRACE: Duration = Duration::from_secs(8);
 
 /// Minimum interval before re-exploring paths for a peer that already has a healthy active session.
 pub const HEALTHY_REEXPLORE_INTERVAL: Duration = Duration::from_secs(60);
@@ -152,7 +158,7 @@ impl PathFitness {
     }
 }
 
-/// Outcome of evaluating a confirmed `VMP1` probe endpoint against the incumbent.
+/// Outcome of evaluating a confirmed `obf-punch` probe endpoint against the incumbent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndpointDecision {
     Adopted(PathFitness),
@@ -173,6 +179,7 @@ pub struct EndpointSelector {
     last_explored_at: HashMap<NodeId, Instant>,
     last_birthday_at: HashMap<NodeId, Instant>,
     active_endpoint_score: HashMap<NodeId, PathFitness>,
+    incumbent_adopted_at: HashMap<NodeId, Instant>,
     probe_sent_at: HashMap<([u8; 16], SocketAddr), Instant>,
     failed_attempts: HashMap<NodeId, u32>,
 }
@@ -223,18 +230,26 @@ impl EndpointSelector {
     }
 
     /// Record that we just explored `peer_id`. If the peer currently has no active session,
-    /// clears any stale incumbent and increments the consecutive failed-attempt counter.
+    /// preserves a freshly adopted incumbent during `INCUMBENT_HANDSHAKE_GRACE` before clearing it,
+    /// and increments the consecutive failed-attempt counter.
     pub fn mark_explored(&mut self, peer_id: NodeId, has_active_session: bool, now: Instant) {
         self.last_explored_at.insert(peer_id, now);
         if !has_active_session {
-            self.active_endpoint_score.remove(&peer_id);
+            let in_grace = self
+                .incumbent_adopted_at
+                .get(&peer_id)
+                .is_some_and(|adopted| now.saturating_duration_since(*adopted) < INCUMBENT_HANDSHAKE_GRACE);
+            if !in_grace {
+                self.active_endpoint_score.remove(&peer_id);
+                self.incumbent_adopted_at.remove(&peer_id);
+            }
             *self.failed_attempts.entry(peer_id).or_insert(0) += 1;
         } else {
             self.failed_attempts.remove(&peer_id);
         }
     }
 
-    /// Record outbound `VMP1 SYN` send timestamp so `VMP1 ACK` measures real RTT.
+    /// Record outbound `obf-punch SYN` send timestamp so `obf-punch ACK` measures real RTT.
     pub fn record_probe_sent(&mut self, token: [u8; 16], addr: SocketAddr, now: Instant) {
         if self.probe_sent_at.len() > 256 {
             self.probe_sent_at
@@ -268,10 +283,12 @@ impl EndpointSelector {
         has_active_session: bool,
         candidate: PathFitness,
     ) -> EndpointDecision {
+        let now = Instant::now();
         self.failed_attempts.remove(&peer_id);
         match self.active_endpoint_score.get(&peer_id).copied() {
             None => {
                 self.active_endpoint_score.insert(peer_id, candidate);
+                self.incumbent_adopted_at.insert(peer_id, now);
                 EndpointDecision::Adopted(candidate)
             }
             Some(incumbent) if incumbent.endpoint == candidate.endpoint => {
@@ -279,13 +296,22 @@ impl EndpointSelector {
                 EndpointDecision::RefreshedSameEndpoint(candidate)
             }
             Some(incumbent) => {
-                let required_margin = if has_active_session {
+                let demoting_lan = incumbent.tier == EndpointTier::LanPhysical
+                    && candidate.tier != EndpointTier::LanPhysical;
+                let required_margin = if demoting_lan {
+                    if has_active_session {
+                        LAN_DEMOTION_HYSTERESIS_MARGIN
+                    } else {
+                        PATH_HYSTERESIS_MARGIN
+                    }
+                } else if has_active_session {
                     PATH_HYSTERESIS_MARGIN
                 } else {
                     1
                 };
                 if candidate.score >= incumbent.score.saturating_add(required_margin) {
                     self.active_endpoint_score.insert(peer_id, candidate);
+                    self.incumbent_adopted_at.insert(peer_id, now);
                     EndpointDecision::Migrated {
                         from: incumbent,
                         to: candidate,
@@ -1064,7 +1090,7 @@ async fn handle_discovered_peers(
         if !selector.should_explore_peer(&peer_id, has_active_session, now) {
             trace!(
                 peer = %peer_id,
-                "Peer already has healthy active session; skipping VMP1 re-punch within 60s window"
+                "Peer already has healthy active session; skipping obf-punch re-probe within 60s window"
             );
             continue;
         }
@@ -1234,7 +1260,7 @@ async fn confirm_peer_endpoint(
                 incumbent_score = incumbent.score,
                 challenger = %challenger.endpoint,
                 challenger_score = challenger.score,
-                "Hysteresis kept incumbent peer endpoint; ignoring inferior/noisy VMP1 candidate"
+                "Hysteresis kept incumbent peer endpoint; ignoring inferior/noisy obf-punch candidate"
             );
             return;
         }
@@ -1317,13 +1343,13 @@ async fn confirm_peer_endpoint(
                 score = fitness.score,
                 rtt_ms = fitness.rtt_ms,
                 migrated = matches!(decision, EndpointDecision::Migrated { .. }),
-                "Heuristic VMP1 path selected"
+                "Heuristic obf-punch path selected"
             );
         }
     }
 }
 
-/// Spawn the background rendezvous discovery, STUN probing, and `VMP1` punch loop.
+/// Spawn the background rendezvous discovery, STUN probing, and `obf-punch` loop.
 pub fn spawn_rendezvous_loop(
     cfg: RendezvousClientConfig,
     node_keys: NodeKeyPair,
@@ -1747,5 +1773,45 @@ mod tests {
         assert_eq!(cone_out, vec![c1]);
         let full_out = expand_symmetric_candidates(&[c1], NatType::FullCone, 12);
         assert_eq!(full_out, vec![c1]);
+    }
+
+    #[test]
+    fn lan_physical_incumbent_resists_public_demotion_under_hysteresis() {
+        let mut selector = EndpointSelector::new();
+        let peer = NodeId::from_bytes([0x11; 32]);
+        let lan = PathFitness::evaluate("10.50.121.1:45821".parse().unwrap(), 157, 0);
+        let pub_v4 = PathFitness::evaluate("58.247.145.45:45821".parse().unwrap(), 243, 0);
+        let cgnat = PathFitness::evaluate("100.84.6.74:45821".parse().unwrap(), 224, 0);
+
+        assert!(matches!(
+            selector.evaluate_candidate(peer, false, lan),
+            EndpointDecision::Adopted(_)
+        ));
+        assert!(matches!(
+            selector.evaluate_candidate(peer, false, cgnat),
+            EndpointDecision::RejectedByHysteresis { .. }
+        ));
+        assert!(matches!(
+            selector.evaluate_candidate(peer, true, pub_v4),
+            EndpointDecision::RejectedByHysteresis { .. }
+        ));
+        assert_eq!(selector.incumbent(&peer).unwrap().endpoint, lan.endpoint);
+    }
+
+    #[test]
+    fn mark_explored_preserves_fresh_incumbent_during_handshake_grace_then_releases() {
+        let mut selector = EndpointSelector::new();
+        let peer = NodeId::from_bytes([0x22; 32]);
+        let lan = PathFitness::evaluate("192.168.2.1:45821".parse().unwrap(), 40, 0);
+        selector.evaluate_candidate(peer, false, lan);
+
+        // Within the 8s handshake grace window, mark_explored must NOT evict the incumbent.
+        let adopted_at = *selector.incumbent_adopted_at.get(&peer).unwrap();
+        selector.mark_explored(peer, false, adopted_at + Duration::from_secs(3));
+        assert_eq!(selector.incumbent(&peer).unwrap().endpoint, lan.endpoint);
+
+        // After the 8s grace window elapses with no active session, allow eviction so public fallback works.
+        selector.mark_explored(peer, false, adopted_at + INCUMBENT_HANDSHAKE_GRACE + Duration::from_secs(1));
+        assert!(selector.incumbent(&peer).is_none());
     }
 }

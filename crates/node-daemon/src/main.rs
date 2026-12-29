@@ -226,7 +226,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             rendezvous = %rdv_cfg.rendezvous_addr,
             sni = %rdv_cfg.sni,
             reflector_ports = ?rdv_cfg.reflector_ports,
-            "Starting rendezvous auto-discovery & VMP1 punch loop"
+            "Starting rendezvous auto-discovery & obf-punch loop"
         );
         Some(spawn_rendezvous_loop(
             rdv_cfg,

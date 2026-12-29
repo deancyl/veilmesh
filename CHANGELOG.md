@@ -4,6 +4,26 @@
 
 ---
 
+## v0.1.7（2026-12-29）—— 局域网选路防抖滞回加固 & 清理残留 `VMP1` 日志文案
+
+> **一句话总结**：在 `v0.1.6` 三端（Windows ↔ 境外 VPS ↔ 物理 OpenWrt）9 秒实网自动打通的基础上，顺手修掉了实测抓到的 2 个体验小细节：防止局域网路径在握手还没完成时被公网/CGNAT 候选抢走，并把日志里遗留的旧字样 `VMP1` 统一改成更贴合实际的 `obf-punch`。
+
+### 一、大白话解读：修了什么？
+
+1. **防止局域网好路被公网慢路“挤掉”**
+   - **白话**：之前连路由器时，明明已经先找到了局域网路径（`157ms`），但还没等加密握手完成，下一轮探测就急着把这条路清掉了，导致后面回包的公网/CGNAT 慢路（`387–430ms`）反客为主。现在给刚选中的路径加了 **8 秒握手宽限期**，而且如果当前已经是物理局域网，想降级切换到公网/CGNAT 必须明显更好（高出 250 分，未建链期 150 分），不再轻易回迁慢路。
+   - **技术细节**：`crates/node-daemon/src/rendezvous_client.rs` 新增 `LAN_DEMOTION_HYSTERESIS_MARGIN = 250`、`INCUMBENT_HANDSHAKE_GRACE = 8s` 与 `EndpointSelector::incumbent_adopted_at`，更新 `mark_explored` / `evaluate_candidate` 并补 2 条针对性单测。
+2. **清理日志里残留的 `VMP1` 旧文案**
+   - **白话**：线上的打洞包早在 `v0.1.5` 就已经没有任何明文 `VMP1` 了，但程序日志里还留着 `Heuristic VMP1 path selected` 这种老说法，容易让人误会。这次统一改成了 `obf-punch`，所见即所行。
+   - **技术细节**：更新 `crates/node-daemon/src/{main.rs, rendezvous_client.rs}` 中的 4 条运行日志与相关注释。
+
+### 二、实测验证汇总
+
+- **Targeted Regression (`cargo test -p node-daemon`)**：全部通过（含新增 2 条滞回与握手宽限期单测），0 Rust warnings。
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：暂存仓 **`PRIVACY_HITS=0`**。
+
+---
+
 ## v0.1.6（2026-12-29）—— ObfUDP v3 包头加密隐身、真 ML-KEM-768 后量子握手、全双工流式分流与 Birthday Paradox 穿透
 
 > **一句话总结**：这一版把 `docs/WEAKNESS_AND_EVOLUTION_BLUEPRINT.md` 里最硬核的 **P0-1 / P0-2 / P0-3 与 P1 主干能力**全部落地并完成 WSL2 4 套内核/抓包沙箱闭环验证：线上传输包头彻底加密隐身（零额外字节开销）、防重放窗口扩至 `2048-bit`、`ObfGenome` 真正接进线上打洞与握手演化、伪 ML-KEM-768 升级为**真 FIPS 203 `ML-KEM-768 + X25519` 混合后量子握手**、`builtin_split` 升级为真全双工多路流式隧道，同时补齐 **Birthday Paradox 多 Socket 对称 NAT 碰撞**、**CIDR 冲突重映射**与 **MagicDNS (`*.vm.local`)**。
