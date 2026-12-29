@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use core_identity::{ExitMode, NodeId};
+use core_mesh::NodeClass;
+use core_nat::lan_discovery::DEFAULT_LAN_DISCOVERY_PORT;
 use core_obfudp::UdpHopConfig;
 
 pub const DEFAULT_API_LISTEN: &str = "127.0.0.1:18920";
@@ -120,6 +122,36 @@ impl From<CliExitMode> for ExitMode {
         match value {
             CliExitMode::OpenwrtPassthrough => ExitMode::OpenwrtPassthrough,
             CliExitMode::BuiltinSplit => ExitMode::BuiltinSplit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliNodeClass {
+    /// Regular domestic client peer.
+    DomesticPeer,
+    /// Always-on domestic relay node.
+    DomesticRelay,
+    /// Overseas rendezvous node (never carries domestic relay traffic).
+    OverseasRendezvous,
+}
+
+impl CliNodeClass {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CliNodeClass::DomesticPeer => "domestic-peer",
+            CliNodeClass::DomesticRelay => "domestic-relay",
+            CliNodeClass::OverseasRendezvous => "overseas-rendezvous",
+        }
+    }
+}
+
+impl From<CliNodeClass> for NodeClass {
+    fn from(value: CliNodeClass) -> Self {
+        match value {
+            CliNodeClass::DomesticPeer => NodeClass::DomesticPeer,
+            CliNodeClass::DomesticRelay => NodeClass::DomesticRelay,
+            CliNodeClass::OverseasRendezvous => NodeClass::OverseasRendezvous,
         }
     }
 }
@@ -248,6 +280,22 @@ pub struct DaemonConfig {
     /// Maximum RTT EWMA (ms) allowed for promoting a healthy DomesticPeer as a dynamic relay.
     #[arg(long, default_value_t = DEFAULT_PEER_RELAY_MAX_RTT_MS)]
     pub peer_relay_max_rtt_ms: u32,
+
+    /// Node routing class controlling relay eligibility and topology gossip.
+    #[arg(long, value_enum, default_value_t = CliNodeClass::DomesticPeer)]
+    pub node_class: CliNodeClass,
+
+    /// UDP port used for encrypted LAN peer discovery broadcasts.
+    #[arg(long, default_value_t = DEFAULT_LAN_DISCOVERY_PORT)]
+    pub lan_discovery_port: u16,
+
+    /// Disable encrypted LAN peer discovery broadcasts and listener.
+    #[arg(long, default_value_t = false)]
+    pub disable_lan_discovery: bool,
+
+    /// Disable automatic NAT-PMP / UPnP IGD port mapping discovery.
+    #[arg(long, default_value_t = false)]
+    pub disable_portmap: bool,
 }
 
 impl DaemonConfig {
@@ -299,6 +347,10 @@ impl Default for DaemonConfig {
             udp_hop_interval: DEFAULT_UDP_HOP_INTERVAL_SECS,
             disable_peer_relay: false,
             peer_relay_max_rtt_ms: DEFAULT_PEER_RELAY_MAX_RTT_MS,
+            node_class: CliNodeClass::DomesticPeer,
+            lan_discovery_port: DEFAULT_LAN_DISCOVERY_PORT,
+            disable_lan_discovery: false,
+            disable_portmap: false,
         }
     }
 }

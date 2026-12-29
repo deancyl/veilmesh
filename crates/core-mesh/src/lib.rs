@@ -4,7 +4,10 @@ pub mod router;
 
 pub use exit::{ExitResolver, ResolvedExit, SubnetPrefix, SubnetRemapRule, SubnetRoute};
 pub use gossip::{DeltaPolicyUpdate, PolicyGossipEnvelope, PolicySyncState};
-pub use router::{LinkEdge, LinkMetrics, LinkStats, MeshRouter, NodeClass, RouteNextHop};
+pub use router::{
+    LinkEdge, LinkMetrics, LinkStats, MeshRouter, NeighborLink, NodeClass, RouteNextHop,
+    TopologyLsa,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum MeshError {

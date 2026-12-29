@@ -4,6 +4,49 @@
 
 ---
 
+## v0.1.9（2026-12-29）—— 去中心化 P2P 全角度闭环（离线局域网自发现、UPnP/NAT-PMP、真实多跳国内中继、快连后升与漫游根治）
+
+> **一句话总结**：把「去中心化、境外节点仅协助打洞」从进程内单测彻底推进到 **WSL2 6 场景真实多进程内核沙箱 6/6 全绿**——断掉境外服务器同局域网也能 1 秒自发现直连、双硬随机对称 NAT 经 `VMTOP1` Gossip 自动借道国内普通节点（**境外 VPS 数据面增量 `0B`**）、离线 VPS 下直连恢复自动无感升回直连，并抓出且根治了 **4 个 Linux `nf_conntrack` / 切网漫游真 Bug**。
+
+### 一、大白话解读：这版升级了什么？背后的技术怎么做？
+
+1. **Syncthing 式离线局域网加密自发现**
+   - **白话**：以前只要境外打洞服务器断了，哪怕两台设备就插在同一个路由器上也互不相认。现在用网络密钥加密的 UDP 广播/定向子网广播做零服务器局域网自发现，抓包看不到明文特征或设备编号，**断网/无 VPS 时 1 秒内就能自动直连**。
+   - **技术细节**：新增 `crates/core-nat/src/lan_discovery.rs`（`LanBeacon`、`encode_lan_beacon`/`decode_lan_beacon`、`compute_broadcast_targets`，`net_tag (8B) || nonce (12B) || ChaCha20-Poly1305`，`±60s` 防重放）；`node-daemon` 新增 `--lan-discovery-port`（默认 `21027`）与 `--disable-lan-discovery`，独立于 Rendezvous 启动。
+2. **纯 Rust 主动 NAT 端口映射（NAT-PMP + UPnP-IGD）**
+   - **白话**：如果家里路由器支持 UPnP 或 NAT-PMP，启动时会主动请路由器开一个公网 UDP 映射端口，把难连的 NAT 直接变成直连可达节点；路由器不支持时 `2.5s` 内静默跳过，绝不卡启动。
+   - **技术细节**：新增 `crates/core-nat/src/portmap.rs`（零新增外部 crate，先试 RFC 6886 NAT-PMP `<=1.0s`，回退 UPnP-IGD SSDP/SOAP `<=1.5s`），`node-daemon` 新增 `--disable-portmap` 并把映射结果注入候选地址与 `GET /api/status` 的 `port_mapping`。
+3. **真实多跳拓扑 Gossip `VMTOP1` + 常驻打洞协调器 + 15s 死边清理**
+   - **白话**：之前「国内动态 Peer Relay」只过了手工注入拓扑的单测；这版补上了真正的邻接可达性 Gossip（`VMTOP1`）、真实双向 Ping/Pong 延迟测算和常驻打洞协调器，让双硬 NAT 设备在真实多机环境里**零人工配置自动发现健康国内中继**，并在对端失联 `15s` 后干净剔除死边。
+   - **技术细节**：`core-mesh` 新增 `LinkStats::has_rtt_sample()`、`relay_opt_out` 与 `TopologyLsa`/`NeighborLink`；`node-daemon` 将 `spawn_punch_coordinator_loop` 从 `rendezvous_client` 解耦常驻，启动及 `/api/join` 时同步写入 `punch_network_key`；新增 9B Ping/Pong `Keepalive`、`VMTOP1` 泛洪/去重/45s 过期、`evict_dead_links` 原子清理 `router` + `SessionTable` + `peer_endpoints` + `known_peers`。
+4. **离线 VPS 下「快连后升」与带内协同打洞 `VMPCH1`**
+   - **白话**：直连被挡住时先经国内中继秒通不断网；后台隔一会儿通过国内中继发 `VMPCH1` 协同探测，**哪怕境外打洞服务器已经离线，只要直连条件恢复就能无感热切回直连**。
+   - **技术细节**：`crates/node-daemon/src/runtime.rs` 新增 `InbandPunchCoord`（前缀 `VMPCH1`）与退避升级循环（`VEILMESH_UPGRADE_BASE_SECS`），通过常驻打洞协调器与共享 `udp_sock` 收发解复用，严禁抢包。
+5. **境外节点零中转双端硬锁**
+   - **白话**：从信令服和守护进程两端把红线锁死：任何被标记为 `overseas-rendezvous` 的境外节点一律拒绝转发 `RelayForward` 与 `VMPCH1` 数据帧，并记录拒绝计数。
+   - **技术细节**：`rendezvous-server` 新增 `mesh_relay_rejected` 计数与 `warn!` 审计日志；`node-daemon` 新增 `--node-class domestic-peer|domestic-relay|overseas-rendezvous` 并在转发入口硬拦截计入 `relay_refused`。
+6. **真沙箱抓出并根治的 4 个 Linux `nf_conntrack`/漫游真 Bug**
+   - **技术细节**：
+     - `stun_refresh_tick`/`net_check_tick` 改用 `IP_TTL=2` opener 通知公网对端（避免普通 TTL 帧污染新 NAT 映射）；
+     - `EndpointSelector::clear_incumbent()` + `pkt.roamed` 无条件刷新 `peer_endpoints`（根治 LAN→4G / 换 IP 回程黑洞）；
+     - `evict_dead_links` 在信令在线时剔除死对端 `known_peers`，停止刷新已中毒的 `UNREPLIED` conntrack；
+     - `PunchSync` 引入退避与双端 `local_node_id < peer_id` 选主，并将 `LOW_TTL_OPENER_DELAY` 由 `120ms` 调至 `450ms`（覆盖真实 `156ms` 跨网信令 RTT）。
+
+### 二、实测验证汇总
+
+- **WSL2 6 场景真实多进程内核沙箱（`sandbox/test-decentralized-p2p-matrix.sh`）**：**PASS=6 FAIL=0**
+  - Case 1 离线纯 LAN 自发现：`10/10` ICMP `0%` 丢包（`avg=0.637ms`）
+  - Case 2 双 Cone NAT + `kill -9` 境外 VPS 断联存活：`20/20` ICMP `0%` 丢包（`avg=0.620ms`）
+  - Case 3 步进对称 NAT（C `+2` 转发器）+ Cone NAT：`10/10` ICMP `0%` 丢包（`avg=0.777ms`）
+  - Case 4 双硬随机对称 NAT（`masquerade fully-random`）+ 国内普通节点 `vm_r`（`VMTOP1` 动态晋升）+ 境外 VPS：`10/10` ICMP（`avg=0.891ms`），**256 KiB TCP `FNV=258c9dc5` 一致**，`vm_r relayed_packets=331`，**境外 VPS 数据面增量 `0B`**
+  - Case 5 离线 VPS 快连后升：`via_relay=true` `8/8` 通 → `VMPCH1` 升回 `via_relay=false` `8/8` 通
+  - Case 6 内核原生 WAN IP 切换漫游（`198.51.100.2 → 198.51.100.3`）：零重启恢复，`10/10` ICMP `0%` 丢包（`avg=0.551ms`）
+- **WSL2 DPI 抓包审计（`sandbox/test-dpi-stealth-audit.sh`）**：**PASS=14 FAIL=0**（`TCP_HITS=0`，`UDP_HITS=0`，香农熵 `7.9797`）。
+- **Windows 全量单测 (`cargo test --workspace`)**：**0 failed, 0 Rust warnings**。
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：干净暂存仓 **`PRIVACY_HITS=0`**。
+
+---
+
 ## v0.1.8（2026-12-29）—— 原生 Python/Qt 桌面端、P2 动作树/udphop/扫码控制台与 P1-4/P1-5 闭环
 
 > **一句话总结**：Windows 日常使用彻底告别浏览器，迎来零黑框 **Python 3.11 + PySide6 原生桌面客户端**（带系统托盘、单实例唤醒、红色「彻底退出」强杀后台与桌面快捷方式）；同步落地 **P2-1 受限动作树 Pareto 基因引擎**、**P2-2 `udphop` 端口跳跃**、**P2-4 零依赖二维码 SVG 与 `VM1-` 短码统一 Web 控制台**、**P1-4 `core-ffi` 自动发现/打洞统一**以及 **P1-5 国内动态 Peer Relay（绝不走境外节点）**。

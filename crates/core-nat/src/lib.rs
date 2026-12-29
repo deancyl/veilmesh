@@ -1,5 +1,7 @@
 pub mod executor;
 pub mod ipv6;
+pub mod lan_discovery;
+pub mod portmap;
 pub mod punch;
 pub mod reflector;
 pub mod stun;
@@ -15,6 +17,18 @@ pub use executor::{
 pub use ipv6::{
     classify_candidates, classify_ip, has_global_ipv6, is_global_ipv6, prefer_ipv6_direct,
     CandidateKind, EndpointCandidate,
+};
+pub use lan_discovery::{
+    compute_broadcast_targets, decode_lan_beacon, derive_lan_tag, encode_lan_beacon, LanBeacon,
+    DEFAULT_LAN_DISCOVERY_PORT, MAX_LAN_BEACON_SKEW_SECS,
+};
+pub use portmap::{
+    build_soap_add_port_mapping, build_soap_get_external_ip, build_ssdp_msearch,
+    decode_nat_pmp_external_ip_response, decode_nat_pmp_udp_map_response,
+    encode_nat_pmp_external_ip_request, encode_nat_pmp_udp_map_request, extract_upnp_control_url,
+    parse_soap_add_port_mapping_ok, parse_soap_external_ip_response, parse_ssdp_location,
+    try_discover_and_map, try_nat_pmp_map, try_upnp_map, PortMapping, NAT_PMP_PORT,
+    NAT_PMP_TIMEOUT_MS, UPNP_TIMEOUT_MS,
 };
 pub use punch::{
     plan_strategies, PunchCapabilities, PunchOutcome, PunchState, PunchStateMachine, PunchStrategy,

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,7 @@ struct PolicyRecord {
 #[derive(Clone, Default)]
 pub struct RendezvousState {
     inner: Arc<RwLock<InnerState>>,
+    mesh_relay_rejected: Arc<AtomicU64>,
 }
 
 #[derive(Default)]
@@ -149,6 +151,14 @@ impl RendezvousState {
             },
         );
         Ok(())
+    }
+
+    pub fn record_mesh_relay_rejected(&self) -> u64 {
+        self.mesh_relay_rejected.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn mesh_relay_rejected_count(&self) -> u64 {
+        self.mesh_relay_rejected.load(Ordering::Relaxed)
     }
 
     pub async fn get_policy_snapshot(&self, network_id: &str) -> Option<(u64, String)> {

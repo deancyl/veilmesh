@@ -10,6 +10,7 @@ use core_identity::{
     SubnetRouteRule, VirtualAddrs,
 };
 use core_mesh::{ExitResolver, NodeClass, PolicySyncState, SubnetPrefix};
+use core_nat::portmap::PortMapping;
 use core_netstack::{FakeIpPool, RouteAction, SplitRuleSet, DEFAULT_FAKEIP_CAPACITY};
 use core_obfudp::ObfConfig;
 use serde::de::DeserializeOwned;
@@ -242,6 +243,10 @@ pub struct StatusResponse {
     pub rx_packets: u64,
     pub relayed_packets: u64,
     pub roamed_events: u64,
+    pub relay_refused: u64,
+    pub lan_discovered_peers: u64,
+    pub node_class: NodeClass,
+    pub port_mapping: Option<PortMapping>,
     pub active_sessions: usize,
     pub rtt_ewma_ms: u32,
     pub rendezvous_connected: bool,
@@ -262,6 +267,15 @@ pub struct StatusResponse {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PeerRouteStatus {
+    pub node_id: String,
+    pub next_hop: String,
+    pub hops: usize,
+    pub via_relay: bool,
+    pub rtt_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct RoutesResponse {
     pub epoch: u64,
     pub default_exit_node: Option<String>,
@@ -270,6 +284,7 @@ pub struct RoutesResponse {
     pub dns_policy: DnsPolicy,
     pub subnet_routes: Vec<SubnetRouteRule>,
     pub split_rules: Vec<SplitRouteRule>,
+    pub peer_routes: Vec<PeerRouteStatus>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -535,6 +550,9 @@ fn apply_invite_to_inner_sync(inner: &mut DaemonInner, invite: &InviteUri) {
     inner.join_server_pubkey_hex = invite.server_pubkey.map(hex::encode);
     inner.join_sni = invite.sni.clone();
     inner.join_network_key_hex = invite.network_key.map(hex::encode);
+    if let Ok(mut nk_guard) = inner.plane.punch_network_key.try_write() {
+        *nk_guard = invite.network_key;
+    }
 
     if !inner.has_cli_root_override {
         let local_node_id = inner.node_keys.node_id();
@@ -741,6 +759,13 @@ impl DaemonState {
             inner.join_server_pubkey_hex = persisted_cfg.join_server_pubkey_hex;
             inner.join_sni = persisted_cfg.join_sni;
             inner.join_network_key_hex = persisted_cfg.join_network_key_hex;
+            if let Some(ref nk_hex) = inner.join_network_key_hex {
+                if let Ok(nk) = decode_hex32(nk_hex, "config.join_network_key_hex") {
+                    if let Ok(mut nk_guard) = inner.plane.punch_network_key.try_write() {
+                        *nk_guard = Some(nk);
+                    }
+                }
+            }
             if let Some(invite) = &cli_join_invite {
                 apply_invite_to_inner_sync(&mut inner, invite);
                 let updated_cfg = PersistedConfig {
@@ -890,8 +915,24 @@ impl DaemonState {
         plane
             .peer_relay_max_rtt_ms
             .store(cfg.peer_relay_max_rtt_ms, std::sync::atomic::Ordering::Relaxed);
+        let node_class: NodeClass = cfg.node_class.into();
+        plane
+            .disable_peer_relay
+            .store(cfg.disable_peer_relay, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut nc) = plane.node_class.try_write() {
+            *nc = node_class;
+        }
+        if let Ok(mut pk) = plane.local_x25519_pub.try_write() {
+            *pk = node_keys.x25519_public();
+        }
         if let Ok(mut r) = plane.router.try_write() {
             r.set_dynamic_peer_relay(!cfg.disable_peer_relay);
+            r.set_node_class(node_keys.node_id(), node_class);
+            r.set_relay_opt_out(
+                node_keys.node_id(),
+                node_class == NodeClass::OverseasRendezvous
+                    || (node_class == NodeClass::DomesticPeer && cfg.disable_peer_relay),
+            );
         }
         match cfg.udp_hop_config() {
             Ok(Some(hop_cfg)) => {
@@ -1114,6 +1155,8 @@ impl DaemonState {
         };
 
         let m = plane.metrics.snapshot();
+        let node_class = *plane.node_class.read().await;
+        let port_mapping = plane.port_mapping.read().await.clone();
         let pr = plane.peer_relay_status().await;
         let peer_relay = PeerRelayStatus {
             enabled: pr.enabled,
@@ -1289,6 +1332,10 @@ impl DaemonState {
             rx_packets: m.rx_packets,
             relayed_packets: m.relayed_packets,
             roamed_events: m.roamed_events,
+            relay_refused: m.relay_refused,
+            lan_discovered_peers: m.lan_discovered_peers,
+            node_class,
+            port_mapping,
             active_sessions,
             rtt_ewma_ms: m.rtt_ewma_ms,
             rendezvous_connected,
@@ -1480,34 +1527,81 @@ impl DaemonState {
     }
 
     pub async fn routes(&self) -> RoutesResponse {
-        let inner = self.inner.read().await;
-        if let Some(signed) = inner.policy_sync.current_policy() {
-            let doc = &signed.document;
-            let per_node_exit = doc
-                .exit_policy
-                .per_node_exit
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_hex()))
-                .collect();
-            RoutesResponse {
-                epoch: doc.epoch,
-                default_exit_node: doc.exit_policy.default_exit_node.map(|id| id.to_hex()),
-                per_node_exit,
-                exit_mode: doc.exit_policy.exit_mode,
-                dns_policy: doc.dns_policy.clone(),
-                subnet_routes: doc.subnet_routes.clone(),
-                split_rules: doc.split_rules.clone(),
+        let (local_node_id, plane, epoch, default_exit_node, per_node_exit, exit_mode, dns_policy, subnet_routes, split_rules) = {
+            let inner = self.inner.read().await;
+            if let Some(signed) = inner.policy_sync.current_policy() {
+                let doc = &signed.document;
+                let per_node_exit = doc
+                    .exit_policy
+                    .per_node_exit
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.to_hex()))
+                    .collect();
+                (
+                    inner.node_keys.node_id(),
+                    inner.plane.clone(),
+                    doc.epoch,
+                    doc.exit_policy.default_exit_node.map(|id| id.to_hex()),
+                    per_node_exit,
+                    doc.exit_policy.exit_mode,
+                    doc.dns_policy.clone(),
+                    doc.subnet_routes.clone(),
+                    doc.split_rules.clone(),
+                )
+            } else {
+                (
+                    inner.node_keys.node_id(),
+                    inner.plane.clone(),
+                    0,
+                    None,
+                    BTreeMap::new(),
+                    inner.exit_mode,
+                    DnsPolicy::default(),
+                    Vec::new(),
+                    Vec::new(),
+                )
             }
-        } else {
-            RoutesResponse {
-                epoch: 0,
-                default_exit_node: None,
-                per_node_exit: BTreeMap::new(),
-                exit_mode: inner.exit_mode,
-                dns_policy: DnsPolicy::default(),
-                subnet_routes: Vec::new(),
-                split_rules: Vec::new(),
+        };
+
+        let mut peer_ids = BTreeSet::new();
+        for p in plane.known_peers.read().await.values() {
+            if p.node_id != local_node_id {
+                peer_ids.insert(p.node_id);
             }
+        }
+        for p in plane.discovered_pubkeys.read().await.values() {
+            if p.node_id != local_node_id {
+                peer_ids.insert(p.node_id);
+            }
+        }
+        let router = plane.router.read().await;
+        let mut peer_routes = Vec::new();
+        for pid in peer_ids {
+            if let Some(route) = router.select_domestic_path(&pid, false) {
+                let rtt_ms = router
+                    .link_stats(&local_node_id, &pid)
+                    .or_else(|| router.link_stats(&pid, &local_node_id))
+                    .filter(|s| s.has_rtt_sample())
+                    .map(|s| s.rtt_ewma_ms());
+                peer_routes.push(PeerRouteStatus {
+                    node_id: pid.to_hex(),
+                    next_hop: route.next_hop.to_hex(),
+                    hops: route.hops,
+                    via_relay: route.via_relay,
+                    rtt_ms,
+                });
+            }
+        }
+
+        RoutesResponse {
+            epoch,
+            default_exit_node,
+            per_node_exit,
+            exit_mode,
+            dns_policy,
+            subnet_routes,
+            split_rules,
+            peer_routes,
         }
     }
 
@@ -1545,6 +1639,9 @@ impl DaemonState {
             inner.join_server_pubkey_hex = server_pubkey_hex.clone();
             inner.join_sni = sni.clone();
             inner.join_network_key_hex = network_key_hex.clone();
+            if let Ok(mut nk_guard) = inner.plane.punch_network_key.try_write() {
+                *nk_guard = invite.network_key;
+            }
 
             let reip = if !inner.has_cli_root_override {
                 let local_node_id = inner.node_keys.node_id();
@@ -1590,6 +1687,10 @@ impl DaemonState {
             {
                 let mut psk_guard = plane.network_psk.write().await;
                 *psk_guard = new_psk;
+            }
+            {
+                let mut nk_guard = plane.punch_network_key.write().await;
+                *nk_guard = invite.network_key;
             }
             {
                 let mut sessions = plane.sessions.lock().await;

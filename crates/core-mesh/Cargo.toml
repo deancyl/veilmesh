@@ -9,3 +9,6 @@ authors.workspace = true
 core-identity = { path = "../core-identity" }
 serde.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

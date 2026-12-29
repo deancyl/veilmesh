@@ -230,8 +230,19 @@ async fn handle_connection(
                         None => ServerMessage::NotFound,
                     }
                 }
-                ClientMessage::MeshRelayRequest { .. } => {
+                ClientMessage::MeshRelayRequest {
+                    target_node_id,
+                    payload,
+                } => {
                     if !config.allow_mesh_relay {
+                        let rejected_total = state.record_mesh_relay_rejected();
+                        warn!(
+                            from_node_id = registered_node_id.as_deref().unwrap_or("unregistered"),
+                            %target_node_id,
+                            payload_bytes = payload.len(),
+                            rejected_total,
+                            "rejected MeshRelayRequest because --allow-mesh-relay=false"
+                        );
                         ServerMessage::RelayDisabled
                     } else {
                         warn!("mesh relay enabled requested, not implemented in Phase 1");

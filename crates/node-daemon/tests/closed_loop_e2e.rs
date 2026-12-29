@@ -989,6 +989,7 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
         let (punch_events_tx, _) = tokio::sync::broadcast::channel(64);
         let (policy_broadcast_tx, _) = tokio::sync::broadcast::channel(32);
         let (inbound_policy_tx, _) = tokio::sync::broadcast::channel(32);
+        let (punch_cmd_tx, punch_cmd_rx) = tokio::sync::mpsc::channel(128);
         SharedDataPlane {
             sessions,
             router: Arc::new(RwLock::new(router)),
@@ -1028,6 +1029,17 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
             peer_relay_max_rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(
                 node_daemon::config::DEFAULT_PEER_RELAY_MAX_RTT_MS,
             )),
+            node_class: Arc::new(RwLock::new(NodeClass::DomesticPeer)),
+            disable_peer_relay: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            port_mapping: Arc::new(RwLock::new(None)),
+            discovered_pubkeys: Arc::new(RwLock::new(HashMap::new())),
+            punch_cmd_tx,
+            punch_cmd_rx: Arc::new(Mutex::new(Some(punch_cmd_rx))),
+            local_nat_type: Arc::new(RwLock::new(NatType::Unknown)),
+            local_mapped_addr: Arc::new(RwLock::new(None)),
+            peer_last_seen: Arc::new(RwLock::new(HashMap::new())),
+            local_x25519_pub: Arc::new(RwLock::new([0u8; 32])),
+            topology_gossip: Arc::new(Mutex::new(node_daemon::TopologyGossipState::default())),
         }
     };
 
@@ -2001,6 +2013,18 @@ async fn auto_discovery_rendezvous_punch_and_bidirectional_ipv4() {
         .expect("bootstrap B present");
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let _coord_a = node_daemon::spawn_punch_coordinator_loop(
+        id_a,
+        Arc::clone(&sock_a),
+        plane_a.clone(),
+        shutdown_rx.clone(),
+    );
+    let _coord_b = node_daemon::spawn_punch_coordinator_loop(
+        id_b,
+        Arc::clone(&sock_b),
+        plane_b.clone(),
+        shutdown_rx.clone(),
+    );
     let loop_a = node_daemon::spawn_rendezvous_loop(
         node_daemon::RendezvousClientConfig {
             rendezvous_addr: boot_a.rendezvous_addr,
@@ -3236,4 +3260,291 @@ async fn p1_5_dynamic_domestic_peer_relay_bridges_double_hard_nat() {
     rt_a.shutdown().await;
     rt_r.shutdown().await;
     rt_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_vmtop1_gossip_multihop_and_overseas_relay_refusal() {
+    use core_identity::NetworkId;
+    use core_obfudp::RelayPacket;
+    use node_daemon::{broadcast_local_topology_lsa, StaticPeerSpec};
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_r = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let key_o = NodeKeyPair::generate();
+    let (id_a, id_r, id_b, id_o) = (key_a.node_id(), key_r.node_id(), key_b.node_id(), key_o.node_id());
+
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vr = VirtualAddrs::derive_in_cidr(&net_id, &id_r, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+    let vo = VirtualAddrs::derive_in_cidr(&net_id, &id_o, core_identity::Ipv4Cidr::CGNAT);
+
+    let sock_a = Arc::new(bind_test_udp_socket("bind A"));
+    let sock_r = Arc::new(bind_test_udp_socket("bind R"));
+    let sock_b = Arc::new(bind_test_udp_socket("bind B"));
+    let sock_o = Arc::new(bind_test_udp_socket("bind O"));
+    let (addr_a, addr_r, addr_b, addr_o) = (
+        sock_a.local_addr().unwrap(),
+        sock_r.local_addr().unwrap(),
+        sock_b.local_addr().unwrap(),
+        sock_o.local_addr().unwrap(),
+    );
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_r = SharedDataPlane::new_with_config(id_r, net_id, vr, *key_r.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_b = SharedDataPlane::new_with_config(id_b, net_id, vb, *key_b.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_o = SharedDataPlane::new_with_config(id_o, net_id, vo, *key_o.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+
+    *plane_a.local_x25519_pub.write().await = key_a.x25519_public();
+    *plane_r.local_x25519_pub.write().await = key_r.x25519_public();
+    *plane_b.local_x25519_pub.write().await = key_b.x25519_public();
+    *plane_o.local_x25519_pub.write().await = key_o.x25519_public();
+
+    *plane_r.node_class.write().await = NodeClass::DomesticRelay;
+    *plane_o.node_class.write().await = NodeClass::OverseasRendezvous;
+
+    let (mut app_a, tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-a", va.ipv4, 10, va.ipv6, 64),
+        TunConfig::with_dual_stack("rt-a", va.ipv4, 10, va.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let (_app_r, tun_r) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-r", vr.ipv4, 10, vr.ipv6, 64),
+        TunConfig::with_dual_stack("rt-r", vr.ipv4, 10, vr.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-b", vb.ipv4, 10, vb.ipv6, 64),
+        TunConfig::with_dual_stack("rt-b", vb.ipv4, 10, vb.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let (_app_o, tun_o) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-o", vo.ipv4, 10, vo.ipv6, 64),
+        TunConfig::with_dual_stack("rt-o", vo.ipv4, 10, vo.ipv6, 64),
+        64,
+    )
+    .unwrap();
+
+    // Register A<->R and R<->B only (NO manual upsert_link for A<->B!).
+    plane_a.known_peers.write().await.insert(key_r.x25519_public(), StaticPeerSpec { node_id: id_r, x25519_pub: key_r.x25519_public(), addr: addr_r });
+    plane_r.known_peers.write().await.insert(key_a.x25519_public(), StaticPeerSpec { node_id: id_a, x25519_pub: key_a.x25519_public(), addr: addr_a });
+    plane_r.known_peers.write().await.insert(key_b.x25519_public(), StaticPeerSpec { node_id: id_b, x25519_pub: key_b.x25519_public(), addr: addr_b });
+    plane_b.known_peers.write().await.insert(key_r.x25519_public(), StaticPeerSpec { node_id: id_r, x25519_pub: key_r.x25519_public(), addr: addr_r });
+
+    // Direct Noise_IK session A<->O to verify OverseasRendezvous RelayForward refusal.
+    plane_a.known_peers.write().await.insert(key_o.x25519_public(), StaticPeerSpec { node_id: id_o, x25519_pub: key_o.x25519_public(), addr: addr_o });
+    plane_o.known_peers.write().await.insert(key_a.x25519_public(), StaticPeerSpec { node_id: id_a, x25519_pub: key_a.x25519_public(), addr: addr_a });
+
+    for (pa, ida, ska, pka, addra, pb, idb, skb, pkb, addrb) in [
+        (&plane_a, id_a, *key_a.x25519_secret_bytes(), key_a.x25519_public(), addr_a, &plane_r, id_r, *key_r.x25519_secret_bytes(), key_r.x25519_public(), addr_r),
+        (&plane_r, id_r, *key_r.x25519_secret_bytes(), key_r.x25519_public(), addr_r, &plane_b, id_b, *key_b.x25519_secret_bytes(), key_b.x25519_public(), addr_b),
+        (&plane_a, id_a, *key_a.x25519_secret_bytes(), key_a.x25519_public(), addr_a, &plane_o, id_o, *key_o.x25519_secret_bytes(), key_o.x25519_public(), addr_o),
+    ] {
+        let _ = (pka, ska);
+        let idx_a = pa.sessions.lock().await.allocate_index();
+        let idx_b = pb.sessions.lock().await.allocate_index();
+        let (hs, h1) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, ska, pkb, idx_a).unwrap();
+        let (h2, s_resp, _) = respond_handshake(obf_cfg.clone(), psk, skb, idx_b, &h1).unwrap();
+        let s_init = hs.finish(&h2).unwrap();
+        pa.sessions.lock().await.insert_session(*idb.as_bytes(), addrb, s_init);
+        pb.sessions.lock().await.insert_session(*ida.as_bytes(), addra, s_resp);
+        pa.router.write().await.upsert_bidirectional_link(ida, idb, LinkMetrics::direct(5));
+        pb.router.write().await.upsert_bidirectional_link(idb, ida, LinkMetrics::direct(5));
+    }
+
+    let mut rt_a = DaemonRuntime::start(tun_a, Arc::clone(&sock_a), id_a, plane_a.clone());
+    let mut rt_r = DaemonRuntime::start(tun_r, Arc::clone(&sock_r), id_r, plane_r.clone());
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+    let mut rt_o = DaemonRuntime::start(tun_o, Arc::clone(&sock_o), id_o, plane_o.clone());
+
+    // Trigger R to broadcast VMTOP1 LSA to A and B.
+    broadcast_local_topology_lsa(id_r, &sock_r, &plane_r, true).await;
+
+    // Wait for A to discover B purely from VMTOP1 gossip (zero manual upsert_link!).
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let has_route = plane_a.router.read().await.select_domestic_path(&id_b, false).is_some();
+            let has_ip = plane_a.ip_to_node.read().await.contains_key(&IpAddr::V4(vb.ipv4));
+            if has_route && has_ip {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A must discover B and A->R->B route via VMTOP1 gossip");
+
+    let route_ab = plane_a.router.read().await.select_domestic_path(&id_b, false).unwrap();
+    assert!(route_ab.via_relay);
+    assert_eq!(route_ab.next_hop, id_r);
+
+    // Send real IPv4 packet A -> R -> B using gossip-discovered route and IP.
+    let pkt_ab = make_ipv4_packet(va.ipv4, vb.ipv4, b"vmtop1-gossip-multihop-ok");
+    app_a.write_packet(&pkt_ab).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for gossip-routed A->R->B packet")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], pkt_ab.as_slice());
+
+    // OverseasRendezvous MUST hard-reject RelayForward transit and increment relay_refused.
+    let relay_payload = RelayPacket::new(*id_b.as_bytes(), 4, pkt_ab.clone()).encode().unwrap();
+    let (_, wire) = plane_a
+        .sessions
+        .lock()
+        .await
+        .encrypt_for_peer(id_o.as_bytes(), FrameType::RelayForward, &relay_payload)
+        .unwrap();
+    sock_a.send_to(&wire, addr_o).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if plane_o.metrics.snapshot().relay_refused >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("OverseasRendezvous must refuse RelayForward and increment relay_refused");
+
+    rt_a.shutdown().await;
+    rt_r.shutdown().await;
+    rt_b.shutdown().await;
+    rt_o.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_authenticated_roaming_updates_peer_endpoints_without_blackhole() {
+    use core_identity::NetworkId;
+    use node_daemon::PathFitness;
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let (id_a, id_b) = (key_a.node_id(), key_b.node_id());
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+
+    let sock_a_old = Arc::new(bind_test_udp_socket("bind A old"));
+    let sock_a_new = Arc::new(bind_test_udp_socket("bind A new"));
+    let sock_b = Arc::new(bind_test_udp_socket("bind B"));
+    let addr_a_old = sock_a_old.local_addr().unwrap();
+    let addr_a_new = sock_a_new.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_b = SharedDataPlane::new_with_config(id_b, net_id, vb, *key_b.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+
+    let (hs, h1) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, *key_a.x25519_secret_bytes(), key_b.x25519_public(), 1).unwrap();
+    let (h2, s_b, _) = respond_handshake(obf_cfg, psk, *key_b.x25519_secret_bytes(), 2, &h1).unwrap();
+    let s_a = hs.finish(&h2).unwrap();
+
+    plane_a.sessions.lock().await.insert_session(*id_b.as_bytes(), addr_b, s_a);
+    plane_b.sessions.lock().await.insert_session(*id_a.as_bytes(), addr_a_old, s_b);
+    plane_b.peer_endpoints.write().await.insert(id_a, PathFitness::evaluate(addr_a_old, 1, 0));
+
+    let (_app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-roam-b", vb.ipv4, 10, vb.ipv6, 64),
+        TunConfig::with_dual_stack("rt-roam-b", vb.ipv4, 10, vb.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    // Send authenticated frame from A's NEW socket (roaming event).
+    let pkt = make_ipv4_packet(va.ipv4, vb.ipv4, b"roam-no-blackhole");
+    let (_, wire) = plane_a
+        .sessions
+        .lock()
+        .await
+        .encrypt_for_peer(id_b.as_bytes(), FrameType::IpPacket, &pkt)
+        .unwrap();
+    sock_a_new.send_to(&wire, addr_b).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if plane_b.metrics.snapshot().roamed_events >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("B must record roamed_events >= 1");
+
+    let updated = plane_b.peer_endpoints.read().await.get(&id_a).map(|pf| pf.endpoint);
+    assert_eq!(updated, Some(addr_a_new));
+
+    rt_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_encrypted_lan_beacon_feeds_punch_coordinator_offline() {
+    use core_identity::NetworkId;
+    use core_nat::lan_discovery::{decode_lan_beacon, encode_lan_beacon, LanBeacon, MAX_LAN_BEACON_SKEW_SECS};
+    use node_daemon::{ingest_lan_beacon, spawn_punch_coordinator_loop};
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let network_key = [0xA7u8; 32];
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let (id_a, id_b) = (key_a.node_id(), key_b.node_id());
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+
+    let sock_a = Arc::new(bind_test_udp_socket("bind LAN A"));
+    let sock_b = bind_test_udp_socket("bind LAN B");
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    *plane_a.punch_network_key.write().await = Some(network_key);
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let coord_task = spawn_punch_coordinator_loop(id_a, Arc::clone(&sock_a), plane_a.clone(), shutdown_rx);
+
+    let beacon = LanBeacon {
+        node_id_hex: id_b.to_hex(),
+        x25519_pub_hex: hex::encode(key_b.x25519_public()),
+        udp_port: addr_b.port(),
+        lan_addrs: vec![addr_b.to_string()],
+        timestamp_sec: current_unix_sec(),
+    };
+    let wire = encode_lan_beacon(&network_key, &beacon).unwrap();
+    let decoded = decode_lan_beacon(&network_key, &wire, current_unix_sec(), MAX_LAN_BEACON_SKEW_SECS).unwrap();
+    assert!(ingest_lan_beacon(&decoded, addr_b, id_a, &plane_a).await);
+
+    assert_eq!(plane_a.metrics.snapshot().lan_discovered_peers, 1);
+    assert!(plane_a.discovered_pubkeys.read().await.contains_key(&key_b.x25519_public()));
+    assert!(plane_a.ip_to_node.read().await.contains_key(&IpAddr::V4(vb.ipv4)));
+
+    // Verify decoupled punch coordinator actually sprays an obf-punch probe to B without any rendezvous!
+    let mut buf = [0u8; 2048];
+    let (n, src) = tokio::time::timeout(Duration::from_secs(2), sock_b.recv_from(&mut buf))
+        .await
+        .expect("expected obf-punch SYN from decoupled punch coordinator")
+        .unwrap();
+    assert!(n > 0);
+    assert_eq!(src, sock_a.local_addr().unwrap());
+
+    let _ = shutdown_tx.send(true);
+    let _ = coord_task.await;
 }

@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::StaticPeerSpec;
-use crate::runtime::{build_obf_punch_probe, derive_punch_probe_key, SharedDataPlane};
+use crate::runtime::{build_obf_punch_probe, derive_punch_probe_key, PunchCoordCmd, SharedDataPlane};
 
 const STUN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(10);
@@ -52,7 +52,9 @@ pub const HEALTHY_REEXPLORE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Stagger delay after sending `IP_TTL=2` opener probes so both peers establish their
 /// local NAT `masquerade` pinholes before normal-TTL probes traverse the WAN.
-pub const LOW_TTL_OPENER_DELAY: Duration = Duration::from_millis(120);
+/// Must comfortably exceed `PunchSync -> PunchDeliver` relay RTT (~150-200ms in WSL2/WAN)
+/// so the initiator's normal-TTL SYN never arrives before the responder's opener.
+pub const LOW_TTL_OPENER_DELAY: Duration = Duration::from_millis(450);
 
 /// Gap between redundant normal-TTL punch probes to survive lossy links (e.g. 3% netem loss).
 const PUNCH_BURST_GAP: Duration = Duration::from_millis(30);
@@ -274,6 +276,12 @@ impl EndpointSelector {
 
     pub fn incumbent(&self, peer_id: &NodeId) -> Option<PathFitness> {
         self.active_endpoint_score.get(peer_id).copied()
+    }
+
+    /// Clear any cached incumbent for `peer_id` (e.g. after dead-link eviction).
+    pub fn clear_incumbent(&mut self, peer_id: &NodeId) {
+        self.active_endpoint_score.remove(peer_id);
+        self.incumbent_adopted_at.remove(peer_id);
     }
 
     /// Decide whether to adopt, migrate, refresh, or reject `candidate` using hysteresis.
@@ -652,7 +660,7 @@ pub fn decrypt_endpoint_blob(key: &[u8; 32], blob_hex: &str) -> Result<EndpointP
     decrypt_json_blob(key, blob_hex)
 }
 
-fn format_nat_type(nat: NatType) -> String {
+pub(crate) fn format_nat_type(nat: NatType) -> String {
     match nat {
         NatType::Open => "Open".to_string(),
         NatType::FullCone => "FullCone".to_string(),
@@ -895,7 +903,7 @@ struct PendingPunchPeer {
     x25519_pub: [u8; 32],
 }
 
-fn deterministic_pair_token(a: &NodeId, b: &NodeId) -> [u8; 16] {
+pub(crate) fn deterministic_pair_token(a: &NodeId, b: &NodeId) -> [u8; 16] {
     let (first, second) = if a.as_bytes() <= b.as_bytes() {
         (a.as_bytes(), b.as_bytes())
     } else {
@@ -1040,12 +1048,9 @@ async fn handle_discovered_peers(
     local_node_id: &NodeId,
     local_candidates: &[SocketAddr],
     ep_key: &[u8; 32],
-    probe_key: &[u8; 32],
     stream: &mut StealthStream,
-    udp_sock: &UdpSocket,
     plane: &SharedDataPlane,
-    pending_by_token: &mut HashMap<[u8; 16], PendingPunchPeer>,
-    selector: &mut EndpointSelector,
+    sync_selector: &mut EndpointSelector,
 ) {
     let advertised: Vec<String> = local_candidates.iter().map(|a| a.to_string()).collect();
 
@@ -1073,44 +1078,37 @@ async fn handle_discovered_peers(
         if candidates.is_empty() {
             continue;
         }
-        let token = deterministic_pair_token(local_node_id, &peer_id);
-        pending_by_token.insert(
-            token,
-            PendingPunchPeer {
-                node_id: peer_id,
-                x25519_pub,
-            },
-        );
-
         let has_active_session = {
             let table = plane.sessions.lock().await;
             table.active_receiver_index(peer_id.as_bytes()).is_some()
         };
         let now = Instant::now();
-        if !selector.should_explore_peer(&peer_id, has_active_session, now) {
+        if !sync_selector.should_explore_peer(&peer_id, has_active_session, now) {
             trace!(
                 peer = %peer_id,
-                "Peer already has healthy active session; skipping obf-punch re-probe within 60s window"
+                has_active_session,
+                failed_attempts = sync_selector.failed_attempts(&peer_id),
+                "Skipping PunchSync during backoff/healthy interval"
             );
             continue;
         }
-        let prev_failures = selector.failed_attempts(&peer_id);
-        selector.mark_explored(peer_id, has_active_session, now);
-
-        // If a previous hole-punch attempt did not establish a session, feed the failure
-        // telemetry back into the live ObfGenome evolutionary engine.
-        if !has_active_session && prev_failures > 0 {
-            plane
-                .record_obf_fitness_sample(FitnessSample {
-                    rtt_ms: 500,
-                    loss_pct: 100.0,
-                    jitter_ms: 50,
-                    handshake_ok: false,
-                    blocked_signal: prev_failures >= 2,
-                })
-                .await;
+        // After >=2 failed attempts with no active session, use a deterministic pair leader
+        // (`local_node_id < peer_id`) so both peers stay quiet together for the full
+        // FAILED_PUNCH_BACKOFF (35s > Linux 30s UNREPLIED nf_conntrack UDP timeout) instead
+        // of refreshing each other's poisoned NAT entries out of phase.
+        if !has_active_session
+            && sync_selector.failed_attempts(&peer_id) >= 2
+            && *local_node_id.as_bytes() > *peer_id.as_bytes()
+        {
+            trace!(
+                peer = %peer_id,
+                failed_attempts = sync_selector.failed_attempts(&peer_id),
+                "Deferring backoff-retry PunchSync to deterministic peer leader"
+            );
+            continue;
         }
-
+        sync_selector.mark_explored(peer_id, has_active_session, now);
+        let token = deterministic_pair_token(local_node_id, &peer_id);
         let punch_env = PunchEnvelope {
             probe_token_hex: hex::encode(token),
             candidate_addrs: advertised.clone(),
@@ -1124,95 +1122,18 @@ async fn handle_discovered_peers(
             let _ = send_client_msg(stream, &punch_msg).await;
         }
         let peer_nat = parse_nat_type(&payload.nat_type);
-        let punch_candidates =
-            expand_symmetric_candidates(&candidates, peer_nat, DEFAULT_SYM_PREDICT_PORT_COUNT);
-        let predicted_extra = punch_candidates.len().saturating_sub(candidates.len());
-        let genome = plane.active_obf_genome().await;
-        spray_punch_syn_coordinated(
-            udp_sock,
-            &punch_candidates,
-            probe_key,
-            &token,
-            selector,
-            genome.burst_count,
-            genome.iat_jitter_ms,
-        )
-        .await;
+        let _ = plane.punch_cmd_tx.try_send(PunchCoordCmd::RegisterAndSpray {
+            peer_id,
+            x25519_pub,
+            token,
+            candidates,
+            nat_type: peer_nat,
+        });
         debug!(
             peer = %peer_id,
             peer_nat = %payload.nat_type,
-            candidates = candidates.len(),
-            predicted_extra,
-            burst_count = genome.burst_count,
-            iat_jitter_ms = genome.iat_jitter_ms,
-            active_session = has_active_session,
-            "Sent PunchSync and ran coordinated IP_TTL=2 opener + obfuscated SYN burst"
+            "Sent PunchSync and dispatched peer to permanent punch coordinator"
         );
-
-        // Dual hard-symmetric NAT fallback: bounded Birthday Paradox spray with cooldown.
-        if peer_nat == NatType::SymmetricRandom
-            && !has_active_session
-            && prev_failures >= 1
-            && selector.should_try_birthday_fallback(&peer_id, now)
-        {
-            let base_ip = candidates
-                .iter()
-                .find(|a| EndpointTier::classify(**a) != EndpointTier::LanPhysical)
-                .or_else(|| candidates.first())
-                .map(|a| a.ip());
-            if let Some(target_ip) = base_ip {
-                selector.mark_birthday_attempt(peer_id, now);
-                let bday_key = *probe_key;
-                let bday_plane = plane.clone();
-                let bday_peer = peer_id;
-                let bday_x25519 = x25519_pub;
-                tokio::spawn(async move {
-                    info!(
-                        peer = %bday_peer,
-                        target_ip = %target_ip,
-                        sockets = BIRTHDAY_SOCKET_COUNT,
-                        probes = BIRTHDAY_PROBES_PER_SOCKET,
-                        "Starting bounded Birthday Paradox fallback for SymmetricRandom NAT peer"
-                    );
-                    match execute_birthday_paradox_punch(
-                        target_ip,
-                        &bday_key,
-                        token,
-                        BIRTHDAY_SOCKET_COUNT,
-                        BIRTHDAY_PROBES_PER_SOCKET,
-                        BIRTHDAY_TIMEOUT,
-                    )
-                    .await
-                    {
-                        Ok((_sock, hit_addr)) => {
-                            info!(
-                                peer = %bday_peer,
-                                hit_addr = %hit_addr,
-                                "Birthday Paradox fallback hit peer endpoint"
-                            );
-                            bday_plane.known_peers.write().await.insert(
-                                bday_x25519,
-                                StaticPeerSpec {
-                                    node_id: bday_peer,
-                                    x25519_pub: bday_x25519,
-                                    addr: hit_addr,
-                                },
-                            );
-                            let _ = bday_plane
-                                .punch_events_tx
-                                .send((hit_addr, token, PROBE_KIND_ACK));
-                        }
-                        Err(err) => {
-                            debug!(
-                                peer = %bday_peer,
-                                error = %err,
-                                "Birthday Paradox fallback did not collide within timeout"
-                            );
-                        }
-                    }
-                });
-            }
-        }
     }
 }
 
@@ -1232,6 +1153,15 @@ async fn confirm_peer_endpoint(
             .active_receiver_index(pending.node_id.as_bytes())
             .is_some()
     };
+    if !has_active_session
+        && !plane
+            .peer_endpoints
+            .read()
+            .await
+            .contains_key(&pending.node_id)
+    {
+        selector.clear_incumbent(&pending.node_id);
+    }
 
     let measured_rtt = selector.measure_probe_rtt_ms(token, confirmed_addr, Instant::now());
     let prev_rtt = selector.incumbent(&pending.node_id).map(|f| f.rtt_ms);
@@ -1349,6 +1279,417 @@ async fn confirm_peer_endpoint(
     }
 }
 
+/// Permanent punch coordinator loop decoupled from rendezvous connectivity.
+/// Owns `punch_rx`, `pending_by_token`, and `EndpointSelector`, accepting
+/// `PunchCoordCmd::RegisterAndSpray` from LAN discovery, `VMPCH1` in-band upgrade,
+/// and Rendezvous discovery alike.
+pub fn spawn_punch_coordinator_loop(
+    local_node_id: NodeId,
+    udp_sock: Arc<UdpSocket>,
+    plane: SharedDataPlane,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut punch_rx = plane.punch_events_tx.subscribe();
+        let mut cmd_rx = match plane.punch_cmd_rx.lock().await.take() {
+            Some(rx) => rx,
+            None => {
+                warn!("spawn_punch_coordinator_loop called more than once; exiting duplicate");
+                return;
+            }
+        };
+        let mut pending_by_token: HashMap<[u8; 16], PendingPunchPeer> = HashMap::new();
+        let mut selector = EndpointSelector::new();
+
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        break;
+                    };
+                    match cmd {
+                        PunchCoordCmd::RegisterAndSpray {
+                            peer_id,
+                            x25519_pub,
+                            token,
+                            candidates,
+                            nat_type,
+                        } => {
+                            if peer_id == local_node_id || candidates.is_empty() {
+                                continue;
+                            }
+                            let revoked = {
+                                let r = plane.revoked_nodes.read().await;
+                                r.contains(&peer_id.to_hex())
+                            };
+                            if revoked {
+                                continue;
+                            }
+                            pending_by_token.insert(
+                                token,
+                                PendingPunchPeer {
+                                    node_id: peer_id,
+                                    x25519_pub,
+                                },
+                            );
+
+                            let has_active_session = {
+                                let table = plane.sessions.lock().await;
+                                table.active_receiver_index(peer_id.as_bytes()).is_some()
+                            };
+                            let now = Instant::now();
+                            if !selector.should_explore_peer(&peer_id, has_active_session, now) {
+                                continue;
+                            }
+                            let prev_failures = selector.failed_attempts(&peer_id);
+                            selector.mark_explored(peer_id, has_active_session, now);
+
+                            if !has_active_session && prev_failures > 0 {
+                                plane
+                                    .record_obf_fitness_sample(FitnessSample {
+                                        rtt_ms: 500,
+                                        loss_pct: 100.0,
+                                        jitter_ms: 50,
+                                        handshake_ok: false,
+                                        blocked_signal: prev_failures >= 2,
+                                    })
+                                    .await;
+                            }
+
+                            let probe_key = {
+                                let psk = *plane.network_psk.read().await;
+                                let nk = *plane.punch_network_key.read().await;
+                                derive_punch_probe_key(&psk, nk.as_ref())
+                            };
+                            let punch_candidates = expand_symmetric_candidates(
+                                &candidates,
+                                nat_type,
+                                DEFAULT_SYM_PREDICT_PORT_COUNT,
+                            );
+                            let genome = plane.active_obf_genome().await;
+                            spray_punch_syn_coordinated(
+                                &udp_sock,
+                                &punch_candidates,
+                                &probe_key,
+                                &token,
+                                &mut selector,
+                                genome.burst_count,
+                                genome.iat_jitter_ms,
+                            )
+                            .await;
+
+                            if nat_type == NatType::SymmetricRandom
+                                && !has_active_session
+                                && prev_failures >= 1
+                                && selector.should_try_birthday_fallback(&peer_id, now)
+                            {
+                                let base_ip = candidates
+                                    .iter()
+                                    .find(|a| EndpointTier::classify(**a) != EndpointTier::LanPhysical)
+                                    .or_else(|| candidates.first())
+                                    .map(|a| a.ip());
+                                if let Some(target_ip) = base_ip {
+                                    selector.mark_birthday_attempt(peer_id, now);
+                                    let bday_key = probe_key;
+                                    let bday_plane = plane.clone();
+                                    let bday_peer = peer_id;
+                                    let bday_x25519 = x25519_pub;
+                                    tokio::spawn(async move {
+                                        if let Ok((_sock, hit_addr)) = execute_birthday_paradox_punch(
+                                            target_ip,
+                                            &bday_key,
+                                            token,
+                                            BIRTHDAY_SOCKET_COUNT,
+                                            BIRTHDAY_PROBES_PER_SOCKET,
+                                            BIRTHDAY_TIMEOUT,
+                                        )
+                                        .await
+                                        {
+                                            bday_plane.known_peers.write().await.insert(
+                                                bday_x25519,
+                                                StaticPeerSpec {
+                                                    node_id: bday_peer,
+                                                    x25519_pub: bday_x25519,
+                                                    addr: hit_addr,
+                                                },
+                                            );
+                                            let _ = bday_plane
+                                                .punch_events_tx
+                                                .send((hit_addr, token, PROBE_KIND_ACK));
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                punch_ev = punch_rx.recv() => {
+                    match punch_ev {
+                        Ok((src_addr, token, kind)) => {
+                            if let Some(pending) = pending_by_token.get(&token).cloned() {
+                                if kind == PROBE_KIND_ACK || kind == PROBE_KIND_SYN {
+                                    confirm_peer_endpoint(
+                                        &plane,
+                                        &udp_sock,
+                                        local_node_id,
+                                        &pending,
+                                        token,
+                                        kind,
+                                        src_addr,
+                                        &mut selector,
+                                    )
+                                    .await;
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn stun_refresh_interval() -> Duration {
+    let secs = std::env::var("VEILMESH_STUN_REFRESH_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 1)
+        .unwrap_or(30);
+    Duration::from_secs(secs)
+}
+
+/// After a WAN mapped-address change, emit normal Keepalive only to `LanPhysical` peers
+/// and `IP_TTL=2` openers to public peers so we open our own new NAT pinhole without
+/// poisoning remote Linux `nf_conntrack` (which would remap the peer's masquerade port).
+async fn notify_active_peers_on_wan_change(
+    local_node_id: &NodeId,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+    probe_key: &[u8; 32],
+) {
+    let peer_ids: Vec<NodeId> = {
+        let map = plane.known_peers.read().await;
+        map.values().map(|p| p.node_id).collect()
+    };
+    for peer_id in peer_ids {
+        let frame_res = {
+            let mut table = plane.sessions.lock().await;
+            if table.active_receiver_index(peer_id.as_bytes()).is_none() {
+                continue;
+            }
+            table.encrypt_for_peer(peer_id.as_bytes(), FrameType::Keepalive, &[])
+        };
+        if let Ok((addr, frame)) = frame_res {
+            let send_addr = plane
+                .peer_endpoints
+                .read()
+                .await
+                .get(&peer_id)
+                .map(|pf| pf.endpoint)
+                .unwrap_or(addr);
+            if EndpointTier::classify(send_addr) == EndpointTier::LanPhysical {
+                let _ = udp_sock.send_to(&frame, send_addr).await;
+            } else {
+                let token = deterministic_pair_token(local_node_id, &peer_id);
+                send_low_ttl_openers(udp_sock, &[send_addr], probe_key, &token);
+            }
+        }
+    }
+}
+
+/// Process a single decoded encrypted `LanBeacon`: register virtual IP, MagicDNS,
+/// `discovered_pubkeys`, increment `lan_discovered_peers`, and dispatch to `PunchCoordCmd::RegisterAndSpray`.
+pub async fn ingest_lan_beacon(
+    beacon: &core_nat::lan_discovery::LanBeacon,
+    src_addr: SocketAddr,
+    local_node_id: NodeId,
+    plane: &SharedDataPlane,
+) -> bool {
+    let Ok(peer_id) = NodeId::from_hex(&beacon.node_id_hex) else {
+        return false;
+    };
+    if peer_id == local_node_id {
+        return false;
+    }
+    let Ok(x_bytes) = hex::decode(&beacon.x25519_pub_hex) else {
+        return false;
+    };
+    let Ok(x25519_pub): Result<[u8; 32], _> = x_bytes.try_into() else {
+        return false;
+    };
+    let revoked = {
+        let r = plane.revoked_nodes.read().await;
+        r.contains(&peer_id.to_hex())
+    };
+    if revoked {
+        return false;
+    }
+    let mut candidates: Vec<SocketAddr> = beacon
+        .lan_addrs
+        .iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok())
+        .collect();
+    if beacon.udp_port > 0 {
+        let src_ep = SocketAddr::new(src_addr.ip(), beacon.udp_port);
+        if !candidates.contains(&src_ep) {
+            candidates.push(src_ep);
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    candidates.sort_by_key(|a| std::cmp::Reverse(EndpointTier::classify(*a).bonus()));
+
+    let psk = *plane.network_psk.read().await;
+    let net_id = NetworkId(psk);
+    let cidr = *plane.mesh_cidr_v4.read().await;
+    let addrs = core_identity::VirtualAddrs::derive_in_cidr(&net_id, &peer_id, cidr);
+    {
+        let mut ip_map = plane.ip_to_node.write().await;
+        ip_map.insert(IpAddr::V4(addrs.ipv4), peer_id);
+        ip_map.insert(IpAddr::V6(addrs.ipv6), peer_id);
+    }
+    plane.register_magic_dns_peer(&peer_id, addrs.ipv4).await;
+    let is_new = {
+        let mut disc = plane.discovered_pubkeys.write().await;
+        let existed = disc.contains_key(&x25519_pub);
+        disc.insert(
+            x25519_pub,
+            StaticPeerSpec {
+                node_id: peer_id,
+                x25519_pub,
+                addr: candidates[0],
+            },
+        );
+        !existed
+    };
+    if is_new {
+        plane
+            .metrics
+            .lan_discovered_peers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    let token = deterministic_pair_token(&local_node_id, &peer_id);
+    let _ = plane.punch_cmd_tx.try_send(PunchCoordCmd::RegisterAndSpray {
+        peer_id,
+        x25519_pub,
+        token,
+        candidates,
+        nat_type: NatType::Unknown,
+    });
+    true
+}
+
+/// Spawn the independent encrypted LAN peer discovery task (works completely offline).
+pub fn spawn_lan_discovery_loop(
+    lan_port: u16,
+    local_node_id: NodeId,
+    local_x25519_pub: [u8; 32],
+    udp_sock: Arc<UdpSocket>,
+    plane: SharedDataPlane,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    use core_nat::lan_discovery::{
+        compute_broadcast_targets, decode_lan_beacon, encode_lan_beacon, LanBeacon,
+        MAX_LAN_BEACON_SKEW_SECS,
+    };
+
+    tokio::spawn(async move {
+        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), lan_port);
+        let disc_sock = match UdpSocket::bind(bind_addr).await {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                let fallback = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+                match UdpSocket::bind(fallback).await {
+                    Ok(s) => {
+                        warn!(
+                            port = lan_port,
+                            bound = ?s.local_addr().ok(),
+                            "LAN discovery port in use; fell back to ephemeral port"
+                        );
+                        s
+                    }
+                    Err(e2) => {
+                        warn!(error = %e2, "Failed to bind LAN discovery fallback socket");
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, port = lan_port, "Failed to bind LAN discovery socket");
+                return;
+            }
+        };
+        let _ = disc_sock.set_broadcast(true);
+        let local_udp_port = udp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        let x25519_pub_hex = hex::encode(local_x25519_pub);
+        let node_id_hex = local_node_id.to_hex();
+        let start = Instant::now();
+        let mut buf = [0u8; 2048];
+        let mut next_bcast = tokio::time::Instant::now();
+
+        loop {
+            let sleep_until = next_bcast;
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(sleep_until) => {
+                    let elapsed = start.elapsed();
+                    let interval = if elapsed < Duration::from_secs(10) {
+                        Duration::from_secs(2)
+                    } else {
+                        Duration::from_secs(15)
+                    };
+                    next_bcast = tokio::time::Instant::now() + interval;
+
+                    let mesh_cidr_v4 = *plane.mesh_cidr_v4.read().await;
+                    let lan_addrs = collect_local_lan_addrs(&udp_sock, mesh_cidr_v4);
+                    let secret = {
+                        let nk = *plane.punch_network_key.read().await;
+                        let psk = *plane.network_psk.read().await;
+                        nk.unwrap_or(psk)
+                    };
+                    let beacon = LanBeacon {
+                        node_id_hex: node_id_hex.clone(),
+                        x25519_pub_hex: x25519_pub_hex.clone(),
+                        udp_port: local_udp_port,
+                        lan_addrs: lan_addrs.iter().map(|a| a.to_string()).collect(),
+                        timestamp_sec: current_unix_sec(),
+                    };
+                    if let Ok(pkt) = encode_lan_beacon(&secret, &beacon) {
+                        for target in compute_broadcast_targets(lan_port, &lan_addrs) {
+                            let _ = disc_sock.send_to(&pkt, target).await;
+                        }
+                    }
+                }
+                recv_res = disc_sock.recv_from(&mut buf) => {
+                    if let Ok((n, src_addr)) = recv_res {
+                        let secret = {
+                            let nk = *plane.punch_network_key.read().await;
+                            let psk = *plane.network_psk.read().await;
+                            nk.unwrap_or(psk)
+                        };
+                        let now_sec = current_unix_sec();
+                        if let Ok(beacon) = decode_lan_beacon(&secret, &buf[..n], now_sec, MAX_LAN_BEACON_SKEW_SECS) {
+                            let _ = ingest_lan_beacon(&beacon, src_addr, local_node_id, &plane).await;
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
 /// Spawn the background rendezvous discovery, STUN probing, and `obf-punch` loop.
 pub fn spawn_rendezvous_loop(
     cfg: RendezvousClientConfig,
@@ -1366,10 +1707,7 @@ pub fn spawn_rendezvous_loop(
         let network_id_hex = network_id.to_hex();
         let local_node_id = node_keys.node_id();
         let x25519_pub_hex = hex::encode(node_keys.x25519_public());
-        let mut punch_rx = plane.punch_events_tx.subscribe();
         let mut policy_rx = plane.policy_broadcast_tx.subscribe();
-        let mut pending_by_token: HashMap<[u8; 16], PendingPunchPeer> = HashMap::new();
-        let mut selector = EndpointSelector::new();
 
         loop {
             plane.rendezvous_connected.store(false, Ordering::Relaxed);
@@ -1385,16 +1723,25 @@ pub fn spawn_rendezvous_loop(
                 STUN_PROBE_TIMEOUT,
             )
             .await;
+            *plane.local_nat_type.write().await = nat_type;
+            *plane.local_mapped_addr.write().await = mapped_addr;
             let mesh_cidr_v4 = *plane.mesh_cidr_v4.read().await;
-            let lan_addrs = collect_local_lan_addrs(&udp_sock, mesh_cidr_v4);
-            let local_payload = EndpointPayload {
+            let mut lan_addrs = collect_local_lan_addrs(&udp_sock, mesh_cidr_v4);
+            if let Some(ref pm) = *plane.port_mapping.read().await {
+                if !lan_addrs.contains(&pm.external_addr) {
+                    lan_addrs.push(pm.external_addr);
+                }
+            }
+            let mut last_lan_addrs = lan_addrs.clone();
+            let mut last_mapped_addr = mapped_addr;
+            let mut local_payload = EndpointPayload {
                 node_id: local_node_id.to_hex(),
                 x25519_pub_hex: x25519_pub_hex.clone(),
                 lan_addrs,
                 mapped_addr,
                 nat_type: format_nat_type(nat_type),
             };
-            let local_candidates = local_payload.candidate_addrs();
+            let mut local_candidates = local_payload.candidate_addrs();
             info!(
                 rendezvous = %cfg.rendezvous_addr,
                 mapped = ?mapped_addr,
@@ -1436,8 +1783,24 @@ pub fn spawn_rendezvous_loop(
                 DISCOVERY_INTERVAL,
             );
             discover_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let mut net_check_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                Duration::from_secs(5),
+            );
+            net_check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let stun_every = stun_refresh_interval();
+            let mut stun_refresh_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + stun_every,
+                stun_every,
+            );
+            stun_refresh_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
             let mut registered = false;
+            let mut sync_selector = EndpointSelector::new();
             let mut frame_buf = FrameBuffer::default();
+            let rdv_idle_timeout = Duration::from_secs(45);
 
             loop {
                 tokio::select! {
@@ -1448,27 +1811,89 @@ pub fn spawn_rendezvous_loop(
                             return;
                         }
                     }
-                    punch_ev = punch_rx.recv() => {
-                        match punch_ev {
-                            Ok((src_addr, token, kind)) => {
-                                if let Some(pending) = pending_by_token.get(&token).cloned() {
-                                    if kind == PROBE_KIND_ACK || kind == PROBE_KIND_SYN {
-                                        confirm_peer_endpoint(
-                                            &plane,
-                                            &udp_sock,
-                                            local_node_id,
-                                            &pending,
-                                            token,
-                                            kind,
-                                            src_addr,
-                                            &mut selector,
-                                        )
-                                        .await;
-                                    }
-                                }
+                    _ = net_check_tick.tick() => {
+                        let mesh_cidr_v4 = *plane.mesh_cidr_v4.read().await;
+                        let mut cur_lan = collect_local_lan_addrs(&udp_sock, mesh_cidr_v4);
+                        if let Some(ref pm) = *plane.port_mapping.read().await {
+                            if !cur_lan.contains(&pm.external_addr) {
+                                cur_lan.push(pm.external_addr);
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
+                        }
+                        if cur_lan != last_lan_addrs {
+                            info!(old = ?last_lan_addrs, new = ?cur_lan, "Local network interface addresses changed; re-registering");
+                            last_lan_addrs = cur_lan.clone();
+                            local_payload.lan_addrs = cur_lan;
+                            local_candidates = local_payload.candidate_addrs();
+                            notify_active_peers_on_wan_change(
+                                &local_node_id,
+                                &udp_sock,
+                                &plane,
+                                &probe_key,
+                            )
+                            .await;
+                            if registered {
+                                if send_registration(
+                                    &mut stream,
+                                    &node_keys,
+                                    &bucket_hex,
+                                    &ep_key,
+                                    &local_payload,
+                                ).await.is_err() {
+                                    break;
+                                }
+                                let _ = send_client_msg(
+                                    &mut stream,
+                                    &ClientMessage::ListNetworkPeers {
+                                        network_bucket: bucket_hex.clone(),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    _ = stun_refresh_tick.tick() => {
+                        let (new_mapped, new_nat) = probe_stun_via_shared_socket(
+                            &udp_sock,
+                            &plane.stun_waiters,
+                            cfg.rendezvous_addr.ip(),
+                            cfg.reflector_ports,
+                            STUN_PROBE_TIMEOUT,
+                        )
+                        .await;
+                        *plane.local_nat_type.write().await = new_nat;
+                        *plane.local_mapped_addr.write().await = new_mapped;
+                        if new_mapped != last_mapped_addr {
+                            info!(old = ?last_mapped_addr, new = ?new_mapped, "External mapped address changed; refreshing registration");
+                            last_mapped_addr = new_mapped;
+                            sync_selector = EndpointSelector::new();
+                            local_payload.mapped_addr = new_mapped;
+                            local_payload.nat_type = format_nat_type(new_nat);
+                            local_candidates = local_payload.candidate_addrs();
+                            notify_active_peers_on_wan_change(
+                                &local_node_id,
+                                &udp_sock,
+                                &plane,
+                                &probe_key,
+                            )
+                            .await;
+                            if registered {
+                                if send_registration(
+                                    &mut stream,
+                                    &node_keys,
+                                    &bucket_hex,
+                                    &ep_key,
+                                    &local_payload,
+                                ).await.is_err() {
+                                    break;
+                                }
+                                let _ = send_client_msg(
+                                    &mut stream,
+                                    &ClientMessage::ListNetworkPeers {
+                                        network_bucket: bucket_hex.clone(),
+                                    },
+                                )
+                                .await;
+                            }
                         }
                     }
                     pol_ev = policy_rx.recv() => {
@@ -1535,7 +1960,14 @@ pub fn spawn_rendezvous_loop(
                             break;
                         }
                     }
-                    recv_res = stream.recv_data() => {
+                    recv_res = tokio::time::timeout(rdv_idle_timeout, stream.recv_data()) => {
+                        let recv_res = match recv_res {
+                            Ok(r) => r,
+                            Err(_) => {
+                                warn!("Rendezvous TCP read idle timeout (45s); reconnecting");
+                                break;
+                            }
+                        };
                         match recv_res {
                             Ok(Some(raw)) => {
                                 frame_buf.push(&raw);
@@ -1567,12 +1999,9 @@ pub fn spawn_rendezvous_loop(
                                                 &local_node_id,
                                                 &local_candidates,
                                                 &ep_key,
-                                                &probe_key,
                                                 &mut stream,
-                                                &udp_sock,
                                                 &plane,
-                                                &mut pending_by_token,
-                                                &mut selector,
+                                                &mut sync_selector,
                                             )
                                             .await;
                                         }
@@ -1598,12 +2027,13 @@ pub fn spawn_rendezvous_loop(
                                             addrs.sort_by_key(|a| std::cmp::Reverse(EndpointTier::classify(*a).bonus()));
                                             if !addrs.is_empty() {
                                                 let genome = plane.active_obf_genome().await;
+                                                let mut tmp_selector = EndpointSelector::new();
                                                 spray_punch_syn_coordinated(
                                                     &udp_sock,
                                                     &addrs,
                                                     &probe_key,
                                                     &token,
-                                                    &mut selector,
+                                                    &mut tmp_selector,
                                                     genome.burst_count,
                                                     genome.iat_jitter_ms,
                                                 )
@@ -1813,5 +2243,27 @@ mod tests {
         // After the 8s grace window elapses with no active session, allow eviction so public fallback works.
         selector.mark_explored(peer, false, adopted_at + INCUMBENT_HANDSHAKE_GRACE + Duration::from_secs(1));
         assert!(selector.incumbent(&peer).is_none());
+    }
+
+    #[test]
+    fn clear_incumbent_drops_dead_endpoint_immediately() {
+        let mut selector = EndpointSelector::new();
+        let peer = NodeId::from_bytes([0x33; 32]);
+        let old_pub = PathFitness::evaluate("198.51.100.2:41821".parse().unwrap(), 0, 0);
+        let new_pub = PathFitness::evaluate("198.51.100.3:41821".parse().unwrap(), 100, 0);
+
+        selector.evaluate_candidate(peer, false, old_pub);
+        // While stale incumbent is present, unmeasured new_pub is rejected by hysteresis.
+        assert!(matches!(
+            selector.evaluate_candidate(peer, false, new_pub),
+            EndpointDecision::RejectedByHysteresis { .. }
+        ));
+        // After dead-link eviction clears incumbent, new_pub is adopted immediately.
+        selector.clear_incumbent(&peer);
+        assert!(matches!(
+            selector.evaluate_candidate(peer, false, new_pub),
+            EndpointDecision::Adopted(_)
+        ));
+        assert_eq!(selector.incumbent(&peer).unwrap().endpoint, new_pub.endpoint);
     }
 }

@@ -6,8 +6,8 @@ use core_identity::{
     RootKeyPair,
 };
 use core_mesh::{
-    ExitResolver, LinkMetrics, LinkStats, MeshError, MeshRouter, NodeClass, PolicySyncState,
-    SubnetPrefix,
+    ExitResolver, LinkMetrics, LinkStats, MeshError, MeshRouter, NeighborLink, NodeClass,
+    PolicySyncState, SubnetPrefix, TopologyLsa,
 };
 
 fn make_entry(kp: &NodeKeyPair, name: &str, roles: Vec<NodeRole>) -> NodeEntry {
@@ -375,4 +375,85 @@ fn dynamic_domestic_peer_relay_promotion_demotion_and_guards() {
     let after_loss = router.promote_dynamic_relays(120, 15.0);
     assert!(after_loss.is_empty());
     assert!(router.next_hop_for(&b).is_none());
+}
+
+#[test]
+fn unmeasured_link_not_promoted_and_relay_opt_out_excludes_peer_and_relay() {
+    let a = NodeKeyPair::generate().node_id();
+    let b = NodeKeyPair::generate().node_id();
+    let peer_r = NodeKeyPair::generate().node_id();
+    let domestic_relay = NodeKeyPair::generate().node_id();
+
+    let mut router = MeshRouter::new(a);
+    router.set_node_class(b, NodeClass::DomesticPeer);
+    router.set_node_class(peer_r, NodeClass::DomesticPeer);
+    router.set_node_class(domestic_relay, NodeClass::DomesticRelay);
+
+    // Link stats with sent/received packets but NO RTT sample (0ms default).
+    router.record_link_sent(a, peer_r, true);
+    router.record_link_received(a, peer_r, true, None);
+    router.upsert_bidirectional_link(peer_r, b, LinkMetrics::direct(20));
+
+    let unmeasured = router.link_stats(&a, &peer_r).expect("peer_r stats");
+    assert!(!unmeasured.has_rtt_sample());
+    assert_eq!(unmeasured.rtt_ewma_ms(), 0);
+    assert!(router.promote_dynamic_relays(120, 15.0).is_empty());
+    assert!(router.next_hop_for(&b).is_none());
+
+    // Recording a real RTT sample enables promotion.
+    router.record_link_received(a, peer_r, true, Some(18));
+    assert!(router.link_stats(&a, &peer_r).unwrap().has_rtt_sample());
+    assert_eq!(router.promote_dynamic_relays(120, 15.0), vec![peer_r]);
+    let via_peer = router.next_hop_for(&b).expect("route via peer_r");
+    assert_eq!(via_peer.next_hop, peer_r);
+
+    // Opting out peer_r immediately excludes it from active relays, promote_dynamic_relays, and transit.
+    assert!(!router.is_relay_opt_out(&peer_r));
+    router.set_relay_opt_out(peer_r, true);
+    assert!(router.is_relay_opt_out(&peer_r));
+    assert!(router.active_dynamic_relays().is_empty());
+    assert!(router.next_hop_for(&b).is_none());
+    assert!(router.promote_dynamic_relays(120, 15.0).is_empty());
+
+    // Opting out also blocks a DomesticRelay from transiting traffic.
+    router.upsert_bidirectional_link(a, domestic_relay, LinkMetrics::relay(10, 0));
+    router.upsert_bidirectional_link(domestic_relay, b, LinkMetrics::relay(10, 0));
+    assert_eq!(
+        router.next_hop_for(&b).expect("route via domestic_relay").next_hop,
+        domestic_relay
+    );
+    router.set_relay_opt_out(domestic_relay, true);
+    assert!(router.next_hop_for(&b).is_none());
+
+    // Clearing opt-out restores eligibility.
+    router.set_relay_opt_out(domestic_relay, false);
+    assert!(!router.is_relay_opt_out(&domestic_relay));
+    assert_eq!(
+        router.next_hop_for(&b).expect("restored route via domestic_relay").next_hop,
+        domestic_relay
+    );
+}
+
+#[test]
+fn topology_lsa_json_round_trip() {
+    let origin_kp = NodeKeyPair::generate();
+    let nbr_kp = NodeKeyPair::generate();
+    let lsa = TopologyLsa {
+        origin: origin_kp.node_id(),
+        origin_x25519_pub: origin_kp.x25519_public(),
+        seq: 42,
+        ttl: 4,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: true,
+        neighbors: vec![NeighborLink {
+            node_id: nbr_kp.node_id(),
+            x25519_pub: nbr_kp.x25519_public(),
+            rtt_ms: 23,
+            loss_bps: 150,
+        }],
+    };
+
+    let json = serde_json::to_string(&lsa).expect("serialize TopologyLsa");
+    let decoded: TopologyLsa = serde_json::from_str(&json).expect("deserialize TopologyLsa");
+    assert_eq!(decoded, lsa);
 }

@@ -2,9 +2,10 @@ use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 
 use core_identity::NodeId;
+use serde::{Deserialize, Serialize};
 
 /// Classification used to enforce domestic-only multi-hop routing invariants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeClass {
     /// Regular domestic client peer.
     DomesticPeer,
@@ -117,6 +118,10 @@ impl LinkStats {
         });
     }
 
+    pub fn has_rtt_sample(&self) -> bool {
+        self.rtt_ewma_ms.is_some()
+    }
+
     pub fn rtt_ewma_ms(&self) -> u32 {
         self.rtt_ewma_ms
             .map(|v| v.round().max(0.0) as u32)
@@ -173,6 +178,25 @@ pub struct RouteNextHop {
     pub via_relay: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeighborLink {
+    pub node_id: NodeId,
+    pub x25519_pub: [u8; 32],
+    pub rtt_ms: u32,
+    pub loss_bps: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopologyLsa {
+    pub origin: NodeId,
+    pub origin_x25519_pub: [u8; 32],
+    pub seq: u64,
+    pub ttl: u8,
+    pub node_class: NodeClass,
+    pub can_relay: bool,
+    pub neighbors: Vec<NeighborLink>,
+}
+
 #[derive(Clone, Eq, PartialEq)]
 struct QueueEntry {
     cost: u64,
@@ -204,6 +228,7 @@ pub struct MeshRouter {
     adj: HashMap<NodeId, HashMap<NodeId, LinkMetrics>>,
     link_stats: HashMap<(NodeId, NodeId), LinkStats>,
     revoked: BTreeSet<NodeId>,
+    relay_opt_out: BTreeSet<NodeId>,
     allow_overseas_relay: bool,
     dynamic_peer_relay_enabled: bool,
     dynamic_relays: BTreeSet<NodeId>,
@@ -219,6 +244,7 @@ impl MeshRouter {
             adj: HashMap::new(),
             link_stats: HashMap::new(),
             revoked: BTreeSet::new(),
+            relay_opt_out: BTreeSet::new(),
             allow_overseas_relay: false,
             dynamic_peer_relay_enabled: true,
             dynamic_relays: BTreeSet::new(),
@@ -235,6 +261,19 @@ impl MeshRouter {
 
     pub fn set_revoked_nodes(&mut self, revoked: BTreeSet<NodeId>) {
         self.revoked = revoked;
+    }
+
+    pub fn set_relay_opt_out(&mut self, node: NodeId, opt_out: bool) {
+        if opt_out {
+            self.relay_opt_out.insert(node);
+            self.dynamic_relays.remove(&node);
+        } else {
+            self.relay_opt_out.remove(&node);
+        }
+    }
+
+    pub fn is_relay_opt_out(&self, node: &NodeId) -> bool {
+        self.relay_opt_out.contains(node)
     }
 
     pub fn set_allow_overseas_relay(&mut self, allow: bool) {
@@ -256,7 +295,10 @@ impl MeshRouter {
         let mut promoted = BTreeSet::new();
         if let Some(neighbors) = self.adj.get(&self.local_node) {
             for &peer in neighbors.keys() {
-                if peer == self.local_node || self.revoked.contains(&peer) {
+                if peer == self.local_node
+                    || self.revoked.contains(&peer)
+                    || self.relay_opt_out.contains(&peer)
+                {
                     continue;
                 }
                 if self.node_class(&peer) != NodeClass::DomesticPeer {
@@ -269,6 +311,9 @@ impl MeshRouter {
                 let Some(stats) = stats else {
                     continue;
                 };
+                if !stats.has_rtt_sample() {
+                    continue;
+                }
                 let loss_pct = stats.loss_ratio() * 100.0;
                 if stats.rtt_ewma_ms() <= max_rtt_ms && loss_pct <= f64::from(max_loss_pct) {
                     promoted.insert(peer);
@@ -378,7 +423,7 @@ impl MeshRouter {
     }
 
     fn can_transit(&self, node: &NodeId) -> bool {
-        if self.revoked.contains(node) {
+        if self.revoked.contains(node) || self.relay_opt_out.contains(node) {
             return false;
         }
         match self.node_class(node) {

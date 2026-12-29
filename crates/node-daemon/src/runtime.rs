@@ -8,24 +8,29 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, SignedPolicyDocument, VirtualAddrs};
-use core_mesh::{ExitResolver, LinkMetrics, MeshRouter};
+use core_mesh::{ExitResolver, LinkMetrics, MeshRouter, NeighborLink, NodeClass, TopologyLsa};
 use core_nat::{
-    decode_obf_punch_probe, encode_obf_punch_probe, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
+    decode_obf_punch_probe, encode_obf_punch_probe, NatType, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
     PROBE_KIND_SYN, STUN_MAGIC_COOKIE,
 };
+use core_nat::portmap::PortMapping;
 use core_netstack::{MagicDnsRegistry, DEFAULT_MAGIC_DNS_SUFFIX};
 use core_obfudp::{
     respond_handshake, EvolutionaryEngine, FitnessSample, FrameType, InitiatorHandshake, ObfConfig,
     ObfGenome, ParetoEvolutionEngine, RelayPacket, SessionTable, UdpHopConfig, UdpHopSchedule,
 };
 use core_tun::{TunDevice, WindowsExitRouteGuard};
+use serde::{Deserialize, Serialize};
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, oneshot, watch, Mutex, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, trace, warn};
 
 use crate::config::StaticPeerSpec;
-use crate::rendezvous_client::{EndpointTier, PathFitness};
+use crate::rendezvous_client::{
+    collect_local_lan_addrs, deterministic_pair_token, format_nat_type, parse_nat_type,
+    EndpointTier, PathFitness,
+};
 
 /// Default hop limit for domestic `FrameType::RelayForward` packets.
 pub const DEFAULT_RELAY_TTL: u8 = 8;
@@ -57,6 +62,144 @@ pub fn build_obf_punch_probe(key: &[u8; 32], kind: u8, token: &[u8; 16]) -> Vec<
 /// Wire prefix for `FrameType::Control` policy gossip payloads (`b"VMPOL1" || json(SignedPolicyDocument)`).
 pub const POLICY_GOSSIP_MAGIC: &[u8; 6] = b"VMPOL1";
 
+/// Wire prefix for `FrameType::Control` topology LSA gossip payloads (`b"VMTOP1" || json(TopologyLsa)`).
+pub const TOPOLOGY_GOSSIP_MAGIC: &[u8; 6] = b"VMTOP1";
+
+/// Wire prefix for `FrameType::Control` in-band hole-punch coordination payloads (`b"VMPCH1" || json(InbandPunchCoord)`).
+pub const INBAND_PUNCH_MAGIC: &[u8; 6] = b"VMPCH1";
+
+/// 9-byte `FrameType::Keepalive` bidirectional Ping/Pong tags (`[tag || tx_mono_us_le]`).
+pub const KEEPALIVE_PING_TAG: u8 = 0x01;
+pub const KEEPALIVE_PONG_TAG: u8 = 0x02;
+
+/// Default hop limit for flooded `VMTOP1` topology LSAs.
+pub const DEFAULT_TOPOLOGY_LSA_HOP_TTL: u8 = 4;
+
+/// Default hop limit for forwarded `VMPCH1` in-band punch coordination frames.
+pub const DEFAULT_INBAND_PUNCH_TTL: u8 = 4;
+
+/// Default remote LSA expiry window.
+pub const TOPOLOGY_LSA_TTL_SECS: u64 = 45;
+
+/// Default dead-link silence eviction threshold (override with `VEILMESH_DEAD_LINK_SECS`).
+pub const DEFAULT_DEAD_LINK_SECS: u64 = 15;
+
+/// Default base backoff for Connect-Fast-Then-Upgrade loop (override with `VEILMESH_UPGRADE_BASE_SECS`).
+pub const DEFAULT_UPGRADE_BASE_SECS: u64 = 15;
+
+/// Command sent to the permanent `spawn_punch_coordinator_loop`.
+#[derive(Debug, Clone)]
+pub enum PunchCoordCmd {
+    RegisterAndSpray {
+        peer_id: NodeId,
+        x25519_pub: [u8; 32],
+        token: [u8; 16],
+        candidates: Vec<SocketAddr>,
+        nat_type: NatType,
+    },
+}
+
+/// In-band direct-upgrade hole-punch coordination message carried over domestic relay paths.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InbandPunchCoord {
+    pub from: NodeId,
+    pub target: NodeId,
+    pub from_x25519_pub: [u8; 32],
+    pub token: [u8; 16],
+    pub candidates: Vec<String>,
+    pub nat_type: String,
+    pub is_reply: bool,
+    pub ttl: u8,
+}
+
+/// Encode a `TopologyLsa` into a `FrameType::Control` gossip payload.
+pub fn encode_topology_lsa_frame(lsa: &TopologyLsa) -> Option<Vec<u8>> {
+    let body = serde_json::to_vec(lsa).ok()?;
+    let mut out = Vec::with_capacity(TOPOLOGY_GOSSIP_MAGIC.len() + body.len());
+    out.extend_from_slice(TOPOLOGY_GOSSIP_MAGIC);
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Decode a `FrameType::Control` gossip payload into a `TopologyLsa`.
+pub fn decode_topology_lsa_frame(payload: &[u8]) -> Option<TopologyLsa> {
+    let rest = payload.strip_prefix(TOPOLOGY_GOSSIP_MAGIC)?;
+    serde_json::from_slice(rest).ok()
+}
+
+/// Encode an `InbandPunchCoord` into a `FrameType::Control` payload.
+pub fn encode_inband_punch_frame(coord: &InbandPunchCoord) -> Option<Vec<u8>> {
+    let body = serde_json::to_vec(coord).ok()?;
+    let mut out = Vec::with_capacity(INBAND_PUNCH_MAGIC.len() + body.len());
+    out.extend_from_slice(INBAND_PUNCH_MAGIC);
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Decode a `FrameType::Control` payload into an `InbandPunchCoord`.
+pub fn decode_inband_punch_frame(payload: &[u8]) -> Option<InbandPunchCoord> {
+    let rest = payload.strip_prefix(INBAND_PUNCH_MAGIC)?;
+    serde_json::from_slice(rest).ok()
+}
+
+/// Tracks received `VMTOP1` topology LSAs for dedupe, flooding, and expiry.
+#[derive(Debug, Default)]
+pub struct TopologyGossipState {
+    pub local_seq: u64,
+    pub last_seq: HashMap<NodeId, u64>,
+    pub last_seen: HashMap<NodeId, Instant>,
+    pub last_lsa: HashMap<NodeId, TopologyLsa>,
+    pub last_neighbors: Vec<NeighborLink>,
+}
+
+fn dead_link_timeout() -> Duration {
+    let secs = std::env::var("VEILMESH_DEAD_LINK_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 1)
+        .unwrap_or(DEFAULT_DEAD_LINK_SECS);
+    Duration::from_secs(secs)
+}
+
+fn upgrade_base_secs() -> u64 {
+    std::env::var("VEILMESH_UPGRADE_BASE_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s >= 1)
+        .unwrap_or(DEFAULT_UPGRADE_BASE_SECS)
+}
+
+fn upgrade_backoff_secs(attempt: u32, base_secs: u64) -> u64 {
+    let mult = match attempt {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        3 => 8,
+        _ => 20,
+    };
+    base_secs.saturating_mul(mult).min(300)
+}
+
+fn encode_keepalive_probe(tag: u8, mono_us: u64) -> [u8; 9] {
+    let mut out = [0u8; 9];
+    out[0] = tag;
+    out[1..9].copy_from_slice(&mono_us.to_le_bytes());
+    out
+}
+
+fn decode_keepalive_probe(payload: &[u8]) -> Option<(u8, u64)> {
+    if payload.len() != 9 {
+        return None;
+    }
+    let tag = payload[0];
+    if tag != KEEPALIVE_PING_TAG && tag != KEEPALIVE_PONG_TAG {
+        return None;
+    }
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&payload[1..9]);
+    Some((tag, u64::from_le_bytes(bytes)))
+}
+
 /// Broadcast event emitted when the local node accepts a new `SignedPolicyDocument`.
 #[derive(Debug, Clone)]
 pub struct PolicySyncEvent {
@@ -87,8 +230,14 @@ const PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval for initiating Noise_IK handshakes toward disconnected static peers.
 const HANDSHAKE_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Interval for emitting keepalive frames on active sessions to maintain NAT mappings.
-const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Interval for emitting keepalive Ping frames on active sessions to maintain NAT mappings and measure RTT.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Interval for broadcasting local `VMTOP1` topology LSAs.
+const TOPOLOGY_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Interval for checking relayed routes for Connect-Fast-Then-Upgrade direct punching.
+const UPGRADE_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// TTL for pending outbound handshake state awaiting a matching `H2` response.
 const PENDING_HANDSHAKE_TTL: Duration = Duration::from_secs(15);
@@ -123,6 +272,8 @@ pub struct RuntimeMetricsSnapshot {
     pub rx_packets: u64,
     pub relayed_packets: u64,
     pub roamed_events: u64,
+    pub relay_refused: u64,
+    pub lan_discovered_peers: u64,
     pub active_sessions: usize,
     pub rtt_ewma_ms: u32,
 }
@@ -134,6 +285,8 @@ pub struct RuntimeMetrics {
     pub rx_packets: AtomicU64,
     pub relayed_packets: AtomicU64,
     pub roamed_events: AtomicU64,
+    pub relay_refused: AtomicU64,
+    pub lan_discovered_peers: AtomicU64,
     pub active_sessions: AtomicUsize,
     pub rtt_ewma_ms: AtomicU32,
 }
@@ -149,6 +302,8 @@ impl RuntimeMetrics {
             rx_packets: self.rx_packets.load(Ordering::Relaxed),
             relayed_packets: self.relayed_packets.load(Ordering::Relaxed),
             roamed_events: self.roamed_events.load(Ordering::Relaxed),
+            relay_refused: self.relay_refused.load(Ordering::Relaxed),
+            lan_discovered_peers: self.lan_discovered_peers.load(Ordering::Relaxed),
             active_sessions: self.active_sessions.load(Ordering::Relaxed),
             rtt_ewma_ms: self.rtt_ewma_ms.load(Ordering::Relaxed),
         }
@@ -231,6 +386,17 @@ pub struct SharedDataPlane {
     pub udp_hop: Arc<RwLock<Option<UdpHopSchedule>>>,
     pub magic_dns: Arc<RwLock<MagicDnsRegistry>>,
     pub peer_relay_max_rtt_ms: Arc<AtomicU32>,
+    pub node_class: Arc<RwLock<NodeClass>>,
+    pub disable_peer_relay: Arc<AtomicBool>,
+    pub port_mapping: Arc<RwLock<Option<PortMapping>>>,
+    pub discovered_pubkeys: Arc<RwLock<HashMap<[u8; 32], StaticPeerSpec>>>,
+    pub punch_cmd_tx: mpsc::Sender<PunchCoordCmd>,
+    pub punch_cmd_rx: Arc<Mutex<Option<mpsc::Receiver<PunchCoordCmd>>>>,
+    pub local_nat_type: Arc<RwLock<NatType>>,
+    pub local_mapped_addr: Arc<RwLock<Option<SocketAddr>>>,
+    pub peer_last_seen: Arc<RwLock<HashMap<NodeId, Instant>>>,
+    pub local_x25519_pub: Arc<RwLock<[u8; 32]>>,
+    pub topology_gossip: Arc<Mutex<TopologyGossipState>>,
 }
 
 impl SharedDataPlane {
@@ -268,6 +434,7 @@ impl SharedDataPlane {
         let (punch_events_tx, _) = broadcast::channel(64);
         let (policy_broadcast_tx, _) = broadcast::channel(32);
         let (inbound_policy_tx, _) = broadcast::channel(32);
+        let (punch_cmd_tx, punch_cmd_rx) = mpsc::channel(128);
         Self {
             sessions: Arc::new(Mutex::new(SessionTable::new(obf_cfg))),
             router: Arc::new(RwLock::new(MeshRouter::new(local_node_id))),
@@ -302,6 +469,17 @@ impl SharedDataPlane {
             peer_relay_max_rtt_ms: Arc::new(AtomicU32::new(
                 crate::config::DEFAULT_PEER_RELAY_MAX_RTT_MS,
             )),
+            node_class: Arc::new(RwLock::new(NodeClass::DomesticPeer)),
+            disable_peer_relay: Arc::new(AtomicBool::new(false)),
+            port_mapping: Arc::new(RwLock::new(None)),
+            discovered_pubkeys: Arc::new(RwLock::new(HashMap::new())),
+            punch_cmd_tx,
+            punch_cmd_rx: Arc::new(Mutex::new(Some(punch_cmd_rx))),
+            local_nat_type: Arc::new(RwLock::new(NatType::Unknown)),
+            local_mapped_addr: Arc::new(RwLock::new(None)),
+            peer_last_seen: Arc::new(RwLock::new(HashMap::new())),
+            local_x25519_pub: Arc::new(RwLock::new([0u8; 32])),
+            topology_gossip: Arc::new(Mutex::new(TopologyGossipState::default())),
         }
     }
 
@@ -588,6 +766,23 @@ async fn run_pump_loop<T: TunDevice + 'static>(
     );
     keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    let mut topology_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + TOPOLOGY_GOSSIP_INTERVAL,
+        TOPOLOGY_GOSSIP_INTERVAL,
+    );
+    topology_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut upgrade_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + UPGRADE_CHECK_INTERVAL,
+        UPGRADE_CHECK_INTERVAL,
+    );
+    upgrade_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mono_epoch = Instant::now();
+    let dead_link_dur = dead_link_timeout();
+    let upg_base = upgrade_base_secs();
+    let mut upgrade_state: HashMap<NodeId, (u32, Instant)> = HashMap::new();
+
     let mut policy_rx = plane.policy_broadcast_tx.subscribe();
     let mut last_gossiped_epoch: u64 = 0;
 
@@ -623,6 +818,15 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                 pending.retain(|p| now.duration_since(p.created_at) < PENDING_HANDSHAKE_TTL);
                 drop(pending);
 
+                // Dead-link eviction after dead_link_dur silence (atomic cleanup + emit fresh VMTOP1).
+                let evicted = evict_dead_links(local_node_id, &plane, dead_link_dur, now).await;
+                // Expire remote LSAs older than TOPOLOGY_LSA_TTL_SECS.
+                expire_stale_lsas(&plane, now).await;
+
+                if !evicted.is_empty() {
+                    broadcast_local_topology_lsa(local_node_id, &udp_sock, &plane, true).await;
+                }
+
                 let max_rtt_ms = plane.peer_relay_max_rtt_ms.load(Ordering::Relaxed);
                 plane
                     .router
@@ -634,7 +838,20 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                 initiate_missing_peer_handshakes(local_node_id, &udp_sock, &plane).await;
             }
             _ = keepalive_tick.tick() => {
-                send_active_keepalives(&udp_sock, &plane).await;
+                send_active_keepalives(&udp_sock, &plane, mono_epoch).await;
+            }
+            _ = topology_tick.tick() => {
+                broadcast_local_topology_lsa(local_node_id, &udp_sock, &plane, false).await;
+            }
+            _ = upgrade_tick.tick() => {
+                run_direct_upgrade_tick(
+                    local_node_id,
+                    &udp_sock,
+                    &plane,
+                    &mut upgrade_state,
+                    upg_base,
+                )
+                .await;
             }
             ev = policy_rx.recv() => {
                 match ev {
@@ -677,6 +894,7 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                             &mut tun,
                             &udp_sock,
                             &plane,
+                            mono_epoch,
                         ).await;
                     }
                     Ok(_) => {}
@@ -821,7 +1039,7 @@ async fn gossip_policy_to_active_peers(
     }
 }
 
-async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
+async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane, mono_epoch: Instant) {
     let peer_ids: Vec<[u8; 32]> = {
         let map = plane.known_peers.read().await;
         map.values().map(|p| *p.node_id.as_bytes()).collect()
@@ -830,18 +1048,389 @@ async fn send_active_keepalives(udp_sock: &UdpSocket, plane: &SharedDataPlane) {
         return;
     }
 
+    let now_us = mono_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let ping_payload = encode_keepalive_probe(KEEPALIVE_PING_TAG, now_us);
+
     for peer_id in peer_ids {
         let frame_res = {
             let mut table = plane.sessions.lock().await;
             if table.active_receiver_index(&peer_id).is_none() {
                 continue;
             }
-            table.encrypt_for_peer(&peer_id, FrameType::Keepalive, &[])
+            table.encrypt_for_peer(&peer_id, FrameType::Keepalive, &ping_payload)
         };
         if let Ok((addr, frame)) = frame_res {
             let send_addr = resolve_peer_send_addr(plane, NodeId::from_bytes(peer_id), addr).await;
             let _ = udp_sock.send_to(&frame, send_addr).await;
         }
+    }
+}
+
+async fn is_relay_forwarding_allowed(plane: &SharedDataPlane) -> bool {
+    let class = *plane.node_class.read().await;
+    let disable = plane.disable_peer_relay.load(Ordering::Relaxed);
+    match class {
+        NodeClass::OverseasRendezvous => false,
+        NodeClass::DomesticPeer if disable => false,
+        _ => true,
+    }
+}
+
+async fn register_discovered_node(
+    plane: &SharedDataPlane,
+    node_id: NodeId,
+    x25519_pub: [u8; 32],
+    hint_addr: Option<SocketAddr>,
+) {
+    let revoked = {
+        let r = plane.revoked_nodes.read().await;
+        r.contains(&node_id.to_hex())
+    };
+    if revoked {
+        return;
+    }
+    let psk = *plane.network_psk.read().await;
+    let net_id = NetworkId(psk);
+    let cidr = *plane.mesh_cidr_v4.read().await;
+    let addrs = VirtualAddrs::derive_in_cidr(&net_id, &node_id, cidr);
+    {
+        let mut ip_map = plane.ip_to_node.write().await;
+        ip_map.insert(IpAddr::V4(addrs.ipv4), node_id);
+        ip_map.insert(IpAddr::V6(addrs.ipv6), node_id);
+    }
+    plane.register_magic_dns_peer(&node_id, addrs.ipv4).await;
+    let addr = hint_addr.unwrap_or_else(|| "0.0.0.0:0".parse().expect("valid zero addr"));
+    let mut disc = plane.discovered_pubkeys.write().await;
+    disc.entry(x25519_pub)
+        .and_modify(|existing| {
+            if existing.addr.port() == 0 && addr.port() != 0 {
+                existing.addr = addr;
+            }
+        })
+        .or_insert(StaticPeerSpec {
+            node_id,
+            x25519_pub,
+            addr,
+        });
+}
+
+async fn build_local_candidates(udp_sock: &UdpSocket, plane: &SharedDataPlane) -> Vec<String> {
+    let mesh_cidr_v4 = *plane.mesh_cidr_v4.read().await;
+    let mut addrs = collect_local_lan_addrs(udp_sock, mesh_cidr_v4);
+    if let Some(mapped) = *plane.local_mapped_addr.read().await {
+        if !addrs.contains(&mapped) {
+            addrs.push(mapped);
+        }
+    }
+    if let Some(ref pm) = *plane.port_mapping.read().await {
+        if !addrs.contains(&pm.external_addr) {
+            addrs.push(pm.external_addr);
+        }
+    }
+    addrs.sort_by_key(|a| std::cmp::Reverse(EndpointTier::classify(*a).bonus()));
+    addrs.into_iter().map(|a| a.to_string()).collect()
+}
+
+async fn collect_local_neighbor_links(
+    local_node_id: NodeId,
+    plane: &SharedDataPlane,
+) -> Vec<NeighborLink> {
+    let known: Vec<StaticPeerSpec> = {
+        let map = plane.known_peers.read().await;
+        map.values().cloned().collect()
+    };
+    let active_ids: Vec<StaticPeerSpec> = {
+        let table = plane.sessions.lock().await;
+        known
+            .into_iter()
+            .filter(|p| table.active_receiver_index(p.node_id.as_bytes()).is_some())
+            .collect()
+    };
+    let router = plane.router.read().await;
+    let mut out = Vec::with_capacity(active_ids.len());
+    for peer in active_ids {
+        let stats = router
+            .link_stats(&local_node_id, &peer.node_id)
+            .or_else(|| router.link_stats(&peer.node_id, &local_node_id));
+        let (rtt_ms, loss_bps) = stats
+            .map(|s| (s.rtt_ewma_ms(), s.loss_bps()))
+            .unwrap_or((0, 0));
+        out.push(NeighborLink {
+            node_id: peer.node_id,
+            x25519_pub: peer.x25519_pub,
+            rtt_ms,
+            loss_bps,
+        });
+    }
+    out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+    out
+}
+
+/// Broadcast a local `VMTOP1` topology LSA to all active peers.
+/// When `force` is false, broadcasts periodically; when neighbor list changes, increments `seq`.
+pub async fn broadcast_local_topology_lsa(
+    local_node_id: NodeId,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+    force: bool,
+) {
+    let neighbors = collect_local_neighbor_links(local_node_id, plane).await;
+    let node_class = *plane.node_class.read().await;
+    let disable_relay = plane.disable_peer_relay.load(Ordering::Relaxed);
+    let can_relay = match node_class {
+        NodeClass::OverseasRendezvous => false,
+        NodeClass::DomesticPeer => !disable_relay,
+        NodeClass::DomesticRelay => true,
+    };
+    let origin_x25519_pub = *plane.local_x25519_pub.read().await;
+
+    let seq = {
+        let mut g = plane.topology_gossip.lock().await;
+        let changed = g.last_neighbors != neighbors;
+        if !force && !changed && neighbors.is_empty() {
+            return;
+        }
+        g.local_seq = g.local_seq.saturating_add(1);
+        g.last_neighbors = neighbors.clone();
+        g.local_seq
+    };
+
+    let lsa = TopologyLsa {
+        origin: local_node_id,
+        origin_x25519_pub,
+        seq,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL,
+        node_class,
+        can_relay,
+        neighbors,
+    };
+    let Some(payload) = encode_topology_lsa_frame(&lsa) else {
+        return;
+    };
+
+    let active_peer_ids: Vec<[u8; 32]> = {
+        let map = plane.known_peers.read().await;
+        map.values().map(|p| *p.node_id.as_bytes()).collect()
+    };
+    for peer_id in active_peer_ids {
+        let frame_res = {
+            let mut table = plane.sessions.lock().await;
+            if table.active_receiver_index(&peer_id).is_none() {
+                continue;
+            }
+            table.encrypt_for_peer(&peer_id, FrameType::Control, &payload)
+        };
+        if let Ok((addr, frame)) = frame_res {
+            let send_addr = resolve_peer_send_addr(plane, NodeId::from_bytes(peer_id), addr).await;
+            let _ = udp_sock.send_to(&frame, send_addr).await;
+        }
+    }
+}
+
+async fn flood_topology_lsa(
+    lsa: &TopologyLsa,
+    exclude_peer: NodeId,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+) {
+    if lsa.ttl <= 1 {
+        return;
+    }
+    let mut forwarded = lsa.clone();
+    forwarded.ttl = forwarded.ttl.saturating_sub(1);
+    let Some(payload) = encode_topology_lsa_frame(&forwarded) else {
+        return;
+    };
+    let peer_ids: Vec<[u8; 32]> = {
+        let map = plane.known_peers.read().await;
+        map.values()
+            .filter(|p| p.node_id != exclude_peer && p.node_id != lsa.origin)
+            .map(|p| *p.node_id.as_bytes())
+            .collect()
+    };
+    for peer_id in peer_ids {
+        let frame_res = {
+            let mut table = plane.sessions.lock().await;
+            if table.active_receiver_index(&peer_id).is_none() {
+                continue;
+            }
+            table.encrypt_for_peer(&peer_id, FrameType::Control, &payload)
+        };
+        if let Ok((addr, frame)) = frame_res {
+            let send_addr = resolve_peer_send_addr(plane, NodeId::from_bytes(peer_id), addr).await;
+            let _ = udp_sock.send_to(&frame, send_addr).await;
+        }
+    }
+}
+
+async fn evict_dead_links(
+    local_node_id: NodeId,
+    plane: &SharedDataPlane,
+    timeout: Duration,
+    now: Instant,
+) -> Vec<NodeId> {
+    let stale_peers: Vec<NodeId> = {
+        let seen = plane.peer_last_seen.read().await;
+        seen.iter()
+            .filter(|(_, ts)| now.saturating_duration_since(**ts) >= timeout)
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    if stale_peers.is_empty() {
+        return Vec::new();
+    }
+    for peer in &stale_peers {
+        {
+            let mut r = plane.router.write().await;
+            r.remove_link(&local_node_id, peer);
+            r.remove_link(peer, &local_node_id);
+        }
+        {
+            let mut table = plane.sessions.lock().await;
+            table.remove_peer(peer.as_bytes());
+            plane
+                .metrics
+                .active_sessions
+                .store(table.active_session_count(), Ordering::Relaxed);
+        }
+        plane.peer_endpoints.write().await.remove(peer);
+        plane.peer_last_seen.write().await.remove(peer);
+        // When rendezvous is active, drop the evicted peer from known_peers so periodic
+        // H1 handshake retries do not keep refreshing stale Linux nf_conntrack entries
+        // and defeat FAILED_PUNCH_BACKOFF; the punch coordinator re-adds it on confirm.
+        if plane.rendezvous_connected.load(Ordering::Relaxed) {
+            plane.known_peers.write().await.retain(|_, s| s.node_id != *peer);
+        }
+        info!(peer = %peer, "Evicted dead link after silence timeout");
+    }
+    stale_peers
+}
+
+async fn expire_stale_lsas(plane: &SharedDataPlane, now: Instant) {
+    let ttl = Duration::from_secs(TOPOLOGY_LSA_TTL_SECS);
+    let expired: Vec<(NodeId, TopologyLsa)> = {
+        let mut g = plane.topology_gossip.lock().await;
+        let ids: Vec<NodeId> = g
+            .last_seen
+            .iter()
+            .filter(|(_, ts)| now.saturating_duration_since(**ts) >= ttl)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut removed = Vec::new();
+        for id in ids {
+            g.last_seen.remove(&id);
+            if let Some(lsa) = g.last_lsa.remove(&id) {
+                removed.push((id, lsa));
+            }
+        }
+        removed
+    };
+    if expired.is_empty() {
+        return;
+    }
+    let mut r = plane.router.write().await;
+    for (origin, lsa) in expired {
+        for n in &lsa.neighbors {
+            r.remove_link(&origin, &n.node_id);
+            r.remove_link(&n.node_id, &origin);
+        }
+    }
+}
+
+async fn send_inband_punch_coord(
+    next_hop: NodeId,
+    coord: &InbandPunchCoord,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+) {
+    let Some(payload) = encode_inband_punch_frame(coord) else {
+        return;
+    };
+    let frame_res = {
+        let mut table = plane.sessions.lock().await;
+        table.encrypt_for_peer(next_hop.as_bytes(), FrameType::Control, &payload)
+    };
+    if let Ok((addr, frame)) = frame_res {
+        let send_addr = resolve_peer_send_addr(plane, next_hop, addr).await;
+        let _ = udp_sock.send_to(&frame, send_addr).await;
+    }
+}
+
+async fn run_direct_upgrade_tick(
+    local_node_id: NodeId,
+    udp_sock: &UdpSocket,
+    plane: &SharedDataPlane,
+    upgrade_state: &mut HashMap<NodeId, (u32, Instant)>,
+    base_secs: u64,
+) {
+    let candidate_peers: Vec<(NodeId, [u8; 32])> = {
+        let mut map: HashMap<NodeId, [u8; 32]> = HashMap::new();
+        for p in plane.known_peers.read().await.values() {
+            map.insert(p.node_id, p.x25519_pub);
+        }
+        for p in plane.discovered_pubkeys.read().await.values() {
+            map.entry(p.node_id).or_insert(p.x25519_pub);
+        }
+        map.into_iter().collect()
+    };
+    if candidate_peers.is_empty() {
+        return;
+    }
+
+    let now = Instant::now();
+    let mut local_candidates: Option<Vec<String>> = None;
+    let local_x25519_pub = *plane.local_x25519_pub.read().await;
+    let local_nat = format_nat_type(*plane.local_nat_type.read().await);
+
+    for (peer_id, _peer_pub) in candidate_peers {
+        if peer_id == local_node_id {
+            continue;
+        }
+        let route = {
+            let r = plane.router.read().await;
+            r.select_domestic_path(&peer_id, false)
+        };
+        let Some(route) = route else {
+            continue;
+        };
+        if !route.via_relay {
+            upgrade_state.remove(&peer_id);
+            continue;
+        }
+        if let Some((attempt, last_sent)) = upgrade_state.get(&peer_id).copied() {
+            let wait = Duration::from_secs(upgrade_backoff_secs(attempt, base_secs));
+            if now.saturating_duration_since(last_sent) < wait {
+                continue;
+            }
+        }
+        let cands = match local_candidates.as_ref() {
+            Some(c) => c.clone(),
+            None => {
+                let c = build_local_candidates(udp_sock, plane).await;
+                local_candidates = Some(c.clone());
+                c
+            }
+        };
+        let token = deterministic_pair_token(&local_node_id, &peer_id);
+        let coord = InbandPunchCoord {
+            from: local_node_id,
+            target: peer_id,
+            from_x25519_pub: local_x25519_pub,
+            token,
+            candidates: cands,
+            nat_type: local_nat.clone(),
+            is_reply: false,
+            ttl: DEFAULT_INBAND_PUNCH_TTL,
+        };
+        send_inband_punch_coord(route.next_hop, &coord, udp_sock, plane).await;
+        let next_attempt = upgrade_state.get(&peer_id).map(|(a, _)| a + 1).unwrap_or(1);
+        upgrade_state.insert(peer_id, (next_attempt, now));
+        debug!(
+            peer = %peer_id,
+            via = %route.next_hop,
+            attempt = next_attempt,
+            "Sent VMPCH1 in-band direct-upgrade coordination over relay"
+        );
     }
 }
 
@@ -877,6 +1466,10 @@ async fn register_established_peer(
         let mut r = plane.router.write().await;
         r.upsert_bidirectional_link(local_node_id, peer_node_id, LinkMetrics::direct(0));
         r.record_link_received(peer_node_id, local_node_id, true, None);
+    }
+    {
+        let mut seen = plane.peer_last_seen.write().await;
+        seen.insert(peer_node_id, Instant::now());
     }
     {
         let mut ep_map = plane.peer_endpoints.write().await;
@@ -979,7 +1572,7 @@ async fn handle_tun_outbound(
                 plane.metrics.relayed_packets.fetch_add(1, Ordering::Relaxed);
             }
             let mut r = plane.router.write().await;
-            r.record_link_sent(local_node_id, next_hop, !route.via_relay);
+            r.record_link_sent(local_node_id, next_hop, true);
         }
         Err(e) => {
             trace!(error = %e, %next_hop, "No active ObfUDP session for next hop");
@@ -994,6 +1587,7 @@ async fn handle_udp_inbound<T: TunDevice>(
     tun: &mut T,
     udp_sock: &UdpSocket,
     plane: &SharedDataPlane,
+    mono_epoch: Instant,
 ) {
     let sessions = &plane.sessions;
     let router = &plane.router;
@@ -1055,9 +1649,31 @@ async fn handle_udp_inbound<T: TunDevice>(
                         let map = plane.known_peers.read().await;
                         map.get(&initiator_x25519_pub).cloned()
                     };
-                    let Some(peer) = known_peer else {
-                        trace!(%src_addr, "Dropped H1 handshake from unknown peer pubkey");
-                        return;
+                    let peer = if let Some(p) = known_peer {
+                        p
+                    } else {
+                        let disc = {
+                            let map = plane.discovered_pubkeys.read().await;
+                            map.get(&initiator_x25519_pub).cloned()
+                        };
+                        let Some(d) = disc else {
+                            trace!(%src_addr, "Dropped H1 handshake from unknown peer pubkey");
+                            return;
+                        };
+                        let revoked = plane.revoked_nodes.read().await;
+                        if revoked.contains(&d.node_id.to_hex()) {
+                            trace!(peer = %d.node_id, "Dropped H1 handshake from revoked discovered peer");
+                            return;
+                        }
+                        drop(revoked);
+                        let mut promoted = d;
+                        promoted.addr = src_addr;
+                        plane
+                            .known_peers
+                            .write()
+                            .await
+                            .insert(initiator_x25519_pub, promoted.clone());
+                        promoted
                     };
                     if let Err(e) = udp_sock.send_to(&msg2, src_addr).await {
                         trace!(error = %e, %src_addr, "Failed to send ObfUDP H2 response");
@@ -1139,19 +1755,16 @@ async fn handle_udp_inbound<T: TunDevice>(
 
     metrics.rx_packets.fetch_add(1, Ordering::Relaxed);
     let sender_node = NodeId::from_bytes(pkt.peer_id);
+    {
+        let mut seen = plane.peer_last_seen.write().await;
+        seen.insert(sender_node, Instant::now());
+    }
     if pkt.roamed {
         metrics.roamed_events.fetch_add(1, Ordering::Relaxed);
         debug!(peer = %sender_node, new_addr = %pkt.peer_addr, "Authenticated NAT roaming updated peer endpoint");
         let mut ep_map = plane.peer_endpoints.write().await;
-        let roamed_tier = EndpointTier::classify(pkt.peer_addr);
-        let should_update = match ep_map.get(&sender_node) {
-            None => false, // Keep peer_endpoints empty if unmanaged so SessionTable roaming works directly.
-            Some(incumbent) => roamed_tier.bonus() >= incumbent.tier.bonus(),
-        };
-        if should_update {
-            let rtt_ms = ep_map.get(&sender_node).map(|f| f.rtt_ms).unwrap_or(0);
-            ep_map.insert(sender_node, PathFitness::evaluate(pkt.peer_addr, rtt_ms, 0));
-        }
+        let rtt_ms = ep_map.get(&sender_node).map(|f| f.rtt_ms).unwrap_or(0);
+        ep_map.insert(sender_node, PathFitness::evaluate(pkt.peer_addr, rtt_ms, 0));
     }
     {
         let mut r = router.write().await;
@@ -1183,6 +1796,16 @@ async fn handle_udp_inbound<T: TunDevice>(
                 if let Err(e) = tun.write_packet(&relay.payload).await {
                     debug!(error = %e, "TUN write_packet failed for delivered relay payload");
                 }
+                return;
+            }
+
+            if !is_relay_forwarding_allowed(plane).await {
+                metrics.relay_refused.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    target = %target_node,
+                    from = %sender_node,
+                    "Refused RelayForward transit due to node_class / disable_peer_relay guard"
+                );
                 return;
             }
 
@@ -1241,10 +1864,152 @@ async fn handle_udp_inbound<T: TunDevice>(
                 let _ = plane
                     .inbound_policy_tx
                     .send((signed, "p2p_gossip".to_string()));
+            } else if let Some(lsa) = decode_topology_lsa_frame(&pkt.payload) {
+                if lsa.origin == local_node_id {
+                    return;
+                }
+                let origin_revoked = {
+                    let r = plane.revoked_nodes.read().await;
+                    r.contains(&lsa.origin.to_hex())
+                };
+                if origin_revoked {
+                    return;
+                }
+                let is_fresh = {
+                    let mut g = plane.topology_gossip.lock().await;
+                    let prev_seq = g.last_seq.get(&lsa.origin).copied().unwrap_or(0);
+                    if lsa.seq > prev_seq {
+                        g.last_seq.insert(lsa.origin, lsa.seq);
+                        g.last_seen.insert(lsa.origin, Instant::now());
+                        g.last_lsa.insert(lsa.origin, lsa.clone());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !is_fresh {
+                    return;
+                }
+                register_discovered_node(plane, lsa.origin, lsa.origin_x25519_pub, None).await;
+                {
+                    let mut r = plane.router.write().await;
+                    r.set_node_class(lsa.origin, lsa.node_class);
+                    r.set_relay_opt_out(lsa.origin, !lsa.can_relay);
+                }
+                for n in &lsa.neighbors {
+                    let n_revoked = {
+                        let r = plane.revoked_nodes.read().await;
+                        r.contains(&n.node_id.to_hex())
+                    };
+                    if n_revoked {
+                        continue;
+                    }
+                    register_discovered_node(plane, n.node_id, n.x25519_pub, None).await;
+                    let mut r = plane.router.write().await;
+                    r.upsert_bidirectional_link(
+                        lsa.origin,
+                        n.node_id,
+                        LinkMetrics {
+                            rtt_ms: n.rtt_ms,
+                            loss_bps: n.loss_bps,
+                            direct: true,
+                        },
+                    );
+                }
+                flood_topology_lsa(&lsa, sender_node, udp_sock, plane).await;
+            } else if let Some(mut coord) = decode_inband_punch_frame(&pkt.payload) {
+                if coord.target != local_node_id {
+                    if !is_relay_forwarding_allowed(plane).await {
+                        metrics.relay_refused.fetch_add(1, Ordering::Relaxed);
+                        debug!(
+                            target = %coord.target,
+                            from = %sender_node,
+                            "Refused VMPCH1 transit forwarding due to node_class / disable_peer_relay guard"
+                        );
+                        return;
+                    }
+                    if coord.ttl == 0 {
+                        return;
+                    }
+                    coord.ttl = coord.ttl.saturating_sub(1);
+                    let next_hop = {
+                        let r = plane.router.read().await;
+                        r.select_domestic_path(&coord.target, false)
+                            .map(|route| route.next_hop)
+                    };
+                    if let Some(nh) = next_hop {
+                        if nh != local_node_id {
+                            send_inband_punch_coord(nh, &coord, udp_sock, plane).await;
+                        }
+                    }
+                } else {
+                    let revoked = {
+                        let r = plane.revoked_nodes.read().await;
+                        r.contains(&coord.from.to_hex())
+                    };
+                    if revoked {
+                        return;
+                    }
+                    let candidates: Vec<SocketAddr> = coord
+                        .candidates
+                        .iter()
+                        .filter_map(|s| s.parse::<SocketAddr>().ok())
+                        .collect();
+                    let hint = candidates.first().copied();
+                    register_discovered_node(plane, coord.from, coord.from_x25519_pub, hint).await;
+                    let nat_type = parse_nat_type(&coord.nat_type);
+                    let _ = plane.punch_cmd_tx.try_send(PunchCoordCmd::RegisterAndSpray {
+                        peer_id: coord.from,
+                        x25519_pub: coord.from_x25519_pub,
+                        token: coord.token,
+                        candidates,
+                        nat_type,
+                    });
+                    if !coord.is_reply {
+                        let reply = InbandPunchCoord {
+                            from: local_node_id,
+                            target: coord.from,
+                            from_x25519_pub: *plane.local_x25519_pub.read().await,
+                            token: coord.token,
+                            candidates: build_local_candidates(udp_sock, plane).await,
+                            nat_type: format_nat_type(*plane.local_nat_type.read().await),
+                            is_reply: true,
+                            ttl: DEFAULT_INBAND_PUNCH_TTL,
+                        };
+                        send_inband_punch_coord(sender_node, &reply, udp_sock, plane).await;
+                    }
+                }
             } else {
                 trace!(from = %sender_node, len = pkt.payload.len(), "Ignored unrecognized Control frame");
             }
         }
-        FrameType::Keepalive | FrameType::ReflectProbe => {}
+        FrameType::Keepalive => {
+            if let Some((tag, tx_mono_us)) = decode_keepalive_probe(&pkt.payload) {
+                if tag == KEEPALIVE_PING_TAG {
+                    let pong = encode_keepalive_probe(KEEPALIVE_PONG_TAG, tx_mono_us);
+                    let frame_res = {
+                        let mut table = sessions.lock().await;
+                        table.encrypt_for_peer(sender_node.as_bytes(), FrameType::Keepalive, &pong)
+                    };
+                    if let Ok((dst_addr, frame)) = frame_res {
+                        let send_addr = resolve_peer_send_addr(plane, sender_node, dst_addr).await;
+                        let _ = udp_sock.send_to(&frame, send_addr).await;
+                    }
+                } else if tag == KEEPALIVE_PONG_TAG {
+                    let now_us = mono_epoch.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                    let rtt_ms = (now_us.saturating_sub(tx_mono_us) / 1000).min(u32::MAX as u64) as u32;
+                    let mut r = router.write().await;
+                    r.record_link_received(sender_node, local_node_id, true, Some(rtt_ms));
+                    r.record_link_received(local_node_id, sender_node, true, Some(rtt_ms));
+                    metrics.rtt_ewma_ms.store(
+                        r.link_stats(&sender_node, &local_node_id)
+                            .map(|s| s.rtt_ewma_ms())
+                            .unwrap_or(rtt_ms),
+                        Ordering::Relaxed,
+                    );
+                }
+            }
+        }
+        FrameType::ReflectProbe => {}
     }
 }

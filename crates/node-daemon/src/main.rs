@@ -7,8 +7,9 @@ use tokio::sync::watch;
 use tracing::{info, warn};
 
 use node_daemon::{
-    run_openwrt_doctor, serve_http, spawn_rendezvous_loop, CliTunMode, DaemonConfig, DaemonRuntime,
-    DaemonState, RendezvousClientConfig,
+    run_openwrt_doctor, serve_http, spawn_lan_discovery_loop, spawn_punch_coordinator_loop,
+    spawn_rendezvous_loop, CliTunMode, DaemonConfig, DaemonRuntime, DaemonState,
+    RendezvousClientConfig,
 };
 
 #[tokio::main]
@@ -171,6 +172,64 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let policy_bridge_task = state.spawn_policy_sync_bridge(shutdown_rx.clone()).await;
+
+    // Permanent punch coordinator loop runs whenever data plane is active (even with zero rendezvous).
+    let punch_coord_task = if runtime.is_some() {
+        info!("Starting permanent decoupled punch coordinator loop");
+        Some(spawn_punch_coordinator_loop(
+            local_node_id,
+            Arc::clone(&udp_sock),
+            plane.clone(),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    // Independent encrypted LAN discovery loop (zero rendezvous required).
+    let local_x25519_pub = *plane.local_x25519_pub.read().await;
+    let lan_disc_task = if runtime.is_some() && !cfg.disable_lan_discovery {
+        info!(
+            lan_discovery_port = cfg.lan_discovery_port,
+            "Starting encrypted LAN peer discovery loop"
+        );
+        Some(spawn_lan_discovery_loop(
+            cfg.lan_discovery_port,
+            local_node_id,
+            local_x25519_pub,
+            Arc::clone(&udp_sock),
+            plane.clone(),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    // Background NAT-PMP / UPnP IGD port mapping discovery.
+    let portmap_task = if runtime.is_some() && !cfg.disable_portmap {
+        let pm_plane = plane.clone();
+        let internal_port = udp_sock.local_addr().map(|a| a.port()).unwrap_or(0);
+        if internal_port > 0 {
+            Some(tokio::spawn(async move {
+                if let Some(mapping) =
+                    core_nat::portmap::try_discover_and_map(None, internal_port, 3600).await
+                {
+                    info!(
+                        protocol = %mapping.protocol,
+                        external_addr = %mapping.external_addr,
+                        internal_port = mapping.internal_port,
+                        "Automatic NAT port mapping succeeded"
+                    );
+                    *pm_plane.port_mapping.write().await = Some(mapping);
+                }
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let rdv_bootstrap = state.rendezvous_bootstrap(&cfg).await?;
 
     #[cfg(target_os = "windows")]
@@ -247,6 +306,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = shutdown_tx.send(true);
     let _ = http_task.await;
     if let Some(task) = rdv_task {
+        let _ = task.await;
+    }
+    if let Some(task) = lan_disc_task {
+        let _ = task.await;
+    }
+    if let Some(task) = punch_coord_task {
+        let _ = task.await;
+    }
+    if let Some(task) = portmap_task {
         let _ = task.await;
     }
     let _ = policy_bridge_task.await;
