@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "MIT"
 authors = ["VeilMesh Contributors"]
@@ -24,6 +24,7 @@ blake3 = "1.5"
 chacha20poly1305 = "0.10"
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+fips203 = { version = "0.5", default-features = false, features = ["default-rng", "ml-kem-768"] }
 hex = "0.4"
 hkdf = "0.12"
 rand = "0.8"

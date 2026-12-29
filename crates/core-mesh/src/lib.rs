@@ -2,7 +2,7 @@ pub mod exit;
 pub mod gossip;
 pub mod router;
 
-pub use exit::{ExitResolver, ResolvedExit, SubnetPrefix, SubnetRoute};
+pub use exit::{ExitResolver, ResolvedExit, SubnetPrefix, SubnetRemapRule, SubnetRoute};
 pub use gossip::{DeltaPolicyUpdate, PolicyGossipEnvelope, PolicySyncState};
 pub use router::{LinkEdge, LinkMetrics, LinkStats, MeshRouter, NodeClass, RouteNextHop};
 

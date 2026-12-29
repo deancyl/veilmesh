@@ -3,16 +3,19 @@ pub mod padding;
 pub mod stream;
 pub mod tls_frame;
 
-pub use auth::{build_auth_session_id, verify_auth_session_id, ReplayCache};
+pub use auth::{
+    build_auth_session_id, derive_session_keys_hybrid, verify_auth_session_id, ReplayCache,
+};
 pub use padding::{MimicProfile, PaddingScheme};
 pub use stream::{
     AcceptOutcome, StealthClientConfig, StealthReader, StealthServerConfig, StealthStream,
     StealthWriter, KIND_CLOSE, KIND_DATA, KIND_HANDSHAKE_MIMIC, KIND_PADDING,
 };
 pub use tls_frame::{
-    generate_valid_mlkem768_ek, GROUP_X25519, GROUP_X25519_MLKEM768, MAX_TLS_CIPHERTEXT_LEN,
-    MAX_TLS_PLAINTEXT_LEN, MLKEM768_EK_LEN, MLKEM768_POLY_BYTES, MLKEM768_Q,
-    TLS_CHANGE_CIPHER_SPEC_RECORD, TLS_CONTENT_CCS,
+    generate_mlkem768_keypair, generate_valid_mlkem768_ek, GROUP_X25519, GROUP_X25519_MLKEM768,
+    MAX_TLS_CIPHERTEXT_LEN, MAX_TLS_PLAINTEXT_LEN, MLKEM768_CT_LEN, MLKEM768_DK_LEN,
+    MLKEM768_EK_LEN, MLKEM768_POLY_BYTES, MLKEM768_Q, TLS_CHANGE_CIPHER_SPEC_RECORD,
+    TLS_CIPHER_AES_128_GCM_SHA256, TLS_CIPHER_CHACHA20_POLY1305_SHA256, TLS_CONTENT_CCS,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -409,5 +412,126 @@ mod tests {
         raw.write_all(&oversized_hdr).await.unwrap();
         raw.flush().await.unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn fips203_mlkem768_roundtrip_and_hybrid_server_hello() {
+        let (ek, dk) = tls_frame::generate_mlkem768_keypair();
+        assert_eq!(ek.len(), tls_frame::MLKEM768_EK_LEN);
+        assert_eq!(dk.len(), tls_frame::MLKEM768_DK_LEN);
+
+        let (ss_srv, ct) = tls_frame::mlkem768_encaps(&ek).unwrap();
+        assert_eq!(ct.len(), tls_frame::MLKEM768_CT_LEN);
+        let ss_cli = tls_frame::mlkem768_decaps(&dk, &ct).unwrap();
+        assert_eq!(ss_srv, ss_cli);
+
+        let sh_hybrid =
+            tls_frame::build_server_hello(&[0xAA; 32], &[0xBB; 32], &[0xCC; 32], Some(&ct));
+        let parsed = tls_frame::parse_server_hello(&sh_hybrid).unwrap();
+        assert_eq!(parsed.selected_group, tls_frame::GROUP_X25519_MLKEM768);
+        assert_eq!(parsed.cipher_suite, tls_frame::TLS_CIPHER_AES_128_GCM_SHA256);
+        assert_eq!(parsed.key_share_x25519, [0xCC; 32]);
+        assert_eq!(parsed.key_share_pq_ct.as_deref(), Some(ct.as_slice()));
+
+        let sh_x25519 = tls_frame::build_server_hello(&[0xAA; 32], &[0xBB; 32], &[0xCC; 32], None);
+        let parsed_x = tls_frame::parse_server_hello(&sh_x25519).unwrap();
+        assert_eq!(parsed_x.selected_group, tls_frame::GROUP_X25519);
+        assert_eq!(
+            parsed_x.cipher_suite,
+            tls_frame::TLS_CIPHER_CHACHA20_POLY1305_SHA256
+        );
+        assert!(parsed_x.key_share_pq_ct.is_none());
+    }
+
+    #[test]
+    fn derive_session_keys_hybrid_compat_and_pq_mixing() {
+        let ephem = [0x12u8; 32];
+        let stat = [0x34u8; 32];
+        let base = auth::derive_session_keys(&ephem, &stat);
+        let hybrid_none = auth::derive_session_keys_hybrid(&ephem, &stat, None);
+        assert_eq!(base, hybrid_none);
+
+        let pq = [0x56u8; 32];
+        let hybrid_some = auth::derive_session_keys_hybrid(&ephem, &stat, Some(&pq));
+        assert_ne!(base, hybrid_some);
+    }
+
+    #[test]
+    fn replay_cache_lazy_prunes_by_time_and_threshold() {
+        let cache = ReplayCache::new();
+        let ttl = 30u64;
+
+        // Time-based prune: insert at t=1000, advance past 60s & TTL.
+        assert!(cache.check_and_insert([0x01; 32], 1000, ttl));
+        assert!(!cache.check_and_insert([0x01; 32], 1010, ttl));
+        assert_eq!(cache.len(), 1);
+        assert!(cache.check_and_insert([0x02; 32], 1070, ttl));
+        assert_eq!(cache.len(), 1); // [0x01; 32] pruned
+        // Expired token may be accepted again after TTL.
+        assert!(cache.check_and_insert([0x01; 32], 1071, ttl));
+
+        // Threshold-based prune (> 512 entries) within same second range.
+        let cache2 = ReplayCache::new();
+        for i in 0..520u32 {
+            let mut tok = [0u8; 32];
+            tok[0..4].copy_from_slice(&i.to_le_bytes());
+            assert!(cache2.check_and_insert(tok, 2000, ttl));
+        }
+        assert_eq!(cache2.len(), 520);
+        // After TTL passes (< 60s later, e.g. +40s), >512 triggers immediate prune.
+        assert!(cache2.check_and_insert([0xFF; 32], 2040, ttl));
+        assert_eq!(cache2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mimic_profile_calibrates_from_mock_tls_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let expected_lens = [180usize, 1500usize, 260usize, 55usize];
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let sh = tls_frame::build_server_hello(&[1; 32], &[2; 32], &[3; 32], None);
+                let _ = sock.write_all(&sh).await;
+                let _ = sock.write_all(&tls_frame::TLS_CHANGE_CIPHER_SPEC_RECORD).await;
+                for len in expected_lens {
+                    let mut rec = Vec::with_capacity(5 + len);
+                    rec.push(tls_frame::TLS_CONTENT_APPDATA);
+                    rec.extend_from_slice(&tls_frame::TLS_LEGACY_VERSION);
+                    rec.extend_from_slice(&(len as u16).to_be_bytes());
+                    rec.resize(5 + len, 0xAB);
+                    let _ = sock.write_all(&rec).await;
+                }
+                let _ = sock.flush().await;
+            }
+        });
+
+        let profile =
+            MimicProfile::calibrate_from_target(addr, "cdn.example.com", std::time::Duration::from_secs(2))
+                .await;
+        assert!(profile.enabled);
+        assert_eq!(profile.server_flight_ranges.len(), expected_lens.len());
+        for (range, &len) in profile.server_flight_ranges.iter().zip(expected_lens.iter()) {
+            assert!(
+                range.0 <= len && len <= range.1,
+                "expected {len} within range {range:?}"
+            );
+        }
+
+        // Unreachable address safely falls back to default CDN distribution.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let fallback = MimicProfile::calibrate_from_target(
+            closed_addr,
+            "cdn.example.com",
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+        assert_eq!(
+            fallback.server_flight_ranges,
+            MimicProfile::default().server_flight_ranges
+        );
     }
 }

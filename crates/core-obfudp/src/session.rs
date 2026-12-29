@@ -107,20 +107,22 @@ impl RelayPacket {
     }
 }
 
-/// Extract the 4-byte LE `receiver_index` from a v2 transport frame without decrypting.
+/// Extract the 4-byte LE `receiver_index` from a v3 transport frame without decrypting
+/// the AEAD payload (header is XOR-masked with BLAKE3 keyed-hash of `ct[0..16]`).
 pub fn peek_receiver_index(config: &ObfConfig, packet: &[u8]) -> Option<u32> {
-    if packet.len() < TRANSPORT_HEADER_LEN || packet[0..4] != config.h3 {
+    let hdr = config.unmask_header(packet)?;
+    if !config.matches_h3(&hdr[0..4]) {
         return None;
     }
-    Some(u32::from_le_bytes([
-        packet[4], packet[5], packet[6], packet[7],
-    ]))
+    Some(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]))
 }
 
-/// Encrypted bidirectional transport session for domestic ObfUDP (v2 wire format).
+/// Encrypted bidirectional transport session for domestic ObfUDP (v3 wire format).
 ///
-/// Transport frame format: `H3 (4B) || receiver_index (4B LE) || counter (8B LE) || AEAD_ct`.
-/// All 16 header bytes are authenticated as AEAD associated data (AAD).
+/// Transport frame format: `masked_hdr (16B) || AEAD_ct` where:
+/// - `plain_hdr = pick_h3() (4B) || receiver_index (4B LE) || counter (8B LE)`
+/// - `masked_hdr = plain_hdr ^ BLAKE3_keyed(header_mask_key, ct[0..16])[0..16]`
+/// All 16 plaintext header bytes are authenticated as AEAD associated data (AAD).
 pub struct TransportSession {
     config: ObfConfig,
     send_key: [u8; 32],
@@ -195,7 +197,7 @@ impl TransportSession {
         }
 
         let mut aad = [0u8; TRANSPORT_HEADER_LEN];
-        aad[0..4].copy_from_slice(&self.config.h3);
+        aad[0..4].copy_from_slice(&self.config.pick_h3());
         aad[4..8].copy_from_slice(&self.peer_index.to_le_bytes());
         aad[8..16].copy_from_slice(&counter.to_le_bytes());
 
@@ -213,8 +215,17 @@ impl TransportSession {
             )
             .map_err(|_| ObfUdpError::CryptoFailure)?;
 
+        let ct_prefix: &[u8; 16] = ct[0..16]
+            .try_into()
+            .map_err(|_| ObfUdpError::CryptoFailure)?;
+        let mask = self.config.header_mask16(ct_prefix);
+        let mut masked_hdr = [0u8; TRANSPORT_HEADER_LEN];
+        for i in 0..TRANSPORT_HEADER_LEN {
+            masked_hdr[i] = aad[i] ^ mask[i];
+        }
+
         let mut out = Vec::with_capacity(TRANSPORT_HEADER_LEN + ct.len());
-        out.extend_from_slice(&aad);
+        out.extend_from_slice(&masked_hdr);
         out.extend_from_slice(&ct);
         Ok(out)
     }
@@ -223,18 +234,21 @@ impl TransportSession {
         if packet.len() < TRANSPORT_HEADER_LEN + 3 + 16 {
             return Err(ObfUdpError::MalformedPacket);
         }
-        if packet[0..4] != self.config.h3 {
+        let hdr = self
+            .config
+            .unmask_header(packet)
+            .ok_or(ObfUdpError::MalformedPacket)?;
+        if !self.config.matches_h3(&hdr[0..4]) {
             return Err(ObfUdpError::UnexpectedHeader);
         }
 
-        let receiver_index =
-            u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let receiver_index = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         if receiver_index != self.local_index {
             return Err(ObfUdpError::UnknownSession(receiver_index));
         }
 
         let mut counter_bytes = [0u8; 8];
-        counter_bytes.copy_from_slice(&packet[8..16]);
+        counter_bytes.copy_from_slice(&hdr[8..16]);
         let counter = u64::from_le_bytes(counter_bytes);
 
         let mut nonce = [0u8; 12];
@@ -246,7 +260,7 @@ impl TransportSession {
                 Nonce::from_slice(&nonce),
                 Payload {
                     msg: &packet[TRANSPORT_HEADER_LEN..],
-                    aad: &packet[0..TRANSPORT_HEADER_LEN],
+                    aad: &hdr,
                 },
             )
             .map_err(|_| ObfUdpError::AuthenticationFailed)?;

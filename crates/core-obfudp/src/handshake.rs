@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -90,7 +91,7 @@ impl InitiatorHandshake {
         }
 
         let mut aad = [0u8; 36];
-        aad[0..4].copy_from_slice(&config.h1);
+        aad[0..4].copy_from_slice(&config.pick_h1());
         aad[4..36].copy_from_slice(&e_i_pub);
 
         let cipher = ChaCha20Poly1305::new((&k_msg1).into());
@@ -132,7 +133,7 @@ impl InitiatorHandshake {
         if msg2.len() < 36 + 12 + 16 {
             return Err(ObfUdpError::MalformedPacket);
         }
-        if msg2[0..4] != self.config.h2 {
+        if !self.config.matches_h2(&msg2[0..4]) {
             return Err(ObfUdpError::UnexpectedHeader);
         }
         let mut e_r_pub = [0u8; 32];
@@ -194,7 +195,7 @@ pub fn respond_handshake(
     if msg1.len() < 36 + 44 + 16 {
         return Err(ObfUdpError::MalformedPacket);
     }
-    if msg1[0..4] != config.h1 {
+    if !config.matches_h1(&msg1[0..4]) {
         return Err(ObfUdpError::UnexpectedHeader);
     }
 
@@ -266,7 +267,7 @@ pub fn respond_handshake(
     }
 
     let mut aad2 = [0u8; 36];
-    aad2[0..4].copy_from_slice(&config.h2);
+    aad2[0..4].copy_from_slice(&config.pick_h2());
     aad2[4..36].copy_from_slice(&e_r_pub);
 
     let cipher2 = ChaCha20Poly1305::new((&k_msg2).into());
@@ -288,4 +289,165 @@ pub fn respond_handshake(
     // Responder sends on k_r2i and receives on k_i2r.
     let session = TransportSession::new(config, k_r2i, k_i2r, sender_index, peer_index);
     Ok((msg2, session, s_i_pub))
+}
+
+const DEFAULT_COOKIE_ROTATION_SECS: u64 = 120;
+const COOKIE_TOKEN_LEN: usize = 8 + 16; // slot (8B LE) || mac16 (16B)
+const COOKIE_REPLY_LEN: usize = 4 + COOKIE_TOKEN_LEN; // h4 (4B) || token
+
+/// Stateless DoS cookie generator and verifier using time-slot rotated BLAKE3 keys.
+/// Reply packets carry a header drawn from `ObfConfig::h4_range`.
+#[derive(Clone)]
+pub struct CookieGenerator {
+    master_secret: [u8; 32],
+    rotation_secs: u64,
+}
+
+impl Drop for CookieGenerator {
+    fn drop(&mut self) {
+        self.master_secret.zeroize();
+    }
+}
+
+impl Default for CookieGenerator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CookieGenerator {
+    pub fn new() -> Self {
+        let mut master_secret = [0u8; 32];
+        OsRng.fill_bytes(&mut master_secret);
+        Self {
+            master_secret,
+            rotation_secs: DEFAULT_COOKIE_ROTATION_SECS,
+        }
+    }
+
+    pub fn from_secret(master_secret: [u8; 32], rotation_secs: u64) -> Self {
+        Self {
+            master_secret,
+            rotation_secs: rotation_secs.max(1),
+        }
+    }
+
+    fn slot_secret(&self, slot: u64) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.master_secret);
+        hasher.update(b"veilmesh-cookie-slot-v3");
+        hasher.update(&slot.to_le_bytes());
+        *hasher.finalize().as_bytes()
+    }
+
+    fn mac16(&self, slot: u64, src_ip: IpAddr) -> [u8; 16] {
+        let secret = self.slot_secret(slot);
+        let mut hasher = blake3::Hasher::new_keyed(&secret);
+        match src_ip {
+            IpAddr::V4(v4) => {
+                hasher.update(&[4]);
+                hasher.update(&v4.octets());
+            }
+            IpAddr::V6(v6) => {
+                hasher.update(&[6]);
+                hasher.update(&v6.octets());
+            }
+        }
+        let digest = hasher.finalize();
+        let mut mac = [0u8; 16];
+        mac.copy_from_slice(&digest.as_bytes()[0..16]);
+        mac
+    }
+
+    /// Issue a stateless `h4` cookie reply packet bound to `src_ip`.
+    pub fn issue_cookie_reply(&self, config: &ObfConfig, src_ip: IpAddr) -> Vec<u8> {
+        self.issue_cookie_reply_at(config, src_ip, now_sec())
+    }
+
+    /// Issue a cookie reply at an explicit timestamp (seconds since UNIX epoch).
+    pub fn issue_cookie_reply_at(
+        &self,
+        config: &ObfConfig,
+        src_ip: IpAddr,
+        timestamp_sec: u64,
+    ) -> Vec<u8> {
+        let slot = timestamp_sec / self.rotation_secs;
+        let mac = self.mac16(slot, src_ip);
+        let mut out = Vec::with_capacity(COOKIE_REPLY_LEN);
+        out.extend_from_slice(&config.pick_h4());
+        out.extend_from_slice(&slot.to_le_bytes());
+        out.extend_from_slice(&mac);
+        out
+    }
+
+    /// Verify a cookie reply (28B with `h4` header) or raw token (24B) for `src_ip`.
+    /// Accepts the current time slot and the immediately preceding slot.
+    pub fn verify_cookie(&self, src_ip: IpAddr, cookie: &[u8]) -> bool {
+        self.verify_cookie_at(src_ip, cookie, now_sec())
+    }
+
+    /// Verify a cookie at an explicit timestamp (seconds since UNIX epoch).
+    pub fn verify_cookie_at(&self, src_ip: IpAddr, cookie: &[u8], timestamp_sec: u64) -> bool {
+        let token = match cookie.len() {
+            COOKIE_REPLY_LEN => &cookie[4..],
+            COOKIE_TOKEN_LEN => cookie,
+            _ => return false,
+        };
+        let mut slot_bytes = [0u8; 8];
+        slot_bytes.copy_from_slice(&token[0..8]);
+        let slot = u64::from_le_bytes(slot_bytes);
+        let now_slot = timestamp_sec / self.rotation_secs;
+        if slot != now_slot && !(now_slot > 0 && slot == now_slot - 1) {
+            return false;
+        }
+        let expected = self.mac16(slot, src_ip);
+        let got = &token[8..24];
+        let mut diff = 0u8;
+        for i in 0..16 {
+            diff |= expected[i] ^ got[i];
+        }
+        diff == 0
+    }
+}
+
+#[cfg(test)]
+mod cookie_tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn stateless_cookie_roundtrip_ip_binding_and_rotation() {
+        let psk = [0x66u8; 32];
+        let cfg = ObfConfig::derive_from_psk(&psk);
+        let gen = CookieGenerator::from_secret([0xABu8; 32], 60);
+
+        let ip_a = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
+        let ip_b = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 11));
+        let ip_v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+        let reply = gen.issue_cookie_reply_at(&cfg, ip_a, 1_000);
+        assert_eq!(reply.len(), COOKIE_REPLY_LEN);
+        assert!(cfg.matches_h4(&reply[0..4]));
+
+        // Valid in same slot and immediately next slot.
+        assert!(gen.verify_cookie_at(ip_a, &reply, 1_000));
+        assert!(gen.verify_cookie_at(ip_a, &reply, 1_060));
+        // Raw 24B token without h4 prefix also verifies.
+        assert!(gen.verify_cookie_at(ip_a, &reply[4..], 1_000));
+
+        // Expired after 2 slots.
+        assert!(!gen.verify_cookie_at(ip_a, &reply, 1_120));
+
+        // Wrong source IP rejected.
+        assert!(!gen.verify_cookie_at(ip_b, &reply, 1_000));
+        assert!(!gen.verify_cookie_at(ip_v6, &reply, 1_000));
+
+        // Tampered MAC rejected.
+        let mut bad = reply.clone();
+        bad[COOKIE_REPLY_LEN - 1] ^= 0x01;
+        assert!(!gen.verify_cookie_at(ip_a, &bad, 1_000));
+
+        // Malformed length rejected.
+        assert!(!gen.verify_cookie_at(ip_a, &reply[..10], 1_000));
+    }
 }

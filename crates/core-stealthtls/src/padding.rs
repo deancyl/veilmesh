@@ -1,5 +1,14 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
 use rand::rngs::OsRng;
-use rand::Rng;
+use rand::{Rng, RngCore};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::tls_frame::{
+    build_chrome_client_hello, TLS_CONTENT_APPDATA, TLS_CONTENT_CCS, TLS_CONTENT_HANDSHAKE,
+};
 
 /// AnyTLS-style initial record fragmentation and padding scheme to disrupt
 /// nested TLS-in-TLS handshake length fingerprints.
@@ -105,5 +114,71 @@ impl MimicProfile {
         } else {
             OsRng.gen_range(min_v..=max_v)
         }
+    }
+
+    /// Probe a target TLS server's first handshake flight record lengths and build
+    /// a calibrated `MimicProfile`. Falls back to [`Self::default`] on timeout or error.
+    pub async fn calibrate_from_target(addr: SocketAddr, sni: &str, timeout: Duration) -> Self {
+        let result = tokio::time::timeout(timeout, async {
+            let mut tcp = TcpStream::connect(addr).await.ok()?;
+            let mut client_random = [0u8; 32];
+            let mut session_id = [0u8; 32];
+            let mut x25519_pub = [0u8; 32];
+            OsRng.fill_bytes(&mut client_random);
+            OsRng.fill_bytes(&mut session_id);
+            OsRng.fill_bytes(&mut x25519_pub);
+            let ch = build_chrome_client_hello(sni, &client_random, &session_id, &x25519_pub);
+            tcp.write_all(&ch).await.ok()?;
+            tcp.flush().await.ok()?;
+
+            let mut flight_ranges = Vec::new();
+            let mut header = [0u8; 5];
+            let mut seen_appdata = false;
+            let per_record_idle = timeout.min(Duration::from_millis(300));
+            for _ in 0..8 {
+                let read_hdr = if seen_appdata {
+                    match tokio::time::timeout(per_record_idle, tcp.read_exact(&mut header)).await {
+                        Ok(Ok(_)) => true,
+                        _ => false,
+                    }
+                } else {
+                    tcp.read_exact(&mut header).await.is_ok()
+                };
+                if !read_hdr {
+                    break;
+                }
+                let content_type = header[0];
+                let rec_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+                if rec_len > 16384 + 256 {
+                    break;
+                }
+                let mut body = vec![0u8; rec_len];
+                if tcp.read_exact(&mut body).await.is_err() {
+                    break;
+                }
+                match content_type {
+                    TLS_CONTENT_HANDSHAKE | TLS_CONTENT_CCS => continue,
+                    TLS_CONTENT_APPDATA => {
+                        seen_appdata = true;
+                        let margin = (rec_len / 12).clamp(8, 128);
+                        let min_l = rec_len.saturating_sub(margin).max(16);
+                        let max_l = rec_len.saturating_add(margin);
+                        flight_ranges.push((min_l, max_l));
+                    }
+                    _ => break,
+                }
+            }
+            if flight_ranges.is_empty() {
+                None
+            } else {
+                Some(Self {
+                    enabled: true,
+                    server_flight_ranges: flight_ranges,
+                    client_finished_range: Self::default().client_finished_range,
+                })
+            }
+        })
+        .await;
+        result.ok().flatten().unwrap_or_default()
     }
 }

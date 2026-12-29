@@ -12,8 +12,8 @@
 | 组件 / 场景 | 验证环境 | 验证脚本 / 命令 | 实测结果 | 备注 / 发现 |
 | :--- | :--- | :--- | :--- | :--- |
 | **GitHub Actions CI 多平台构建与测试** | GitHub Hosted (`ubuntu-latest` / `windows-latest` / `macos-latest`) | Run `52336588209` (`v0.1.4`) | **7/7 Job 全绿（`success`）** | 含 `Build iOS XCFramework (unsigned)`、`Build Android core-ffi (arm64-v8a)`、`Build OpenWrt Static musl & IPK`、`Rust Workspace Tests (ubuntu-latest)`、`Rust Workspace Tests (windows-latest)`、`Panel Web Tests`、`Privacy & Secret Leak Gate`。 |
-| **DPI 抗审查抓包审计（`StealthTLS v2` + 无特征变长打洞包 + `ObfUDP v2`）** | WSL2 Debian (`Linux 6.6.87.2-microsoft-standard-WSL2`), 3 隔离 `ip netns`, 静态 musl `veilmesh-rendezvous` + 双 `veilmesh-daemon` | `sh sandbox/test-dpi-stealth-audit.sh`（内置零依赖 C `AF_PACKET` 抓包分析器） | **PASS=14 FAIL=0**（exit 0） | 实抓并根治原 `VMP1` 明文 21 字节打洞魔数漏洞；复测 **`TCP_HITS=0`** (`31 pkts / 13266B`)、**`UDP_HITS=0`** (`77 pkts / 22182B`)、香农熵 **`7.9352 bits/byte`**（`>= 7.2`）、变长方差 `min=29 max=1009 mean=288.08 stdev=287.43 distinct=69`；主动探测（HTTPS curl、128B 随机垃圾、TLS 1.2）100% 透明回落或静默关闭。 |
-| **全链路实进程双 NAT + 弱网 + 出口节点闭环** | WSL2 Debian (`Linux 6.6.87.2`), 5 隔离 `ip netns` (`vm_cli` ↔ `vm_nat_a` ↔ `vm_wan` ↔ `vm_nat_b` ↔ `vm_exit`), `tc netem delay 40ms 10ms loss 3%` | `sh sandbox/test-full-closed-loop-netns.sh`（原版未修改 `openwrt/veilmesh-fw4.sh` + `openclash-bypass-hook.sh`） | **PASS=16 FAIL=0**（exit 0） | 实抓并根治两个真实内核级 Bug：① 双 `PortRestricted` NAT 下 `nf_conntrack` 源端口改写死锁（`41821->64405` / `41820->27101`）→ `IP_TTL=2` Low-TTL Opener 根治；② `openwrt/veilmesh-fw4.sh` `postrouting` 中 `meta pkttype { host, ... } return` 误跳过 L3 TUN (`PACKET_HOST`) `masquerade` → 调整规则顺序根治。复测零 `--peer` 自动建链、`15/15 ICMP`（0% 丢包, `avg=41.054ms`）、HTTP 经 `vm_exit` 访问 `vm_wan:8080` 返回 `VEILMESH_WAN_TARGET_OK src=203.0.113.2`、退场无残留。 |
+| **DPI 抗审查抓包审计（`StealthTLS v2` 真 ML-KEM-768 + 无特征变长打洞包 + `ObfUDP v3` 掩码包头/低熵前导）** | WSL2 Debian (`Linux 6.6.87.2-microsoft-standard-WSL2`), 3 隔离 `ip netns`, 静态 musl `veilmesh-rendezvous` (`2.0M`) + 双 `veilmesh-daemon` (`2.7M`, `v0.1.6`) | `sh sandbox/test-dpi-stealth-audit.sh`（内置零依赖 C `AF_PACKET` 抓包分析器） | **PASS=14 FAIL=0**（exit 0） | 已升级 `ObfUDP v3`（BLAKE3 掩码 16B 包头、`h1..h4` 动态范围、USENIX'23 低熵拟态前导包）与真 FIPS 203 `ML-KEM-768` 混合握手；复测 **`TCP_HITS=0`** (`31 pkts / 13923B`)、**`UDP_HITS=0`** (`93 pkts / 24135B`)、香农熵 **`7.9663 bits/byte`**（`>= 7.2`）、变长方差 `min=29 max=1013 mean=259.52 stdev=272.64 distinct=82`；主动探测（HTTPS curl、128B 随机垃圾、TLS 1.2）100% 透明回落或静默关闭。 |
+| **全链路实进程双 NAT + 弱网 + 出口节点闭环** | WSL2 Debian (`Linux 6.6.87.2`), 5 隔离 `ip netns` (`vm_cli` ↔ `vm_nat_a` ↔ `vm_wan` ↔ `vm_nat_b` ↔ `vm_exit`), `tc netem delay 40ms 10ms loss 3%` | `sh sandbox/test-full-closed-loop-netns.sh`（原版未修改 `openwrt/veilmesh-fw4.sh` + `openclash-bypass-hook.sh`） | **PASS=16 FAIL=0**（exit 0） | 基于 `v0.1.6`（含 `ObfUDP v3` 掩码包头、`ObfGenome` 在线演化、真 FIPS 203 `ML-KEM-768`、`IP_TTL=2` Low-TTL Opener、`postrouting` 顺序修复）复测：零 `--peer` 自动建链、`15/15 ICMP`（0% 丢包, `avg=41.559ms`）、HTTP 经 `vm_exit` 访问 `vm_wan:8080` 返回 `VEILMESH_WAN_TARGET_OK src=203.0.113.2`、退场 `table inet veilmesh` 与 `vm0` 清理无残留。 |
 | **启发式防抖多路径选路 + 竞争 TUN 检测 + 真实 `POST /api/client/exit`** | Windows 11 (`veilmesh-daemon.exe v0.1.3`) ↔ 境外 VPS ↔ `iStoreOS 24.10.8` (`v0.1.3`) | 22 秒零 `--peer` `--join-uri` 实网自闭环 + `POST /api/client/exit` + `scripts/vps-doctor.sh` | **PASS**（已实测） | 延迟由 `514ms` 降至 **`3–5ms`**（`lan_physical`, `score=994`），22s 内 **0 次抖动/0 次重复打洞**；自动检测出本机 `198.18.0.2` 竞争代理 TUN 并输出大白话提示；`POST /api/client/exit` 实调 `200 OK`；VPS `vps-doctor.sh` 输出 **`OK=11 WARN=0 FAIL=0`**（本轮因环境未注入 VPS 连接别名/IP，未重复直连 VPS）。 |
 | **全自动零知识信令 + 真实公网 STUN + 打洞闭环（零 `--peer`）** | Windows 11 (`veilmesh-daemon.exe --tun-mode mock`) ↔ 境外 VPS (`Ubuntu 18.04`, `StealthTLS v2` TCP `8443` + `DualPortReflector` UDP `3478/3479`) ↔ `iStoreOS 24.10.8` (`--tun-mode auto`) | 双方**仅配共享 `--join-uri`**（含 `spk`/`sni`/`nk`，零手动 `--peer`） | **PASS**（已实测） | ① 公网 UDP `3478/3479` STUN 反射全通；② OpenWrt 出站带 `SO_MARK=0x564d` 绕过 OpenClash 经 `StealthTLS v2` 注册至零知识 `network_bucket`；③ 双端双向打洞约 **6s** 完成 `ObfUDP v2` Noise_IK 建链。 |
 | **真机 OpenWrt 部署与零回归 (`iStoreOS 24.10.8`)** | `iStoreOS 24.10.8` / `Linux 6.6.144 x86_64`（局域网参考路由器） | `opkg install --force-reinstall veilmesh_0.1.2_x86_64.ipk luci-app-veilmesh_0.1.2_all.ipk` + UCI `join_uri` + `/etc/init.d/veilmesh restart` | **PASS**（已实测） | **`nft list table inet veilmesh`** 完整加载成功（TCP MSS `rt mtu` 钳制 + `iifname "vm0"` v4/v6 `masquerade`）；`vm0` (`10.196.42.139/16`)、`tun_active=true`、`meta mark 0x564d return` 置顶 `openclash_output` / `openclash_mangle_output`，OpenClash/Tailscale/EasyTier/`br-lan` 零回归。 |
@@ -27,19 +27,19 @@
 
 ## 2. 仅通过单元测试/回环仿真
 
-| 组件 / Crate | 验证方式 | 最近实测结果（Round 3 终版 `cargo test --workspace`） | 局限性说明 |
+| 组件 / Crate | 验证方式 | 最近实测结果（`v0.1.6` `cargo test --workspace`） | 局限性说明 |
 | :--- | :--- | :--- | :--- |
 | `core-identity` | `cargo test` | **11 passed, 0 failed** | 签名/InviteUri/Policy 逻辑验证，不含真机时钟漂移测试。 |
-| `core-mesh` (`mesh_tests`) | `cargo test` | **4 passed, 0 failed** | 内存路由/状态机单测。 |
-| `core-nat` (lib + `nat_tests`) | `cargo test` | **2 + 9 = 11 passed, 0 failed** | 含无特征高熵变长 `encode_obf_punch_probe` / `decode_obf_punch_probe` 单测。 |
-| `core-netstack` | `cargo test` | **19 passed, 0 failed** | 用户态协议栈单测。 |
-| `core-obfudp` | `cargo test` | **8 passed, 0 failed** | 混淆编解码与帧校验单测（已在 WSL2 `test-dpi-stealth-audit.sh` 补真实 `AF_PACKET` 抓包验证）。 |
-| `core-stealthtls` | `cargo test` | **6 passed, 0 failed** | 回环 TLS 隧道与拆分单测（已在 WSL2 + VPS 补主动探测回落验证）。 |
-| `core-tun` | `cargo test` | **16 passed, 0 failed** | Mock/抽象 TUN 接口单测，不含长期跨设备休眠/唤醒回归。 |
-| `core-ffi` (`veilmesh_ffi`) | `cargo test` | **10 passed, 0 failed** | 含真实 UDP `ObfUDP v2` 双向数据面、`VmProtectSocketFn` 校验与零泄漏启停销毁单测；不含 Android/iOS 真机链接运行。 |
-| `node-daemon` (lib + `closed_loop_e2e`) | `cargo test` | **8 + 18 = 26 passed, 0 failed** | 含 P2P `VMPOL1` gossip 与 `rendezvous-server` 双模 mailbox 策略自动同步端到端测试。 |
-| `rendezvous-server` (`e2e_rendezvous`) | `cargo test` | **5 passed, 0 failed, 1 ignored** | 含 `builtin_split` SSRF 防护转发与双模 `verify_policy_put` 单测；公网高并发压测待做。 |
-| **Rust Workspace 合计** | `cargo test --workspace` | **116 passed, 0 failed, 1 ignored**（0 Rust warnings） | 终版代码全量绿灯。 |
+| `core-mesh` (lib + `mesh_tests`) | `cargo test` | **2 + 4 = 6 passed, 0 failed** | 含 `SubnetRemapRule` 双向 CIDR 冲突重映射与内存路由单测。 |
+| `core-nat` (lib + `nat_tests`) | `cargo test` | **2 + 10 = 12 passed, 0 failed** | 含无特征高熵打洞包（全运行期 0 明文 `VMP1`）与 `execute_birthday_paradox_punch` 多 socket 碰撞单测。 |
+| `core-netstack` | `cargo test` | **20 passed, 0 failed** | 含 `MagicDnsRegistry` (`*.vm.local` A/AAAA) 与 `handle_combined_dns_query` 优先解析单测。 |
+| `core-obfudp` | `cargo test` | **17 passed, 0 failed** | 含 ObfUDP v3 16B 包头掩码、`h1..h4` 动态范围、2048-bit 防重放、USENIX'23 低熵拟态前导、`h4` 无状态 Cookie 与 `ObfGenome` 单测（已在 WSL2 补真实 `AF_PACKET` 抓包验证）。 |
+| `core-stealthtls` | `cargo test` | **10 passed, 0 failed** | 含真 FIPS 203 `ML-KEM-768` + X25519 混合握手、`ReplayCache` 定时清理与回落站点飞行包长校准单测（已在 WSL2 + VPS 补主动探测回落验证）。 |
+| `core-tun` | `cargo test` | **16 passed, 0 failed** | Mock/抽象 TUN 接口与 Windows 竞争代理 TUN 三态检测单测，不含长期跨设备休眠/唤醒回归。 |
+| `core-ffi` (`veilmesh_ffi`) | `cargo test` | **10 passed, 0 failed** | 已适配 ObfUDP v3 范围头与解掩码，含真实 UDP 双向数据面、`VmProtectSocketFn` 校验与零泄漏单测；不含 Android/iOS 真机链接运行。 |
+| `node-daemon` (lib + `closed_loop_e2e`) | `cargo test` | **16 + 19 = 35 passed, 0 failed** | 含 ObfUDP v3、`ObfGenome` 在线演化不掉会话、Birthday Paradox 兜底、MagicDNS/CIDR 重映射透出、全双工 `SplitTunnelStream` 与策略双模同步测试。 |
+| `rendezvous-server` (`e2e_rendezvous`) | `cargo test` | **9 passed, 0 failed, 1 ignored** | 含全双工流式 `SplitStreamOpen/Data/Close`（128 KiB 逐字节核验 + 双重 SSRF 拦截 + 默认禁用）、双模 `verify_policy_put` 与 bucket 隔离单测；公网高并发压测待做。 |
+| **Rust Workspace 合计** | `cargo test --workspace` | **136 passed, 0 failed, 1 ignored**（0 Rust warnings） | `v0.1.6` 终版代码全量绿灯。 |
 | `apps/panel-web` | `node --test` | **12 passed, 0 failed** | 单元与加解密一致性测试，不含真浏览器长期 E2E 交互回归。 |
 | `apps/client-web` | `node --test` | **9 passed, 0 failed** | 单元与客户端逻辑测试，不含真浏览器长期 E2E 交互回归。 |
 | `scripts/privacy-scan.ps1` | PowerShell 正则扫描 | **Git 跟踪文件 0 泄漏** | 本地唯一命中为 `.gitignore` 忽略的 `config/keys/` 本地私钥文件；CI 干净 checkout 为 `PRIVACY_HITS=0`。 |

@@ -305,7 +305,7 @@ impl EngineRuntime {
                                 if n < 4 {
                                     continue;
                                 }
-                                if wire[0..4] == obf_cfg.h1 {
+                                if obf_cfg.matches_h1(wire) {
                                     let local_idx = session_table.allocate_index();
                                     if let Ok((msg2, resp_sess, peer_x25519)) = respond_handshake(
                                         obf_cfg.clone(),
@@ -328,7 +328,7 @@ impl EngineRuntime {
                                         }
                                         let _ = socket.send_to(&msg2, src_addr).await;
                                     }
-                                } else if wire[0..4] == obf_cfg.h2 {
+                                } else if obf_cfg.matches_h2(wire) {
                                     if let Some((peer_node, peer_x25519, init)) =
                                         pending_handshakes.remove(&src_addr)
                                     {
@@ -345,7 +345,7 @@ impl EngineRuntime {
                                             );
                                         }
                                     }
-                                } else if wire[0..4] == obf_cfg.h3 {
+                                } else {
                                     if let Ok(dec) = session_table.decrypt_from_addr(wire, src_addr) {
                                         if dec.frame_type == FrameType::IpPacket {
                                             if let Some(cb) = packet_flow_cb {

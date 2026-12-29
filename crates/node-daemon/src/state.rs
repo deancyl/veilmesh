@@ -19,7 +19,7 @@ use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, StaticPeerSpec, DEFAULT_MESH_CIDR_V4};
 use crate::openwrt_fw4::{generate_fw4_ruleset, generate_fw4_teardown, Fw4Config};
-use crate::runtime::{PolicySyncEvent, RuntimeMetrics, SharedDataPlane};
+use crate::runtime::{peer_magic_dns_name, PolicySyncEvent, RuntimeMetrics, SharedDataPlane};
 
 const IDENTITY_FILE: &str = "identity.json";
 const CONFIG_FILE: &str = "config.json";
@@ -182,6 +182,23 @@ pub struct PeerEndpointStatus {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct ObfGenomeStatus {
+    pub generation: u32,
+    pub summary: String,
+    pub preamble_mode: String,
+    pub burst_count: u8,
+    pub iat_jitter_ms: u16,
+    pub junk_count: u8,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubnetRemapStatus {
+    pub virtual_prefix: String,
+    pub target_prefix: String,
+    pub via_node: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct StatusResponse {
     pub app: &'static str,
     pub version: &'static str,
@@ -216,6 +233,9 @@ pub struct StatusResponse {
     pub policy_sync_source: Option<String>,
     pub policy_synced_epoch: u64,
     pub active_peer_endpoints: Vec<PeerEndpointStatus>,
+    pub obf_genome: ObfGenomeStatus,
+    pub magic_dns_entries: BTreeMap<String, String>,
+    pub subnet_remaps: Vec<SubnetRemapStatus>,
     pub peers: Vec<PeerStatusEntry>,
 }
 
@@ -391,6 +411,15 @@ fn sync_policy_to_plane_sync(
             }
         }
     }
+    if let Ok(mut dns) = plane.magic_dns.try_write() {
+        dns.register(&peer_magic_dns_name(&local_node_id), IpAddr::V4(local_addrs.ipv4));
+        for n in &doc.nodes {
+            if !doc.is_node_revoked(&n.node_id) {
+                let addrs = VirtualAddrs::derive_in_cidr(network_id, &n.node_id, mesh_cidr_v4);
+                dns.register(&peer_magic_dns_name(&n.node_id), IpAddr::V4(addrs.ipv4));
+            }
+        }
+    }
 }
 
 async fn sync_policy_to_plane(
@@ -432,6 +461,16 @@ async fn sync_policy_to_plane(
                 let addrs = VirtualAddrs::derive_in_cidr(network_id, &n.node_id, mesh_cidr_v4);
                 ip_map.insert(IpAddr::V4(addrs.ipv4), n.node_id);
                 ip_map.insert(IpAddr::V6(addrs.ipv6), n.node_id);
+            }
+        }
+    }
+    {
+        let mut dns = plane.magic_dns.write().await;
+        dns.register(&peer_magic_dns_name(&local_node_id), IpAddr::V4(local_addrs.ipv4));
+        for n in &doc.nodes {
+            if !doc.is_node_revoked(&n.node_id) {
+                let addrs = VirtualAddrs::derive_in_cidr(network_id, &n.node_id, mesh_cidr_v4);
+                dns.register(&peer_magic_dns_name(&n.node_id), IpAddr::V4(addrs.ipv4));
             }
         }
     }
@@ -1064,6 +1103,36 @@ impl DaemonState {
         };
         active_peer_endpoints.sort_by(|a, b| a.node_id.cmp(&b.node_id));
 
+        let (generation, active_genome) = plane.obf_genome_snapshot().await;
+        let obf_genome = ObfGenomeStatus {
+            generation,
+            summary: active_genome.summary(),
+            preamble_mode: active_genome.preamble_mode.as_str().to_string(),
+            burst_count: active_genome.burst_count,
+            iat_jitter_ms: active_genome.iat_jitter_ms,
+            junk_count: active_genome.junk_count,
+        };
+        let magic_dns_entries: BTreeMap<String, String> = plane
+            .magic_dns
+            .read()
+            .await
+            .entries()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_string()))
+            .collect();
+        let subnet_remaps: Vec<SubnetRemapStatus> = plane
+            .exit_resolver
+            .read()
+            .await
+            .subnet_remaps()
+            .iter()
+            .map(|r| SubnetRemapStatus {
+                virtual_prefix: format!("{}/{}", r.virtual_prefix.network, r.virtual_prefix.prefix_len),
+                target_prefix: format!("{}/{}", r.target_prefix.network, r.target_prefix.prefix_len),
+                via_node: r.via_node.to_hex(),
+            })
+            .collect();
+
         let resolved_exit_node = {
             let resolver = plane.exit_resolver.read().await;
             resolver
@@ -1169,6 +1238,9 @@ impl DaemonState {
             policy_sync_source,
             policy_synced_epoch,
             active_peer_endpoints,
+            obf_genome,
+            magic_dns_entries,
+            subnet_remaps,
             peers,
         }
     }

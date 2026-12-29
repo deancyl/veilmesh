@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub const MAX_ENVELOPE_BYTES: usize = 256 * 1024;
 pub const MAX_SPLIT_OUTBOUND_RESPONSE_BYTES: usize = 64 * 1024;
+pub const MAX_SPLIT_STREAMS_PER_CONN: usize = 32;
+pub const MAX_SPLIT_STREAM_CHUNK_BYTES: usize = 16 * 1024;
 pub const RDV_REG_DOMAIN: &[u8] = b"veilmesh-rdv-reg-v1";
 pub const RDV_POL_DOMAIN: &[u8] = b"veilmesh-rdv-pol-v1";
 pub const MAX_REG_CLOCK_SKEW_SEC: u64 = 120;
@@ -61,6 +63,18 @@ pub enum ClientMessage {
         request_id: String,
         e2ee_envelope: String,
     },
+    SplitStreamOpen {
+        stream_id: u32,
+        host: String,
+        port: u16,
+    },
+    SplitStreamData {
+        stream_id: u32,
+        data_hex: String,
+    },
+    SplitStreamClose {
+        stream_id: u32,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +107,17 @@ pub enum ServerMessage {
         request_id: String,
         response_hex: String,
         truncated: bool,
+    },
+    SplitStreamOpened {
+        stream_id: u32,
+    },
+    SplitStreamData {
+        stream_id: u32,
+        data_hex: String,
+    },
+    SplitStreamClosed {
+        stream_id: u32,
+        reason: Option<String>,
     },
     Error {
         message: String,

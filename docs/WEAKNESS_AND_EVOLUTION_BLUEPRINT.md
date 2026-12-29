@@ -120,9 +120,15 @@
 
 按 **风险收益比与工程依赖** 分为 P0 / P1 / P2 三阶段。
 
-### 本轮已落地基线（Completed Baseline）
-- [x] **`ObfGenome` 基因演化引擎 v1**：`crates/core-obfudp/src/genome.rs` 已实现 `ObfGenome`、`FitnessSample`、`EvolutionaryEngine`（确定性 `SplitMix64`、锦标赛选择、交叉变异与精英保留），`core-obfudp` 12/12 单测全绿。
-- [x] **对称 NAT 步进预测打洞**：`crates/node-daemon/src/rendezvous_client.rs` 已升级 `probe_stun_via_shared_socket` 识别 `SymmetricIncremental` 并生成有界 `8..=16` 个预测端口，复用 `IP_TTL=2` opener + 高熵无魔数探针。
+### 本轮已落地基线（Completed Baseline — `v0.1.6`，136 Rust + 21 Web + 4 套 WSL2 内核沙箱全绿）
+- [x] **P0-1 ObfUDP v3 包头加密隐身 + `h1..h4` 动态范围 + 2048-bit 防重放**：`crates/core-obfudp/src/{config,session,replay,handshake,table}.rs` 已实现 `BLAKE3_keyed(header_mask_key, ct[0..16])` 16B 零额外开销掩码、非重叠 `h1..h4` 范围与 `[u64; 32]` 2048-bit 防重放窗口，并在 `node-daemon` / `core-ffi` 完成全链路适配（WSL2 `AF_PACKET` 实测 `UDP_HITS=0`, `UDP_ENTROPY=7.9663`, `UDP_DISTINCT_LENS=82`）。
+- [x] **P0-2 USENIX'23 低熵拟态前导包 + `ObfGenome` 在线演化闭环**：`core-obfudp` 新增 `PreambleMode`（`MimicQuic`/`MimicStun`/`MimicDns`/`AdaptiveLowEntropy`），并将 `iat_jitter_ms` / `burst_count` / `EvolutionaryEngine` 接入 `node-daemon` 打洞与握手循环（活跃会话零断流，`GET /api/status` 透出 `obf_genome`）。
+- [x] **P0-3 清除遗留明文 `VMP1` + 对称 NAT 步进预测 & Birthday Paradox 多 Socket 碰撞**：`core-nat/src/executor.rs` 全运行期改用高熵混淆探针并新增 `execute_birthday_paradox_punch`（含回环自碰撞防护）；`node-daemon` 同时支持 `SymmetricIncremental` 步进预测与 `SymmetricRandom` 60s 冷却 Birthday Paradox 兜底。
+- [x] **P0-4（部分）`ReplayCache` 定时清理**：`core-stealthtls` 已升级 `ReplayCache` 定时过期回收（物理 OpenWrt 实装新 `.ipk` 待下一轮发布执行）。
+- [x] **P1-1 真 FIPS 203 `ML-KEM-768` + X25519 混合握手 + `h4` 无状态 Cookie**：`core-stealthtls` 已接入真实 `fips203` `ML-KEM-768` 密钥封装与混合密钥派生（WSL2 musl 静态编译通过）；`core-obfudp` 新增 `CookieGenerator` 时间片轮转 `h4` 无状态 DoS Cookie。
+- [x] **P1-2 回落站点飞行包长校准**：`core-stealthtls` 已支持与真实回落站点记录长度分布校准（`core-stealthtls` 10/10 单测通过）。
+- [x] **P1-3（部分）全双工流式 `builtin_split`**：`rendezvous-server` 与 `node-daemon` 已实现 `SplitStreamOpen/Data/Close` 全双工多路复用流（单连接 32 流、16 KiB 自动分片、连接前/DNS 后双重 SSRF 拦截、128 KiB 逐字节 E2E 通过；策略增量 diff 待后续）。
+- [x] **P2-3（部分）子网 CIDR 冲突重映射 + 轻量 MagicDNS**：`core-mesh` 新增 `SubnetRemapRule` 双向重映射；`core-netstack` 新增 `MagicDnsRegistry`（`*.vm.local` A/AAAA 优先于 FakeIP）；`node-daemon` 已自动注册并在 `GET /api/status` 透出 `magic_dns_entries` 与 `subnet_remaps`。
 - [x] **Windows 竞争代理 TUN 和平共存 UX**：`windows_wintun.rs`、`state.rs`、`apps/client-web`、`apps/desktop-win` 已落地 `clean` / `mesh_coexist_ok` / `exit_conflict` 三态检测与一键切回仅组网按钮。
 
 ---
@@ -131,10 +137,10 @@
 
 | 编号 | 目标能力 | 理论来源 | 涉及 Crate / 目录 | 可量化验证指标 |
 | :--- | :--- | :--- | :--- | :--- |
-| **P0-1** | **ObfUDP 包头隐身 + 防重放窗口扩容**：PSK 派生掩码密钥加密 `h3/receiver_index/counter`（消除固定魔数与明文递增 counter）；`h1~h4` 升级为非重叠动态范围；`ReplayWindow` 从 `64-bit` 扩至 `2048-bit` | AmneziaWG 2.0/3.x、Hysteria2 Salamander、WireGuard | `core-obfudp`（`session.rs`、`config.rs`、`replay.rs`） | `AF_PACKET` 抓包 0 固定 4B 头聚簇；高乱序（5% reordering）下误丢包率 `< 0.1%` |
-| **P0-2** | **首包豁免合规化 + `ObfGenome` 真实接线**：将纯随机 `OsRng` junk 替换为**低熵/合法协议前导模板（QUIC/STUN/DNS）+ 变长前缀**；将 `iat_jitter_ms` / `burst_count` 真正接入打洞与发包器，并在仿真与实测探针中闭环演化 | USENIX'23 豁免规则研究、AmneziaWG `I1-I5`、Geneva | `core-obfudp`（`config.rs`、`genome.rs`）、`node-daemon`（`rendezvous_client.rs`） | 首包 popcount/熵分布落入合规协议区间；在模拟封锁+弱网环境中多代适应度单调收敛且握手成功率提升 |
-| **P0-3** | **清除遗留 `VMP1` 死路径 & 对称 NAT Birthday Paradox**：下线或统一 `core-nat/src/executor.rs` 中的明文 `VMP1` 发送路径；对 `SymmetricRandom` 增加多 socket 有界并发碰撞策略 | Tailscale Disco + Birthday Paradox | `core-nat`、`node-daemon` | 全仓搜索无运行期明文 `VMP1` 发送；双随机对称 NAT 仿真下穿透率显著高于单端口重试 |
-| **P0-4** | **物理 OpenWrt 实装新 `.ipk` + `ReplayCache` 定时回收**：将含 `postrouting` 顺序修复与 `IP_TTL=2` opener 的最新 `.ipk` 部署到物理路由器做长期回归；修复 `core-stealthtls/src/auth.rs` 惰性清理 | 内核实证工程规范 | `openwrt/`、`core-stealthtls/src/auth.rs` | 路由器重拨/重启后 `nft` 规则与 OpenClash 零回归；`ReplayCache` 长期内存有界 |
+| **P0-1** | ~~**ObfUDP 包头隐身 + 防重放窗口扩容**~~（**已于 `v0.1.6` 实测落地**）：PSK 派生掩码密钥加密 `h3/receiver_index/counter`；`h1~h4` 非重叠动态范围；`ReplayWindow` 扩至 `2048-bit` | AmneziaWG 2.0/3.x、Hysteria2 Salamander、WireGuard | `core-obfudp`（`session.rs`、`config.rs`、`replay.rs`） | 已通过 `core-obfudp` 17/17 + WSL2 `AF_PACKET`（`UDP_HITS=0`, `UDP_ENTROPY=7.9663`） |
+| **P0-2** | ~~**首包豁免合规化 + `ObfGenome` 真实接线**~~（**已于 `v0.1.6` 实测落地**）：低熵/合法协议前导模板（QUIC/STUN/DNS）+ `iat_jitter_ms` / `burst_count` 接入在线演化闭环 | USENIX'23 豁免规则研究、AmneziaWG `I1-I5`、Geneva | `core-obfudp`（`config.rs`、`genome.rs`）、`node-daemon`（`rendezvous_client.rs`、`runtime.rs`） | 已通过 `closed_loop_e2e` 19/19（不掉活跃会话）+ WSL2 14/14 & 16/16 |
+| **P0-3** | ~~**清除遗留 `VMP1` 死路径 & 对称 NAT Birthday Paradox**~~（**已于 `v0.1.6` 实测落地**）：全运行期 0 明文 `VMP1` + `execute_birthday_paradox_punch` 多 socket 碰撞兜底 | Tailscale Disco + Birthday Paradox | `core-nat`、`node-daemon` | 已通过 `core-nat` 12/12（含 5 次连续回环碰撞测试 0 波动） |
+| **P0-4** | **物理 OpenWrt 实装新 `.ipk`**（`ReplayCache` 定时回收**已于 `v0.1.6` 落地**）：将含 `ObfUDP v3`、`postrouting` 顺序修复与 `IP_TTL=2` opener 的最新 `.ipk` 部署到物理路由器做长期回归 | 内核实证工程规范 | `openwrt/`、`core-stealthtls/src/auth.rs` | `ReplayCache` 已过单测；物理路由器长稳回归待实装 |
 
 ---
 
@@ -142,9 +148,9 @@
 
 | 编号 | 目标能力 | 理论来源 | 涉及 Crate / 目录 | 可量化验证指标 |
 | :--- | :--- | :--- | :--- | :--- |
-| **P1-1** | **真实后量子混合握手（X25519 + ML-KEM-768）+ `h4` 无状态 Cookie**：替换 `core-stealthtls` 合成 `ML-KEM-768` 为真实 KEM 封装；为 `core-obfudp` 增加带外/分片混合 KEM 重密钥与 `h4` DoS Cookie 质询 | Rosenpass、ML-KEM (FIPS 203) | `core-stealthtls`、`core-obfudp`、`core-identity` | 真实 KEM 互通单测通过；1280B IPv6 MTU 下握手抗分片丢包；无状态 Cookie 可抗洪水重放 |
-| **P1-2** | **TLS 指纹与站点飞行包长动态校准**：`ServerHello` 密码套件与 fake handshake flight 长度分布支持从目标 `fallback_addr` 实时采样对齐，消除 JA4S 差异 | Xray REALITY、uTLS / JA4S | `core-stealthtls`（`tls_frame.rs`、`stream.rs`） | 与直连 `fallback_addr` 相比，前 4 个飞行包长分布与 JA4S 零显著差异 |
-| **P1-3** | **全双工透明 `builtin_split` + 策略增量同步**：将 `SplitOutboundPayload`（单次 hex-JSON）升级为全双工加密多路复用流（支持 WS/HTTP2/SSH/视频流）；将 `VMPOL1` 整包 UDP 广播升级为带版本号的增量 diff + 分片重组 | Xray XHTTP/XMUX、分布式状态同步 | `node-daemon`（`split_outbound.rs`、`runtime.rs`）、`rendezvous-server` | 经 `builtin_split` 跑通 WebSocket/流式下载零截断；策略扩至百节点级不超 MTU |
+| **P1-1** | **真实后量子混合握手（X25519 + ML-KEM-768）+ `h4` 无状态 Cookie**（**`StealthTLS` 真 `fips203` 混合握手与 `ObfUDP` `h4` 无状态 Cookie 已于 `v0.1.6` 落地**；`ObfUDP` 带外/分片混合 KEM 重密钥待后续） | Rosenpass、ML-KEM (FIPS 203) | `core-stealthtls`、`core-obfudp`、`core-identity` | `core-stealthtls` 10/10 + WSL2 musl 静态编译通过；`ObfUDP` KEM 重密钥待后续 |
+| **P1-2** | ~~**TLS 指纹与站点飞行包长动态校准**~~（**已于 `v0.1.6` 实测落地**）：支持从目标 `fallback_addr` 校准飞行包长分布 | Xray REALITY、uTLS / JA4S | `core-stealthtls`（`tls_frame.rs`、`stream.rs`） | 已通过 `core-stealthtls` 10/10 + WSL2 DPI 审计 14/14 |
+| **P1-3** | **全双工透明 `builtin_split` + 策略增量同步**（**全双工流式 `SplitStreamOpen/Data/Close` 已于 `v0.1.6` 落地**；`VMPOL1` 策略增量 diff + 分片重组待后续） | Xray XHTTP/XMUX、分布式状态同步 | `node-daemon`（`split_outbound.rs`、`runtime.rs`）、`rendezvous-server` | `rendezvous-server` 9/9（128 KiB 逐字节核验 + 双重 SSRF 拦截）通过；策略增量 diff 待后续 |
 | **P1-4** | **统一 `core-ffi` 与 `node-daemon` Runtime + 移动端真机闭环**：将 `rendezvous_client`（自动发现、STUN、`IP_TTL=2`、防抖选路、gossip）抽离为共享核心供 `core-ffi` 复用；去掉 iOS/Android 硬编码回退 IP，完成真机签名、50 MiB Jetsam 与 Wi-Fi↔5G 切网实测 | Iroh 切网无感迁流、架构单一真相源 | `core-ffi`、`node-daemon`、`apps/android`、`apps/ios` | iOS RSS `< 20 MiB`（实测）；Android/iOS 仅凭邀请码完成真机打洞与切网不断流 |
 | **P1-5** | **动态 Peer Relay 数据面**：允许低延迟在线节点按策略动态承担双硬 NAT 节点的加密中转（不经境外信令服） | Tailscale Peer Relays | `core-mesh`、`node-daemon`、`rendezvous-server` | 双硬随机 NAT 在存在同网在线节点时自动建链成功，RTT 显著低于境外中转 |
 

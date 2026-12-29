@@ -8,7 +8,7 @@
 
 use rand::RngCore;
 
-use crate::config::ObfConfig;
+use crate::config::{ObfConfig, PreambleMode};
 
 pub const MIN_JUNK_COUNT: u8 = 0;
 pub const MAX_JUNK_COUNT: u8 = 4;
@@ -109,6 +109,8 @@ pub struct ObfGenome {
     pub iat_jitter_ms: u16,
     /// Hole-punch burst packet count per candidate (`1..=4`).
     pub burst_count: u8,
+    /// USENIX'23 compliant preamble shaping strategy.
+    pub preamble_mode: PreambleMode,
 }
 
 impl Default for ObfGenome {
@@ -128,6 +130,7 @@ impl ObfGenome {
             pad_max: 48,
             iat_jitter_ms: 8,
             burst_count: 2,
+            preamble_mode: PreambleMode::AdaptiveLowEntropy,
         }
     }
 
@@ -158,6 +161,7 @@ impl ObfGenome {
         let pad_max = sm.gen_range_u16(pad_min, MAX_PAD_LEN);
         let iat_jitter_ms = sm.gen_range_u16(MIN_IAT_JITTER_MS, MAX_IAT_JITTER_MS);
         let burst_count = sm.gen_range_u8(MIN_BURST_COUNT, MAX_BURST_COUNT);
+        let preamble_mode = PreambleMode::from_u8(sm.gen_range_u8(0, 3));
         Self {
             junk_count,
             junk_min,
@@ -166,6 +170,7 @@ impl ObfGenome {
             pad_max,
             iat_jitter_ms,
             burst_count,
+            preamble_mode,
         }
         .clamped()
     }
@@ -188,6 +193,11 @@ impl ObfGenome {
                 self.burst_count
             } else {
                 other.burst_count
+            },
+            preamble_mode: if (mask & (1 << 7)) == 0 {
+                self.preamble_mode
+            } else {
+                other.preamble_mode
             },
         };
         child.clamped()
@@ -227,12 +237,16 @@ impl ObfGenome {
             let delta = (sm.gen_range_u8(0, 2) as i16) - 1;
             self.burst_count = ((self.burst_count as i16) + delta).max(1) as u8;
         }
+        if sm.next_f64() < p {
+            self.preamble_mode = PreambleMode::from_u8(sm.gen_range_u8(0, 3));
+        }
 
         self.clamp();
     }
 
-    /// Apply preamble junk and padding parameters onto an existing `ObfConfig`
-    /// without modifying its PSK-derived magic headers `h1..h4`.
+    /// Apply preamble junk, padding, timing jitter, burst, and preamble shaping
+    /// parameters onto an existing `ObfConfig` without modifying its PSK-derived
+    /// magic headers or header mask key.
     pub fn apply_to_obf_config(&self, cfg: &mut ObfConfig) {
         let safe = self.clamped();
         cfg.junk_count = safe.junk_count;
@@ -240,20 +254,24 @@ impl ObfGenome {
         cfg.junk_max = safe.junk_max as usize;
         cfg.pad_min = safe.pad_min as usize;
         cfg.pad_max = safe.pad_max as usize;
+        cfg.iat_jitter_ms = safe.iat_jitter_ms;
+        cfg.burst_count = safe.burst_count;
+        cfg.preamble_mode = safe.preamble_mode;
     }
 
     /// Compact single-line diagnostic summary for logs and runtime introspection.
     pub fn summary(&self) -> String {
         let safe = self.clamped();
         format!(
-            "junk={}({}..{}) pad=({}..{}) iat={}ms burst={}",
+            "junk={}({}..{}) pad=({}..{}) iat={}ms burst={} mode={}",
             safe.junk_count,
             safe.junk_min,
             safe.junk_max,
             safe.pad_min,
             safe.pad_max,
             safe.iat_jitter_ms,
-            safe.burst_count
+            safe.burst_count,
+            safe.preamble_mode.as_str()
         )
     }
 }
@@ -472,6 +490,7 @@ mod tests {
             pad_max: 1,
             iat_jitter_ms: 9999,
             burst_count: 0,
+            preamble_mode: PreambleMode::MimicQuic,
         };
         g.clamp();
         assert_genome_in_bounds(&g);
@@ -501,6 +520,7 @@ mod tests {
         let psk = [0x42u8; 32];
         let mut cfg = ObfConfig::derive_from_psk(&psk);
         let original_headers = (cfg.h1, cfg.h2, cfg.h3, cfg.h4);
+        let original_mask_key = cfg.header_mask_key;
 
         let genome = ObfGenome {
             junk_count: 4,
@@ -510,16 +530,22 @@ mod tests {
             pad_max: 64,
             iat_jitter_ms: 15,
             burst_count: 3,
+            preamble_mode: PreambleMode::MimicDns,
         };
         genome.apply_to_obf_config(&mut cfg);
 
         assert_eq!((cfg.h1, cfg.h2, cfg.h3, cfg.h4), original_headers);
+        assert_eq!(cfg.header_mask_key, original_mask_key);
         assert_eq!(cfg.junk_count, 4);
         assert_eq!(cfg.junk_min, 40);
         assert_eq!(cfg.junk_max, 160);
         assert_eq!(cfg.pad_min, 12);
         assert_eq!(cfg.pad_max, 64);
+        assert_eq!(cfg.iat_jitter_ms, 15);
+        assert_eq!(cfg.burst_count, 3);
+        assert_eq!(cfg.preamble_mode, PreambleMode::MimicDns);
         assert!(genome.summary().contains("junk=4(40..160)"));
+        assert!(genome.summary().contains("mode=dns"));
     }
 
     /// Simulated harsh DPI + weak-network environment:

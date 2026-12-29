@@ -1,4 +1,5 @@
-use std::net::{IpAddr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -6,6 +7,7 @@ use rand::Rng;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use crate::punch::{PunchOutcome, PunchStateMachine, PunchStrategy};
 use crate::stun::predict_next_ports;
@@ -25,8 +27,13 @@ pub const OBF_PUNCH_MAX_PAD: usize = OBF_PUNCH_MAX_LEN - OBF_PUNCH_MIN_LEN;
 const SPRAY_BURST_SIZE: usize = 16;
 const SPRAY_BURST_PAUSE: Duration = Duration::from_millis(5);
 const SPRAY_DRAIN_WINDOW: Duration = Duration::from_millis(500);
+const BIRTHDAY_MIN_SOCKETS: usize = 8;
+const BIRTHDAY_MAX_SOCKETS: usize = 64;
+const BIRTHDAY_BURST_SIZE: usize = 16;
+const BIRTHDAY_BURST_PAUSE: Duration = Duration::from_millis(2);
 
 /// Encodes a 21-byte hole-punch probe packet (`VMP1` + kind + 16-byte token).
+#[deprecated(note = "use encode_obf_punch_probe to avoid plaintext VMP1 magic on wire")]
 pub fn encode_punch_probe(kind: u8, token: &[u8; 16]) -> [u8; PUNCH_PROBE_LEN] {
     let mut out = [0u8; PUNCH_PROBE_LEN];
     out[0..4].copy_from_slice(PUNCH_PROBE_MAGIC);
@@ -36,6 +43,7 @@ pub fn encode_punch_probe(kind: u8, token: &[u8; 16]) -> [u8; PUNCH_PROBE_LEN] {
 }
 
 /// Decodes a hole-punch probe packet, returning `(kind, token)` on match.
+#[deprecated(note = "use decode_obf_punch_probe to avoid plaintext VMP1 magic on wire")]
 pub fn decode_punch_probe(buf: &[u8]) -> Option<(u8, [u8; 16])> {
     if buf.len() != PUNCH_PROBE_LEN || &buf[0..4] != PUNCH_PROBE_MAGIC {
         return None;
@@ -47,6 +55,13 @@ pub fn decode_punch_probe(buf: &[u8]) -> Option<(u8, [u8; 16])> {
     let mut token = [0u8; 16];
     token.copy_from_slice(&buf[5..21]);
     Some((kind, token))
+}
+
+fn fresh_obf_punch_probe(key: &[u8; 32], kind: u8, token: &[u8; 16]) -> Vec<u8> {
+    let mut rng = rand::thread_rng();
+    let nonce: [u8; OBF_PUNCH_NONCE_LEN] = rng.gen();
+    let pad_len = rng.gen_range(0..=OBF_PUNCH_MAX_PAD);
+    encode_obf_punch_probe(key, kind, token, &nonce, pad_len)
 }
 
 #[inline]
@@ -195,12 +210,13 @@ pub fn decode_obf_punch_probe(key: &[u8; 32], buf: &[u8]) -> Option<(u8, [u8; 16
 
 /// Executes concurrent UDP cone hole-punching probes against `remote_candidates`.
 ///
-/// Sends `SYN(probe_token)` to all candidates each round, replies `ACK(probe_token)`
-/// upon receiving a matching peer `SYN`, and returns the confirmed remote `SocketAddr`
-/// upon receiving a matching `ACK`.
+/// Sends obfuscated `SYN(probe_token)` probes to all candidates each round, replies
+/// obfuscated `ACK(probe_token)` upon receiving a matching peer `SYN`, and returns the
+/// confirmed remote `SocketAddr` upon receiving a matching `ACK`.
 pub async fn execute_udp_cone_punch(
     sock: &UdpSocket,
     remote_candidates: &[SocketAddr],
+    probe_key: &[u8; 32],
     probe_token: [u8; 16],
     rounds: usize,
     interval: Duration,
@@ -209,13 +225,12 @@ pub async fn execute_udp_cone_punch(
         return Err(NatError::NoCandidates);
     }
 
-    let syn = encode_punch_probe(PROBE_KIND_SYN, &probe_token);
-    let ack = encode_punch_probe(PROBE_KIND_ACK, &probe_token);
     let mut buf = [0u8; 256];
     let effective_rounds = rounds.max(1);
 
     for _ in 0..effective_rounds {
         for &target in remote_candidates {
+            let syn = fresh_obf_punch_probe(probe_key, PROBE_KIND_SYN, &probe_token);
             let _ = sock.send_to(&syn, target).await;
         }
 
@@ -228,12 +243,17 @@ pub async fn execute_udp_cone_punch(
             let remaining = deadline - now;
             match tokio::time::timeout(remaining, sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, peer))) => {
-                    if let Some((kind, tok)) = decode_punch_probe(&buf[..n]) {
+                    if let Some((kind, tok)) = decode_obf_punch_probe(probe_key, &buf[..n]) {
                         if tok != probe_token {
                             continue;
                         }
                         match kind {
                             PROBE_KIND_SYN => {
+                                let ack = fresh_obf_punch_probe(
+                                    probe_key,
+                                    PROBE_KIND_ACK,
+                                    &probe_token,
+                                );
                                 let _ = sock.send_to(&ack, peer).await;
                             }
                             PROBE_KIND_ACK => {
@@ -258,19 +278,19 @@ pub async fn execute_sym_predict_spray(
     sock: &UdpSocket,
     base_ip: IpAddr,
     predicted_ports: &[u16],
+    probe_key: &[u8; 32],
     probe_token: [u8; 16],
 ) -> Result<SocketAddr, NatError> {
     if predicted_ports.is_empty() {
         return Err(NatError::NoCandidates);
     }
 
-    let syn = encode_punch_probe(PROBE_KIND_SYN, &probe_token);
-    let ack = encode_punch_probe(PROBE_KIND_ACK, &probe_token);
     let mut buf = [0u8; 256];
 
     for chunk in predicted_ports.chunks(SPRAY_BURST_SIZE) {
         for &port in chunk {
             let target = SocketAddr::new(base_ip, port);
+            let syn = fresh_obf_punch_probe(probe_key, PROBE_KIND_SYN, &probe_token);
             let _ = sock.send_to(&syn, target).await;
         }
 
@@ -283,18 +303,21 @@ pub async fn execute_sym_predict_spray(
             }
             match tokio::time::timeout(deadline - now, sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, peer))) => {
-                    if let Some((kind, tok)) = decode_punch_probe(&buf[..n]) {
+                    if let Some((kind, tok)) = decode_obf_punch_probe(probe_key, &buf[..n]) {
                         if tok != probe_token {
                             continue;
                         }
                         if kind == PROBE_KIND_SYN {
+                            let ack =
+                                fresh_obf_punch_probe(probe_key, PROBE_KIND_ACK, &probe_token);
                             let _ = sock.send_to(&ack, peer).await;
                         } else if kind == PROBE_KIND_ACK {
                             return Ok(peer);
                         }
                     }
                 }
-                _ => break,
+                Ok(Err(_)) => continue,
+                Err(_) => break,
             }
         }
     }
@@ -308,11 +331,12 @@ pub async fn execute_sym_predict_spray(
         }
         match tokio::time::timeout(deadline - now, sock.recv_from(&mut buf)).await {
             Ok(Ok((n, peer))) => {
-                if let Some((kind, tok)) = decode_punch_probe(&buf[..n]) {
+                if let Some((kind, tok)) = decode_obf_punch_probe(probe_key, &buf[..n]) {
                     if tok != probe_token {
                         continue;
                     }
                     if kind == PROBE_KIND_SYN {
+                        let ack = fresh_obf_punch_probe(probe_key, PROBE_KIND_ACK, &probe_token);
                         let _ = sock.send_to(&ack, peer).await;
                     } else if kind == PROBE_KIND_ACK {
                         return Ok(peer);
@@ -327,8 +351,148 @@ pub async fn execute_sym_predict_spray(
     Err(NatError::Timeout(SPRAY_DRAIN_WINDOW))
 }
 
+/// Executes a Birthday Paradox multi-socket UDP hole-punch spray against random high
+/// ports on `base_ip` for hard symmetric NAT traversal.
+///
+/// `socket_count` is clamped to `8..=64`. Returns the winning `(socket, peer_addr)` pair
+/// as soon as any socket receives an authenticated obfuscated `ACK`.
+pub async fn execute_birthday_paradox_punch(
+    base_ip: IpAddr,
+    probe_key: &[u8; 32],
+    probe_token: [u8; 16],
+    socket_count: usize,
+    probes_per_socket: usize,
+    timeout: Duration,
+) -> Result<(Arc<UdpSocket>, SocketAddr), NatError> {
+    let count = socket_count.clamp(BIRTHDAY_MIN_SOCKETS, BIRTHDAY_MAX_SOCKETS);
+    let per_socket = probes_per_socket.max(1);
+    let bind_addr = match base_ip {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+
+    let overall_deadline = Instant::now() + timeout;
+    let key = *probe_key;
+
+    let mut sockets = Vec::with_capacity(count);
+    let mut self_ports_set = HashSet::with_capacity(count);
+    for _ in 0..count {
+        let sock = Arc::new(UdpSocket::bind(bind_addr).await?);
+        if let Ok(local) = sock.local_addr() {
+            self_ports_set.insert(local.port());
+        }
+        sockets.push(sock);
+    }
+    let self_ports = Arc::new(self_ports_set);
+
+    let mut join_set = JoinSet::new();
+
+    for sock in sockets {
+        let self_ports = Arc::clone(&self_ports);
+        join_set.spawn(async move {
+            let mut buf = [0u8; 256];
+            let mut sent = 0usize;
+            let is_loopback = base_ip.is_loopback();
+
+            while sent < per_socket && Instant::now() < overall_deadline {
+                let burst_end = (sent + BIRTHDAY_BURST_SIZE).min(per_socket);
+                while sent < burst_end {
+                    let port: u16 = loop {
+                        let cand: u16 = rand::thread_rng().gen_range(1024..=u16::MAX);
+                        if !is_loopback || !self_ports.contains(&cand) {
+                            break cand;
+                        }
+                    };
+                    let target = SocketAddr::new(base_ip, port);
+                    let syn = fresh_obf_punch_probe(&key, PROBE_KIND_SYN, &probe_token);
+                    let _ = sock.send_to(&syn, target).await;
+                    sent += 1;
+                }
+
+                let drain_until = (Instant::now() + BIRTHDAY_BURST_PAUSE).min(overall_deadline);
+                while Instant::now() < drain_until {
+                    let rem = drain_until.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                        Ok(Ok((n, peer))) => {
+                            if peer.ip() == base_ip && self_ports.contains(&peer.port()) {
+                                continue;
+                            }
+                            if let Some((kind, tok)) = decode_obf_punch_probe(&key, &buf[..n]) {
+                                if tok != probe_token {
+                                    continue;
+                                }
+                                match kind {
+                                    PROBE_KIND_SYN => {
+                                        let ack =
+                                            fresh_obf_punch_probe(&key, PROBE_KIND_ACK, &probe_token);
+                                        let _ = sock.send_to(&ack, peer).await;
+                                    }
+                                    PROBE_KIND_ACK => {
+                                        return Some((sock, peer));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Ok(Err(_)) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // Final listen window until overall timeout expires.
+            while Instant::now() < overall_deadline {
+                let rem = overall_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                    Ok(Ok((n, peer))) => {
+                        if peer.ip() == base_ip && self_ports.contains(&peer.port()) {
+                            continue;
+                        }
+                        if let Some((kind, tok)) = decode_obf_punch_probe(&key, &buf[..n]) {
+                            if tok != probe_token {
+                                continue;
+                            }
+                            match kind {
+                                PROBE_KIND_SYN => {
+                                    let ack =
+                                        fresh_obf_punch_probe(&key, PROBE_KIND_ACK, &probe_token);
+                                    let _ = sock.send_to(&ack, peer).await;
+                                }
+                                PROBE_KIND_ACK => {
+                                    return Some((sock, peer));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Ok(Err(_)) => continue,
+                    Err(_) => break,
+                }
+            }
+
+            None
+        });
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some(winner)) = res {
+            join_set.abort_all();
+            return Ok(winner);
+        }
+    }
+
+    Err(NatError::Timeout(timeout))
+}
+
 async fn execute_tcp_sim_open(
     remote_candidates: &[SocketAddr],
+    probe_key: &[u8; 32],
     probe_token: [u8; 16],
     timeout: Duration,
 ) -> Result<SocketAddr, NatError> {
@@ -336,19 +500,20 @@ async fn execute_tcp_sim_open(
         return Err(NatError::NoCandidates);
     }
 
-    let syn = encode_punch_probe(PROBE_KIND_SYN, &probe_token);
     for &target in remote_candidates {
+        let nonce: [u8; OBF_PUNCH_NONCE_LEN] = rand::thread_rng().gen();
+        let syn = encode_obf_punch_probe(probe_key, PROBE_KIND_SYN, &probe_token, &nonce, 0);
         let attempt = tokio::time::timeout(timeout, async {
             let mut stream = TcpStream::connect(target).await?;
             stream.write_all(&syn).await?;
-            let mut resp = [0u8; PUNCH_PROBE_LEN];
+            let mut resp = [0u8; OBF_PUNCH_MIN_LEN];
             stream.read_exact(&mut resp).await?;
             Ok::<_, std::io::Error>((resp, stream.peer_addr().unwrap_or(target)))
         })
         .await;
 
         if let Ok(Ok((resp, peer))) = attempt {
-            if let Some((kind, tok)) = decode_punch_probe(&resp) {
+            if let Some((kind, tok)) = decode_obf_punch_probe(probe_key, &resp) {
                 if tok == probe_token && (kind == PROBE_KIND_SYN || kind == PROBE_KIND_ACK) {
                     return Ok(peer);
                 }
@@ -369,6 +534,7 @@ pub struct PunchPlanContext {
     pub sym_stride: Option<i32>,
     pub sym_spray_count: usize,
     pub remote_tcp_candidates: Vec<SocketAddr>,
+    pub probe_key: [u8; 32],
     pub probe_token: [u8; 16],
     pub cone_rounds: usize,
     pub cone_interval: Duration,
@@ -385,6 +551,7 @@ impl Default for PunchPlanContext {
             sym_stride: None,
             sym_spray_count: 64,
             remote_tcp_candidates: Vec::new(),
+            probe_key: [0u8; 32],
             probe_token: [0u8; 16],
             cone_rounds: 3,
             cone_interval: Duration::from_millis(200),
@@ -407,6 +574,7 @@ pub async fn execute_punch_plan(
                 match execute_udp_cone_punch(
                     sock,
                     &ctx.remote_ipv6_candidates,
+                    &ctx.probe_key,
                     ctx.probe_token,
                     ctx.cone_rounds,
                     ctx.cone_interval,
@@ -426,6 +594,7 @@ pub async fn execute_punch_plan(
                 match execute_udp_cone_punch(
                     sock,
                     &ctx.remote_udp_candidates,
+                    &ctx.probe_key,
                     ctx.probe_token,
                     ctx.cone_rounds,
                     ctx.cone_interval,
@@ -445,7 +614,14 @@ pub async fn execute_punch_plan(
                 let res = match (ctx.sym_base_ip, ctx.sym_last_port, ctx.sym_stride) {
                     (Some(base_ip), Some(last_port), Some(stride)) => {
                         let ports = predict_next_ports(last_port, stride, ctx.sym_spray_count);
-                        execute_sym_predict_spray(sock, base_ip, &ports, ctx.probe_token).await
+                        execute_sym_predict_spray(
+                            sock,
+                            base_ip,
+                            &ports,
+                            &ctx.probe_key,
+                            ctx.probe_token,
+                        )
+                        .await
                     }
                     _ => Err(NatError::NoCandidates),
                 };
@@ -462,6 +638,7 @@ pub async fn execute_punch_plan(
             PunchStrategy::TcpSimOpen => {
                 match execute_tcp_sim_open(
                     &ctx.remote_tcp_candidates,
+                    &ctx.probe_key,
                     ctx.probe_token,
                     ctx.tcp_timeout,
                 )
@@ -516,6 +693,7 @@ impl Default for UpgradeToDirectConfig {
 pub async fn probe_direct_upgrade(
     sock: Arc<UdpSocket>,
     remote_candidates: Vec<SocketAddr>,
+    probe_key: [u8; 32],
     probe_token: [u8; 16],
     config: UpgradeToDirectConfig,
     mut shutdown: watch::Receiver<bool>,
@@ -554,6 +732,7 @@ pub async fn probe_direct_upgrade(
         if let Ok(remote) = execute_udp_cone_punch(
             &sock,
             &remote_candidates,
+            &probe_key,
             probe_token,
             config.probe_rounds,
             config.probe_interval,

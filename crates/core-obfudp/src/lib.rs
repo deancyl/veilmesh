@@ -5,9 +5,9 @@ pub mod replay;
 pub mod session;
 pub mod table;
 
-pub use config::ObfConfig;
+pub use config::{ObfConfig, PreambleMode};
 pub use genome::{score_fitness, EvolutionaryEngine, FitnessSample, ObfGenome};
-pub use handshake::{respond_handshake, InitiatorHandshake};
+pub use handshake::{respond_handshake, CookieGenerator, InitiatorHandshake};
 pub use replay::ReplayWindow;
 pub use session::{
     peek_receiver_index, FrameType, RelayPacket, TransportSession, RELAY_HEADER_LEN,
@@ -400,7 +400,7 @@ mod tests {
             let mut buf = vec![0u8; 2048];
             loop {
                 let (n, peer) = server.recv_from(&mut buf).await.unwrap();
-                if buf[..n].len() >= 4 && buf[..4] == server_cfg.h1 {
+                if server_cfg.matches_h1(&buf[..n]) {
                     let (msg2, mut sess, _) =
                         respond_handshake(server_cfg.clone(), psk, s_r_sk, 42, &buf[..n]).unwrap();
                     server.send_to(&msg2, peer).await.unwrap();
@@ -426,5 +426,110 @@ mod tests {
             .unwrap();
         client.send_to(&frame, server_addr).await.unwrap();
         srv.await.unwrap();
+    }
+
+    fn shannon_entropy(bytes: &[u8]) -> f64 {
+        if bytes.is_empty() {
+            return 0.0;
+        }
+        let mut counts = [0usize; 256];
+        for &b in bytes {
+            counts[b as usize] += 1;
+        }
+        let len = bytes.len() as f64;
+        let mut h = 0.0;
+        for &c in &counts {
+            if c > 0 {
+                let p = (c as f64) / len;
+                h -= p * p.log2();
+            }
+        }
+        h
+    }
+
+    fn max_printable_ascii_run(bytes: &[u8]) -> usize {
+        let mut best = 0usize;
+        let mut cur = 0usize;
+        for &b in bytes {
+            if (0x20..=0x7E).contains(&b) {
+                cur += 1;
+                best = best.max(cur);
+            } else {
+                cur = 0;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn v3_header_ranges_non_overlapping_and_masked_transport_zero_overhead() {
+        let psk = [0x88u8; 32];
+        let cfg = ObfConfig::derive_from_psk(&psk);
+        let ranges = [cfg.h1_range, cfg.h2_range, cfg.h3_range, cfg.h4_range];
+        for i in 0..ranges.len() {
+            assert!(ranges[i].0 >= 16);
+            assert!(ranges[i].1 > ranges[i].0);
+            for j in (i + 1)..ranges.len() {
+                assert!(ranges[i].1 < ranges[j].0 || ranges[i].0 > ranges[j].1);
+            }
+        }
+        assert!(cfg.matches_h1(&cfg.pick_h1()));
+        assert!(cfg.matches_h2(&cfg.pick_h2()));
+        assert!(cfg.matches_h3(&cfg.pick_h3()));
+        assert!(cfg.matches_h4(&cfg.pick_h4()));
+
+        let (mut init_sess, mut resp_sess, _, _) = establish_pair(&cfg, psk, 100, 200);
+        let f1 = init_sess.encrypt_frame(FrameType::IpPacket, b"same-payload").unwrap();
+        let f2 = init_sess.encrypt_frame(FrameType::IpPacket, b"same-payload").unwrap();
+        let f3 = init_sess.encrypt_frame(FrameType::IpPacket, b"same-payload").unwrap();
+
+        // Masked headers must not expose raw h3 or plaintext counters 0/1/2.
+        assert!(!cfg.matches_h3(&f1[0..4]));
+        assert_ne!(&f1[0..4], &f2[0..4]);
+        assert_ne!(&f1[8..16], &0u64.to_le_bytes());
+        assert_ne!(&f2[8..16], &1u64.to_le_bytes());
+        assert_ne!(&f3[8..16], &2u64.to_le_bytes());
+
+        // Tampering ciphertext prefix (bytes 16..32) breaks unmasking/auth.
+        let mut tampered_ct = f1.clone();
+        tampered_ct[20] ^= 0xAA;
+        assert!(resp_sess.decrypt_frame(&tampered_ct).is_err());
+
+        // Original frames decrypt cleanly.
+        assert_eq!(resp_sess.decrypt_frame(&f1).unwrap().1, b"same-payload");
+        assert_eq!(resp_sess.decrypt_frame(&f2).unwrap().1, b"same-payload");
+        assert_eq!(resp_sess.decrypt_frame(&f3).unwrap().1, b"same-payload");
+    }
+
+    #[test]
+    fn usenix23_low_entropy_preamble_modes() {
+        let psk = [0x5Au8; 32];
+        for mode in [
+            PreambleMode::MimicQuic,
+            PreambleMode::MimicStun,
+            PreambleMode::MimicDns,
+            PreambleMode::AdaptiveLowEntropy,
+        ] {
+            let mut cfg = ObfConfig::derive_from_psk(&psk);
+            cfg.preamble_mode = mode;
+            cfg.junk_count = 4;
+            cfg.junk_min = 64;
+            cfg.junk_max = 128;
+            let pkts = cfg.generate_junk_packets();
+            assert_eq!(pkts.len(), 4);
+            for p in &pkts {
+                assert!(p.len() >= 64 && p.len() <= 128);
+                assert!(!cfg.matches_any_header(&p[..4]));
+                assert!(
+                    shannon_entropy(p) < 5.5,
+                    "mode {mode:?} entropy too high: {}",
+                    shannon_entropy(p)
+                );
+                assert!(
+                    max_printable_ascii_run(p) >= 8,
+                    "mode {mode:?} missing printable ASCII run"
+                );
+            }
+        }
     }
 }

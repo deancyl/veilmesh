@@ -13,9 +13,10 @@ use core_nat::{
     decode_obf_punch_probe, encode_obf_punch_probe, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
     PROBE_KIND_SYN, STUN_MAGIC_COOKIE,
 };
+use core_netstack::{MagicDnsRegistry, DEFAULT_MAGIC_DNS_SUFFIX};
 use core_obfudp::{
-    respond_handshake, FrameType, InitiatorHandshake, ObfConfig, ObfGenome, RelayPacket,
-    SessionTable,
+    respond_handshake, EvolutionaryEngine, FitnessSample, FrameType, InitiatorHandshake, ObfConfig,
+    ObfGenome, RelayPacket, SessionTable,
 };
 use core_tun::{TunDevice, WindowsExitRouteGuard};
 use tokio::net::UdpSocket;
@@ -91,6 +92,20 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// TTL for pending outbound handshake state awaiting a matching `H2` response.
 const PENDING_HANDSHAKE_TTL: Duration = Duration::from_secs(15);
+
+/// Upper bound (ms) on inter-arrival micro-jitter during handshake preamble emission
+/// so the pump loop never stalls under extreme evolved genomes.
+pub const MAX_RUNTIME_JITTER_MS: u64 = 40;
+
+/// Number of `FitnessSample` observations buffered before advancing one evolution generation.
+pub const EVOLUTION_SAMPLE_BATCH: usize = 4;
+
+/// Format the canonical MagicDNS name (`<short_id>.vm.local`) for a node ID.
+pub fn peer_magic_dns_name(node_id: &NodeId) -> String {
+    let hex_id = node_id.to_hex();
+    let short = &hex_id[..hex_id.len().min(8)];
+    format!("{short}.{DEFAULT_MAGIC_DNS_SUFFIX}")
+}
 
 /// In-flight Noise_IK initiator handshake awaiting responder `H2`.
 pub struct PendingHandshake {
@@ -189,6 +204,10 @@ pub struct SharedDataPlane {
     pub policy_broadcast_tx: broadcast::Sender<PolicySyncEvent>,
     pub inbound_policy_tx: broadcast::Sender<(SignedPolicyDocument, String)>,
     pub local_policy_epoch: Arc<AtomicU64>,
+    pub evolution_engine: Arc<Mutex<EvolutionaryEngine>>,
+    pub active_genome: Arc<RwLock<ObfGenome>>,
+    pub evolution_samples: Arc<Mutex<Vec<FitnessSample>>>,
+    pub magic_dns: Arc<RwLock<MagicDnsRegistry>>,
 }
 
 impl SharedDataPlane {
@@ -215,6 +234,14 @@ impl SharedDataPlane {
         ip_map.insert(IpAddr::V4(virtual_addrs.ipv4), local_node_id);
         ip_map.insert(IpAddr::V6(virtual_addrs.ipv6), local_node_id);
 
+        let mut magic_dns = MagicDnsRegistry::default();
+        magic_dns.register(&peer_magic_dns_name(&local_node_id), IpAddr::V4(virtual_addrs.ipv4));
+
+        let mut seed_bytes = [0u8; 8];
+        seed_bytes.copy_from_slice(&psk[..8]);
+        let evo_seed = u64::from_le_bytes(seed_bytes) ^ 0x564D_4556_4F4C_5633;
+        let baseline_genome = ObfGenome::default_baseline();
+
         let (punch_events_tx, _) = broadcast::channel(64);
         let (policy_broadcast_tx, _) = broadcast::channel(32);
         let (inbound_policy_tx, _) = broadcast::channel(32);
@@ -240,12 +267,99 @@ impl SharedDataPlane {
             policy_broadcast_tx,
             inbound_policy_tx,
             local_policy_epoch: Arc::new(AtomicU64::new(0)),
+            evolution_engine: Arc::new(Mutex::new(EvolutionaryEngine::new_seeded(evo_seed, 12))),
+            active_genome: Arc::new(RwLock::new(baseline_genome)),
+            evolution_samples: Arc::new(Mutex::new(Vec::new())),
+            magic_dns: Arc::new(RwLock::new(magic_dns)),
         }
     }
 
-    /// Return a compact diagnostic summary of the active baseline `ObfGenome`.
+    /// Return a compact diagnostic summary of the currently active `ObfGenome`.
     pub fn obf_genome_summary(&self) -> String {
-        ObfGenome::default_baseline().summary()
+        self.active_genome
+            .try_read()
+            .map(|g| g.summary())
+            .unwrap_or_else(|_| ObfGenome::default_baseline().summary())
+    }
+
+    /// Read the currently active evolved `ObfGenome`.
+    pub async fn active_obf_genome(&self) -> ObfGenome {
+        *self.active_genome.read().await
+    }
+
+    /// Read the current evolution generation and active `ObfGenome` snapshot.
+    pub async fn obf_genome_snapshot(&self) -> (u32, ObfGenome) {
+        let gen = self.evolution_engine.lock().await.generation();
+        let genome = *self.active_genome.read().await;
+        (gen, genome)
+    }
+
+    /// Build an effective `ObfConfig` by applying the active `ObfGenome` onto a clone
+    /// of `base`, preserving `h1..h4` ranges and `header_mask_key`.
+    pub async fn effective_obf_config(&self, base: &ObfConfig) -> ObfConfig {
+        let mut cfg = base.clone();
+        let genome = *self.active_genome.read().await;
+        genome.apply_to_obf_config(&mut cfg);
+        cfg
+    }
+
+    /// Record a live `FitnessSample` from hole-punch / handshake telemetry.
+    ///
+    /// Once `EVOLUTION_SAMPLE_BATCH` samples accumulate, evaluates and advances
+    /// the evolutionary population by one generation, updates `active_genome`,
+    /// and applies it to `SessionTable` **only when there are zero active sessions**
+    /// (preventing `SessionTable::set_config` from clearing live peers). Active peers
+    /// remain uninterrupted while new handshakes immediately adopt the evolved genome.
+    pub async fn record_obf_fitness_sample(&self, sample: FitnessSample) {
+        let batch = {
+            let mut samples = self.evolution_samples.lock().await;
+            samples.push(sample);
+            if samples.len() < EVOLUTION_SAMPLE_BATCH {
+                return;
+            }
+            std::mem::take(&mut *samples)
+        };
+
+        let (generation, best) = {
+            let mut engine = self.evolution_engine.lock().await;
+            let mut idx = 0usize;
+            engine.evaluate_with(|_g| {
+                let s = batch[idx % batch.len()];
+                idx += 1;
+                s
+            });
+            engine.evolve_generation();
+            (engine.generation(), engine.best_genome().clamped())
+        };
+
+        {
+            let mut active = self.active_genome.write().await;
+            *active = best;
+        }
+
+        // Only replace SessionTable's stored config when zero sessions are active,
+        // because SessionTable::set_config clears all existing session entries.
+        {
+            let mut table = self.sessions.lock().await;
+            if table.active_session_count() == 0 {
+                let mut next_cfg = table.config().clone();
+                best.apply_to_obf_config(&mut next_cfg);
+                table.set_config(next_cfg);
+            }
+        }
+
+        debug!(
+            generation,
+            genome = %best.summary(),
+            "Advanced ObfGenome evolution generation from live telemetry"
+        );
+    }
+
+    /// Register a peer's `<short_id>.vm.local` MagicDNS record.
+    pub async fn register_magic_dns_peer(&self, node_id: &NodeId, ipv4: Ipv4Addr) {
+        let name = peer_magic_dns_name(node_id);
+        let mut dns = self.magic_dns.write().await;
+        dns.register(&name, IpAddr::V4(ipv4));
     }
 }
 
@@ -476,7 +590,7 @@ async fn initiate_missing_peer_handshakes(
     let s_i_secret = *plane.local_x25519_secret.read().await;
 
     for peer in peers {
-        let (needs_hs, obf_cfg, sender_idx) = {
+        let (needs_hs, base_cfg, sender_idx) = {
             let mut table = plane.sessions.lock().await;
             let active = table.active_receiver_index(peer.node_id.as_bytes()).is_some();
             if active {
@@ -488,6 +602,24 @@ async fn initiate_missing_peer_handshakes(
         };
         if !needs_hs {
             continue;
+        }
+
+        let obf_cfg = plane.effective_obf_config(&base_cfg).await;
+        let jitter_cap_ms = u64::from(obf_cfg.iat_jitter_ms).min(MAX_RUNTIME_JITTER_MS);
+
+        // Emit USENIX'23 compliant low-entropy protocol-mimic preamble packets before H1.
+        for junk in obf_cfg.generate_junk_packets() {
+            if let Err(e) = udp_sock.send_to(&junk, peer.addr).await {
+                trace!(error = %e, peer_addr = %peer.addr, "Failed to send ObfUDP preamble packet");
+            }
+            if jitter_cap_ms > 0 {
+                let mut r = [0u8; 1];
+                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut r);
+                let step_ms = u64::from(r[0]) % (jitter_cap_ms + 1);
+                if step_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(step_ms)).await;
+                }
+            }
         }
 
         let (handshake, msg1) = match InitiatorHandshake::initiate(
@@ -620,6 +752,9 @@ async fn register_established_peer(
         ip_map.insert(IpAddr::V4(peer_addrs.ipv4), peer_node_id);
         ip_map.insert(IpAddr::V6(peer_addrs.ipv6), peer_node_id);
     }
+    plane
+        .register_magic_dns_peer(&peer_node_id, peer_addrs.ipv4)
+        .await;
     {
         let mut r = plane.router.write().await;
         r.upsert_bidirectional_link(local_node_id, peer_node_id, LinkMetrics::direct(0));
@@ -777,21 +912,22 @@ async fn handle_udp_inbound<T: TunDevice>(
         return;
     }
 
-    // 3. Dispatch Noise_IK handshake frames (H1 init / H2 resp) before transport decryption.
+    // 3. Dispatch Noise_IK handshake frames (H1 init / H2 resp) using v3 header ranges.
     if raw.len() >= 4 {
-        let (h1, h2) = {
+        let (is_h1, is_h2) = {
             let table = sessions.lock().await;
             let cfg = table.config();
-            (cfg.h1, cfg.h2)
+            (cfg.matches_h1(raw), cfg.matches_h2(raw))
         };
-        if raw[0..4] == h1 {
+        if is_h1 {
             let psk = *plane.network_psk.read().await;
             let s_r_secret = *plane.local_x25519_secret.read().await;
-            let (obf_cfg, sender_idx) = {
+            let (base_cfg, sender_idx) = {
                 let mut table = sessions.lock().await;
                 let idx = table.allocate_index();
                 (table.config().clone(), idx)
             };
+            let obf_cfg = plane.effective_obf_config(&base_cfg).await;
             match respond_handshake(obf_cfg, psk, s_r_secret, sender_idx, raw) {
                 Ok((msg2, session, initiator_x25519_pub)) => {
                     let known_peer = {
@@ -814,7 +950,7 @@ async fn handle_udp_inbound<T: TunDevice>(
                 }
             }
             return;
-        } else if raw[0..4] == h2 {
+        } else if is_h2 {
             let candidates: Vec<PendingHandshake> = {
                 let mut pending = plane.pending_handshakes.lock().await;
                 std::mem::take(&mut *pending)

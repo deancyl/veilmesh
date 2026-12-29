@@ -4,6 +4,67 @@
 
 ---
 
+## v0.1.6（2026-12-29）—— ObfUDP v3 包头加密隐身、真 ML-KEM-768 后量子握手、全双工流式分流与 Birthday Paradox 穿透
+
+> **一句话总结**：这一版把 `docs/WEAKNESS_AND_EVOLUTION_BLUEPRINT.md` 里最硬核的 **P0-1 / P0-2 / P0-3 与 P1 主干能力**全部落地并完成 WSL2 4 套内核/抓包沙箱闭环验证：线上传输包头彻底加密隐身（零额外字节开销）、防重放窗口扩至 `2048-bit`、`ObfGenome` 真正接进线上打洞与握手演化、伪 ML-KEM-768 升级为**真 FIPS 203 `ML-KEM-768 + X25519` 混合后量子握手**、`builtin_split` 升级为真全双工多路流式隧道，同时补齐 **Birthday Paradox 多 Socket 对称 NAT 碰撞**、**CIDR 冲突重映射**与 **MagicDNS (`*.vm.local`)**。
+
+### 一、大白话解读：这版升级了什么、背后的技术怎么做？
+
+1. **ObfUDP v3 包头加密隐身 + `2048-bit` 防重放 + 无状态 `h4` DoS Cookie**
+   - **白话**：以前数据包加密了正文，但开头 16 字节（固定暗号头、会话号、递增序号）还是明文，长期跑大流量容易被统计特征盯上；而且乱序容忍窗口只有 64 个包。现在用每包密文算出一次性的“面具”把包头盖住，**不增加 1 字节开销**，外面看连包头和序号都彻底随机化了；同时把防重放窗口扩大 32 倍到 `2048-bit`，弱网高乱序不误丢包。
+   - **技术细节**：
+     - `crates/core-obfudp/src/{config.rs, session.rs, table.rs}`：从 PSK 派生 `header_mask_key`，将 `h1..h4` 升级为非重叠动态范围 `h1_range..h4_range`（保留 `h1..h4` 兼容字段）；`encrypt_frame` 以明文 16B `aad` 作为 AEAD AAD 后，用 `BLAKE3_keyed(header_mask_key, ct[0..16])[0..16]` 异或掩码传输包头（0 额外字节开销）；`peek_receiver_index`、`decrypt_frame` 与 `SessionTable::decrypt_from_addr` 先解掩码再验 `matches_h3` 与 AEAD。
+     - `crates/core-obfudp/src/replay.rs`：`ReplayWindow` 从 `u64` 升级为 `[u64; 32]`（`2048-bit` 滑动位图），覆盖 1500 包乱序通过、>2048 过期拒绝、重复包拒绝单测。
+     - `crates/core-obfudp/src/handshake.rs`：新增 `CookieGenerator`（时间片轮转 `BLAKE3` 绑定 `src_ip`），提供 `issue_cookie_reply`（带 `h4` 范围头）与 `verify_cookie`。
+2. **USENIX'23 合规低熵拟态前导包 + `ObfGenome` 在线演化闭环**
+   - **白话**：纯随机高熵垃圾包在真实审查环境里反而容易被“全加密首包拦截规则”盯上。这版改成模仿真合法协议（QUIC / STUN / DNS）的低熵带可读字符前导包；并且把基因演化引擎真正接进日常打洞与握手循环，按真实延迟、丢包和失败信号自动挑更好用的参数，**演化期间不掉现有连接**。
+   - **技术细节**：
+     - `crates/core-obfudp/src/{config.rs, genome.rs}`：新增 `PreambleMode`（`MimicQuic` / `MimicStun` / `MimicDns` / `AdaptiveLowEntropy`），`generate_junk_packets()` 按模式生成避开 `h1..h4` 范围的低熵协议拟态前导包，完整消费 `iat_jitter_ms`、`burst_count` 与 `preamble_mode`。
+     - `crates/node-daemon/src/{runtime.rs, rendezvous_client.rs, state.rs}`：`SharedDataPlane` 持有 `evolution_engine` 与 `active_genome`；仅在 `active_session_count() == 0` 时调用 `SessionTable::set_config`，有活跃会话时零断流应用到新握手；`spray_punch_syn_coordinated` 读取真实基因参数并将成功/失败构造 `FitnessSample` 回灌演化引擎；`GET /api/status` 透出 `obf_genome` 状态。
+3. **清除遗留明文 `VMP1` + Birthday Paradox 对称 NAT 多 Socket 碰撞**
+   - **白话**：把底层 `core-nat` 执行器里最后几条老的明文 `VMP1` 打洞路径也全部换成高熵无特征混淆包。遇到最棘手的“双随机对称 NAT”常规打洞失败时，自动打开多组 UDP 端口做“生日悖论”并行碰撞兜底，并修掉了本地回环测试中自己撞到自己的隐患。
+   - **技术细节**：
+     - `crates/core-nat/src/executor.rs`：`encode_punch_probe`/`decode_punch_probe` 标注 `#[deprecated]`；`PunchPlanContext` 新增 `probe_key`，运行期全部打洞路径切换至 `encode_obf_punch_probe`/`decode_obf_punch_probe`（0 明文 `VMP1`）。
+     - 新增 `execute_birthday_paradox_punch`（钳制 `8..=64` 个 socket，记录 `self_ports` 并在喷洒与收包两侧过滤自身端口防自碰撞），`node-daemon` 对 `SymmetricRandom` 且常规失败的对端按 60s 冷却自动触发兜底。
+4. **真 FIPS 203 `ML-KEM-768 + X25519` 混合后量子握手 + TLS 包长校准 + `ReplayCache` 定时清理**
+   - **白话**：以前的“后量子公钥”只是长得像的随机占位符，现在换成了真正的 NIST FIPS 203 `ML-KEM-768` 算法和 `X25519` 做双保险混合密钥协商——即使今天流量被全量录下来，将来量子计算机也解不开；同时还能对照真实回落站点校准握手包长，并修复了重放缓存长期运行清理不及时的问题。
+   - **技术细节**：
+     - 根 `Cargo.toml` 与 `crates/core-stealthtls/Cargo.toml` 引入纯 Rust `fips203 = "0.5"`（`ml-kem-768`）。
+     - `crates/core-stealthtls/src/{tls_frame.rs, stream.rs, auth.rs}`：实现真实 `try_keygen` / `try_encaps` / `try_decaps`，`build_server_hello` 支持 `GROUP_X25519_MLKEM768 (0x11EC)` + `TLS_AES_128_GCM_SHA256 (0x1301)`（兼容纯 `X25519`），`derive_session_keys_hybrid` 将 `pq_shared` 混入 HKDF。
+     - `ReplayCache` 记录 `last_prune_sec`，超过 60s 或条目 `> 512` 自动回收过期项；`MimicProfile::calibrate_from_target` 支持从真实 TLS 回落目标采样校准首飞行记录长度。
+5. **真全双工多路流式 `builtin_split` 隧道（保留旧协议兼容）**
+   - **白话**：之前的内置分流只能发一次请求、收一次响应，长连接、WebSocket、SSH 或大文件下载会断。现在升级成真正的多路全双工流式隧道，同一条隐蔽 TLS 连接上可以同时跑 32 条双向长连接，大文件不断流，且继续默认关闭 + 严防 SSRF 扫内网。
+   - **技术细节**：
+     - `crates/rendezvous-server/src/{protocol.rs, server.rs}`：新增 `SplitStreamOpen/Data/Close` 与 `SplitStreamOpened/Data/Closed`（单连接上限 `32` 流、单帧 `16 KiB` 原始字节）；连接前与 DNS 解析后双重 `is_forbidden_ip` SSRF 拦截；`tokio::io::split` 独立上下行任务转发，断连自动 `abort` 清理。
+     - `crates/node-daemon/src/split_outbound.rs`：新增 `SplitTunnelStream`（自动 16 KiB 分片），已通过多轮交互与 `128 KiB` 逐字节核验 E2E 测试。
+6. **子网 CIDR 冲突重映射 + 轻量 MagicDNS (`*.vm.local`)**
+   - **白话**：出门连酒店 Wi-Fi 如果和家里网段都是 `192.168.1.0/24` 会撞车，现在支持双向网段重映射（比如用 `10.50.1.x` 访问家里 `192.168.1.x`）；同时自带轻量内网域名 `*.vm.local`，不用再死记虚拟 IP。
+   - **技术细节**：
+     - `crates/core-mesh/src/exit.rs`：新增 `SubnetRemapRule`（校验同地址族与前缀长度）及 `ExitResolver::{add_subnet_remap, remap_outbound, remap_inbound}`。
+     - `crates/core-netstack/src/dns.rs`：新增 `MagicDnsRegistry`（支持 `A`/`AAAA`，TTL=30）与 `handle_combined_dns_query`（MagicDNS 优先、未命中回退 FakeIP）；`node-daemon` 自动注册 `<short_id>.vm.local` 并在 `GET /api/status` 透出 `magic_dns_entries` 与 `subnet_remaps`。
+
+### 二、实测验证汇总
+
+- **Windows Rust Workspace (`cargo test --workspace`)**：**`136 passed / 0 failed / 1 ignored`**（0 Rust 编译 warnings；`nat_tests` 连续 5 次全绿）
+- **Web 前端 (`node --test`)**：`panel.test.mjs` **`12/12`** + `client.test.mjs` **`9/9`**（合计 **`21/21`**）
+- **WSL2 静态 musl 编译（含 `fips203 v0.5.0`）**：`veilmesh-daemon` (`2.7M`) 与 `veilmesh-rendezvous` (`2.0M`) 编译通过，0 错误
+- **WSL2 四套内核/抓包沙箱（61/61 全绿）**：
+  - `sandbox/test-dpi-stealth-audit.sh`：**`PASS=14 FAIL=0`**（`TCP_HITS=0`, `UDP_HITS=0`, `UDP_ENTROPY=7.9663`, `UDP_DISTINCT_LENS=82`, `min=29 max=1013`）
+  - `sandbox/test-full-closed-loop-netns.sh`：**`PASS=16 FAIL=0`**（双 NAT + `tc netem 40ms/3% loss`, 15/15 ICMP `avg=41.559ms`, `VEILMESH_WAN_TARGET_OK src=203.0.113.2`）
+  - `sandbox/test-nftables-openclash.sh`：**`PASS=22 FAIL=0`**
+  - `sandbox/test-nat-netem-topology.sh`：**`PASS=9 FAIL=0`**
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：暂存仓 / Git 跟踪代码与文档 **`0` 命中**。
+- **生产实例零触碰**：本轮专注核心进化与沙箱闭环验证，未改动正在运行的物理 OpenWrt 路由器与境外 VPS 实例（二者维持 `v0.1.5` 稳定运行）。
+
+### 三、诚实边界（尚未真机验证，绝不虚标）
+
+- **Android / iOS 真机闭环**：尚无物理手机装包测试（Wi-Fi ↔ 5G 切网、保活、iOS 50 MiB Jetsam 内存硬限）。
+- **Windows 全量走 OpenWrt 出口外网实测**：需在临时暂停本机竞争代理 TUN（`198.18.0.x`）后复测确认公网出口 IP 与 DNS/IPv6 防泄露。
+- **真实 GFW 长期压测 & 跨运营商 5G 对称 NAT**：待后续公网长期观测与真机跨网实测。
+- **物理 OpenWrt 升级至 `v0.1.6` `.ipk`**：待用户确认后无损升级并做重拨/重启回归。
+
+---
+
 ## v0.1.5（2026-12-29）—— 抗审查明文特征归零、双 NAT 死锁与出口 Bug 根治、策略自动同步与演化引擎 v1
 
 > **一句话总结**：这一版通过真实抓包审计和双 NAT 内核沙箱闭环检测，把 **3 个上线必踩的硬核 Bug**（明文 `VMP1` 打洞包指纹、Linux 双 NAT `nf_conntrack` 源端口改写死锁、OpenWrt `masquerade` 被提前 `return` 跳过）一次性彻底根治；同时补齐了全网策略自动同步、`builtin_split` 出站转发、移动端 `core-ffi` 真实数据泵，并落地首批「基因编程 + 启发式算法 + 人类视角」升级。

@@ -12,10 +12,10 @@ use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use core_identity::invite::network_bucket_id;
 use core_identity::{Ipv4Cidr, NetworkId, NodeId, NodeKeyPair, SignedPolicyDocument};
 use core_nat::{
-    decode_stun_message, encode_binding_request, infer_port_stride, predict_next_ports, NatType,
-    PROBE_KIND_ACK, PROBE_KIND_SYN,
+    decode_stun_message, encode_binding_request, execute_birthday_paradox_punch,
+    infer_port_stride, predict_next_ports, NatType, PROBE_KIND_ACK, PROBE_KIND_SYN,
 };
-use core_obfudp::FrameType;
+use core_obfudp::{FitnessSample, FrameType};
 use core_stealthtls::{PaddingScheme, StealthClientConfig, StealthStream};
 use core_tun::create_marked_tcp_socket;
 use rand::RngCore;
@@ -60,6 +60,14 @@ static OPENER_TTL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Backoff applied after 2 failed punch attempts so stale Linux 30s UDP conntrack entries expire naturally.
 pub const FAILED_PUNCH_BACKOFF: Duration = Duration::from_secs(35);
+
+/// Cooldown before retrying Birthday Paradox fallback for the same hard-symmetric NAT peer.
+pub const BIRTHDAY_PUNCH_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Bounded socket count / probes / timeout for hard-symmetric NAT Birthday Paradox fallback.
+pub const BIRTHDAY_SOCKET_COUNT: usize = 16;
+pub const BIRTHDAY_PROBES_PER_SOCKET: usize = 4;
+pub const BIRTHDAY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Conservative default RTT (ms) used when an inbound probe lacks a matching outbound timestamp.
 const DEFAULT_UNMEASURED_RTT_MS: u32 = 100;
@@ -163,6 +171,7 @@ pub enum EndpointDecision {
 #[derive(Debug, Default)]
 pub struct EndpointSelector {
     last_explored_at: HashMap<NodeId, Instant>,
+    last_birthday_at: HashMap<NodeId, Instant>,
     active_endpoint_score: HashMap<NodeId, PathFitness>,
     probe_sent_at: HashMap<([u8; 16], SocketAddr), Instant>,
     failed_attempts: HashMap<NodeId, u32>,
@@ -171,6 +180,21 @@ pub struct EndpointSelector {
 impl EndpointSelector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn failed_attempts(&self, peer_id: &NodeId) -> u32 {
+        self.failed_attempts.get(peer_id).copied().unwrap_or(0)
+    }
+
+    pub fn should_try_birthday_fallback(&self, peer_id: &NodeId, now: Instant) -> bool {
+        match self.last_birthday_at.get(peer_id) {
+            Some(&last) => now.saturating_duration_since(last) >= BIRTHDAY_PUNCH_COOLDOWN,
+            None => true,
+        }
+    }
+
+    pub fn mark_birthday_attempt(&mut self, peer_id: NodeId, now: Instant) {
+        self.last_birthday_at.insert(peer_id, now);
     }
 
     /// Returns `true` when we should send `PunchSync` & obfuscated SYN probes for `peer_id`.
@@ -901,11 +925,16 @@ async fn spray_punch_syn_coordinated(
     probe_key: &[u8; 32],
     token: &[u8; 16],
     selector: &mut EndpointSelector,
+    burst_count: u8,
+    iat_jitter_ms: u16,
 ) {
     let (lan_candidates, public_candidates): (Vec<SocketAddr>, Vec<SocketAddr>) = candidates
         .iter()
         .copied()
         .partition(|a| EndpointTier::classify(*a) == EndpointTier::LanPhysical);
+
+    let bursts = burst_count.clamp(1, 4);
+    let jitter_cap_ms = u64::from(iat_jitter_ms).min(40);
 
     // 1. LAN RFC1918 / loopback candidates go out immediately at normal TTL.
     if !lan_candidates.is_empty() {
@@ -918,10 +947,20 @@ async fn spray_punch_syn_coordinated(
     if !public_candidates.is_empty() {
         send_low_ttl_openers(udp_sock, &public_candidates, probe_key, token);
         tokio::time::sleep(LOW_TTL_OPENER_DELAY).await;
-        // 3. Fire a 2-packet normal-TTL burst (30ms apart) to survive lossy WAN links.
-        spray_punch_syn(udp_sock, &public_candidates, probe_key, token, selector).await;
-        tokio::time::sleep(PUNCH_BURST_GAP).await;
-        spray_punch_syn(udp_sock, &public_candidates, probe_key, token, selector).await;
+        // 3. Fire `burst_count` (1..=4) normal-TTL bursts shaped by evolved `iat_jitter_ms`.
+        for idx in 0..bursts {
+            spray_punch_syn(udp_sock, &public_candidates, probe_key, token, selector).await;
+            if idx + 1 < bursts {
+                let jitter_ms = if jitter_cap_ms > 0 {
+                    let mut r = [0u8; 1];
+                    rand::rngs::OsRng.fill_bytes(&mut r);
+                    u64::from(r[0]) % (jitter_cap_ms + 1)
+                } else {
+                    0
+                };
+                tokio::time::sleep(PUNCH_BURST_GAP + Duration::from_millis(jitter_ms)).await;
+            }
+        }
     }
 }
 
@@ -1029,7 +1068,22 @@ async fn handle_discovered_peers(
             );
             continue;
         }
+        let prev_failures = selector.failed_attempts(&peer_id);
         selector.mark_explored(peer_id, has_active_session, now);
+
+        // If a previous hole-punch attempt did not establish a session, feed the failure
+        // telemetry back into the live ObfGenome evolutionary engine.
+        if !has_active_session && prev_failures > 0 {
+            plane
+                .record_obf_fitness_sample(FitnessSample {
+                    rtt_ms: 500,
+                    loss_pct: 100.0,
+                    jitter_ms: 50,
+                    handshake_ok: false,
+                    blocked_signal: prev_failures >= 2,
+                })
+                .await;
+        }
 
         let punch_env = PunchEnvelope {
             probe_token_hex: hex::encode(token),
@@ -1047,15 +1101,92 @@ async fn handle_discovered_peers(
         let punch_candidates =
             expand_symmetric_candidates(&candidates, peer_nat, DEFAULT_SYM_PREDICT_PORT_COUNT);
         let predicted_extra = punch_candidates.len().saturating_sub(candidates.len());
-        spray_punch_syn_coordinated(udp_sock, &punch_candidates, probe_key, &token, selector).await;
+        let genome = plane.active_obf_genome().await;
+        spray_punch_syn_coordinated(
+            udp_sock,
+            &punch_candidates,
+            probe_key,
+            &token,
+            selector,
+            genome.burst_count,
+            genome.iat_jitter_ms,
+        )
+        .await;
         debug!(
             peer = %peer_id,
             peer_nat = %payload.nat_type,
             candidates = candidates.len(),
             predicted_extra,
+            burst_count = genome.burst_count,
+            iat_jitter_ms = genome.iat_jitter_ms,
             active_session = has_active_session,
             "Sent PunchSync and ran coordinated IP_TTL=2 opener + obfuscated SYN burst"
         );
+
+        // Dual hard-symmetric NAT fallback: bounded Birthday Paradox spray with cooldown.
+        if peer_nat == NatType::SymmetricRandom
+            && !has_active_session
+            && prev_failures >= 1
+            && selector.should_try_birthday_fallback(&peer_id, now)
+        {
+            let base_ip = candidates
+                .iter()
+                .find(|a| EndpointTier::classify(**a) != EndpointTier::LanPhysical)
+                .or_else(|| candidates.first())
+                .map(|a| a.ip());
+            if let Some(target_ip) = base_ip {
+                selector.mark_birthday_attempt(peer_id, now);
+                let bday_key = *probe_key;
+                let bday_plane = plane.clone();
+                let bday_peer = peer_id;
+                let bday_x25519 = x25519_pub;
+                tokio::spawn(async move {
+                    info!(
+                        peer = %bday_peer,
+                        target_ip = %target_ip,
+                        sockets = BIRTHDAY_SOCKET_COUNT,
+                        probes = BIRTHDAY_PROBES_PER_SOCKET,
+                        "Starting bounded Birthday Paradox fallback for SymmetricRandom NAT peer"
+                    );
+                    match execute_birthday_paradox_punch(
+                        target_ip,
+                        &bday_key,
+                        token,
+                        BIRTHDAY_SOCKET_COUNT,
+                        BIRTHDAY_PROBES_PER_SOCKET,
+                        BIRTHDAY_TIMEOUT,
+                    )
+                    .await
+                    {
+                        Ok((_sock, hit_addr)) => {
+                            info!(
+                                peer = %bday_peer,
+                                hit_addr = %hit_addr,
+                                "Birthday Paradox fallback hit peer endpoint"
+                            );
+                            bday_plane.known_peers.write().await.insert(
+                                bday_x25519,
+                                StaticPeerSpec {
+                                    node_id: bday_peer,
+                                    x25519_pub: bday_x25519,
+                                    addr: hit_addr,
+                                },
+                            );
+                            let _ = bday_plane
+                                .punch_events_tx
+                                .send((hit_addr, token, PROBE_KIND_ACK));
+                        }
+                        Err(err) => {
+                            debug!(
+                                peer = %bday_peer,
+                                error = %err,
+                                "Birthday Paradox fallback did not collide within timeout"
+                            );
+                        }
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1077,7 +1208,18 @@ async fn confirm_peer_endpoint(
     };
 
     let measured_rtt = selector.measure_probe_rtt_ms(token, confirmed_addr, Instant::now());
+    let prev_rtt = selector.incumbent(&pending.node_id).map(|f| f.rtt_ms);
     let rtt_ms = measured_rtt.unwrap_or(DEFAULT_UNMEASURED_RTT_MS);
+    let jitter_ms = prev_rtt.map(|p| p.abs_diff(rtt_ms)).unwrap_or(0);
+    plane
+        .record_obf_fitness_sample(FitnessSample {
+            rtt_ms,
+            loss_pct: 0.0,
+            jitter_ms,
+            handshake_ok: true,
+            blocked_signal: false,
+        })
+        .await;
     let candidate = PathFitness::evaluate(confirmed_addr, rtt_ms, 0);
     let decision = selector.evaluate_candidate(pending.node_id, has_active_session, candidate);
 
@@ -1429,10 +1571,22 @@ pub fn spawn_rendezvous_loop(
                                                 .collect();
                                             addrs.sort_by_key(|a| std::cmp::Reverse(EndpointTier::classify(*a).bonus()));
                                             if !addrs.is_empty() {
-                                                spray_punch_syn_coordinated(&udp_sock, &addrs, &probe_key, &token, &mut selector).await;
+                                                let genome = plane.active_obf_genome().await;
+                                                spray_punch_syn_coordinated(
+                                                    &udp_sock,
+                                                    &addrs,
+                                                    &probe_key,
+                                                    &token,
+                                                    &mut selector,
+                                                    genome.burst_count,
+                                                    genome.iat_jitter_ms,
+                                                )
+                                                .await;
                                                 debug!(
                                                     from = %from_node_id,
                                                     candidates = addrs.len(),
+                                                    burst_count = genome.burst_count,
+                                                    iat_jitter_ms = genome.iat_jitter_ms,
                                                     "Received PunchDeliver; ran coordinated IP_TTL=2 opener + obfuscated SYN burst"
                                                 );
                                             }

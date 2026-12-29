@@ -237,7 +237,7 @@ async fn loop1_domestic_p2p_reflector_and_obfudp_replay_protection() {
         let mut buf = vec![0u8; 2048];
         loop {
             let (n, peer) = server.recv_from(&mut buf).await.unwrap();
-            if n >= 4 && buf[..4] == srv_cfg.h1 {
+            if srv_cfg.matches_h1(&buf[..n]) {
                 let (msg2, mut sess, _) =
                     respond_handshake(srv_cfg.clone(), psk, s_r_sk, 42, &buf[..n]).expect("respond");
                 server.send_to(&msg2, peer).await.unwrap();
@@ -1013,6 +1013,13 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
             policy_broadcast_tx,
             inbound_policy_tx,
             local_policy_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            evolution_engine: Arc::new(Mutex::new(core_obfudp::EvolutionaryEngine::new_seeded(
+                0x564D_0001,
+                12,
+            ))),
+            active_genome: Arc::new(RwLock::new(core_obfudp::ObfGenome::default_baseline())),
+            evolution_samples: Arc::new(Mutex::new(Vec::new())),
+            magic_dns: Arc::new(RwLock::new(core_netstack::MagicDnsRegistry::default())),
         }
     };
 
@@ -2787,4 +2794,166 @@ async fn loop_policy_auto_sync_via_rendezvous_mailbox() {
     for h in refl_handles {
         let _ = h.await;
     }
+}
+
+// ============================================================================
+// Stage 2 Integration: ObfUDP v3 Masked Headers, Low-Entropy Preamble,
+// Live ObfGenome Evolution (Session-Safe), MagicDNS & Subnet Remap Exposure
+// ============================================================================
+#[tokio::test]
+async fn stage2_obfudp_v3_masked_header_evolution_magic_dns_and_remaps() {
+    use core_mesh::{SubnetPrefix, SubnetRemapRule};
+    use core_obfudp::FitnessSample;
+    use node_daemon::runtime::{peer_magic_dns_name, EVOLUTION_SAMPLE_BATCH};
+
+    // 1. ObfUDP v3 masked transport header: first 4 bytes on wire != fixed cfg.h3.
+    let psk = [0x77u8; 32];
+    let cfg = ObfConfig::derive_from_psk(&psk);
+    let (s_i_sk, _s_i_pk) = gen_x25519();
+    let (s_r_sk, s_r_pk) = gen_x25519();
+
+    let (init, msg1) = InitiatorHandshake::initiate(cfg.clone(), psk, s_i_sk, s_r_pk, 11).unwrap();
+    assert!(
+        cfg.matches_h1(&msg1),
+        "v3 H1 handshake header must match derived h1_range"
+    );
+    let (msg2, mut srv_sess, _init_pk) =
+        respond_handshake(cfg.clone(), psk, s_r_sk, 22, &msg1).expect("respond v3 H1");
+    assert!(
+        cfg.matches_h2(&msg2),
+        "v3 H2 handshake header must match derived h2_range"
+    );
+    let mut cli_sess = init.finish(&msg2).expect("finish v3 handshake");
+
+    let wire_frame = cli_sess
+        .encrypt_frame(FrameType::IpPacket, b"veilmesh-v3-masked-hdr-check")
+        .expect("encrypt v3 frame");
+    assert!(wire_frame.len() >= 32);
+    assert_ne!(
+        &wire_frame[0..4],
+        &cfg.h3,
+        "ObfUDP v3 wire header must be XOR-masked and not expose fixed h3"
+    );
+    let (ft, pt) = srv_sess.decrypt_frame(&wire_frame).expect("decrypt v3 frame");
+    assert_eq!(ft, FrameType::IpPacket);
+    assert_eq!(pt, b"veilmesh-v3-masked-hdr-check");
+
+    // 2. Low-entropy protocol-mimic preamble packets avoid h1..h4 ranges.
+    let preambles = cfg.generate_junk_packets();
+    assert!(!preambles.is_empty(), "default preamble packets must be non-empty");
+    for pkt in &preambles {
+        assert!(!cfg.matches_any_header(pkt), "preamble must never collide with h1..h4");
+        let printable = pkt.iter().filter(|b| b.is_ascii_graphic() || **b == b' ').count();
+        assert!(
+            printable >= pkt.len() / 3,
+            "USENIX'23 low-entropy preamble should contain printable ASCII metadata"
+        );
+    }
+
+    // 3. ObfGenome real-time feedback evolution preserves active sessions & updates /api/status.
+    let root = RootKeyPair::generate();
+    let net_id = root.network_id();
+    let peer_keys = NodeKeyPair::generate();
+    let state = DaemonState::new_with_root(&DaemonConfig::default(), root.public_key());
+    let plane = state.data_plane().await;
+
+    let peer_addr: SocketAddr = "127.0.0.1:45555".parse().unwrap();
+    {
+        let mut table = plane.sessions.lock().await;
+        table.insert_session(*peer_keys.node_id().as_bytes(), peer_addr, cli_sess);
+        assert_eq!(table.active_session_count(), 1);
+    }
+
+    for i in 0..EVOLUTION_SAMPLE_BATCH {
+        plane
+            .record_obf_fitness_sample(FitnessSample {
+                rtt_ms: 25 + (i as u32) * 5,
+                loss_pct: 1.0,
+                jitter_ms: 3,
+                handshake_ok: true,
+                blocked_signal: false,
+            })
+            .await;
+    }
+
+    {
+        let table = plane.sessions.lock().await;
+        assert_eq!(
+            table.active_session_count(),
+            1,
+            "ObfGenome evolution must never clear existing active sessions"
+        );
+        assert!(
+            table
+                .active_receiver_index(peer_keys.node_id().as_bytes())
+                .is_some(),
+            "existing peer session slot must stay active after evolution"
+        );
+    }
+
+    // 4. MagicDNS auto-registration (via policy sync) & SubnetRemapRule exposure in GET /api/status.
+    let mut doc = PolicyDocument::new(net_id, 1, 1_700_000_100);
+    doc.nodes.push(NodeEntry {
+        node_id: peer_keys.node_id(),
+        x25519_pub: peer_keys.x25519_public(),
+        name: "magic-peer".into(),
+        roles: vec![NodeRole::Client],
+    });
+    let signed = doc.sign(&root).unwrap();
+    state
+        .apply_policy_doc(signed, "api")
+        .await
+        .expect("apply policy for MagicDNS");
+
+    {
+        let mut resolver = plane.exit_resolver.write().await;
+        resolver
+            .add_subnet_remap(
+                SubnetRemapRule::new(
+                    SubnetPrefix::parse("10.50.1.0/24").unwrap(),
+                    SubnetPrefix::parse("192.168.1.0/24").unwrap(),
+                    peer_keys.node_id(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let http_task = tokio::spawn(serve_http(listener, state.clone(), shutdown_rx));
+
+    let (code, _hdr, body) = http_exchange(
+        api_addr,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {api_addr}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+
+    assert!(
+        st["obf_genome"]["generation"].as_u64().unwrap_or(0) >= 1,
+        "obf_genome.generation must advance after feedback batch: {st}"
+    );
+    assert!(st["obf_genome"]["summary"].is_string());
+    assert!(st["obf_genome"]["preamble_mode"].is_string());
+    assert!(st["obf_genome"]["burst_count"].as_u64().is_some());
+    assert!(st["obf_genome"]["iat_jitter_ms"].as_u64().is_some());
+    assert!(st["obf_genome"]["junk_count"].as_u64().is_some());
+
+    let expected_dns = peer_magic_dns_name(&peer_keys.node_id());
+    assert!(
+        st["magic_dns_entries"].get(&expected_dns).is_some(),
+        "expected MagicDNS entry {expected_dns} in status: {}",
+        st["magic_dns_entries"]
+    );
+    let remaps = st["subnet_remaps"].as_array().expect("subnet_remaps array");
+    assert_eq!(remaps.len(), 1);
+    assert_eq!(remaps[0]["virtual_prefix"], "10.50.1.0/24");
+    assert_eq!(remaps[0]["target_prefix"], "192.168.1.0/24");
+    assert_eq!(remaps[0]["via_node"], peer_keys.node_id().to_hex());
+
+    let _ = shutdown_tx.send(true);
+    let _ = http_task.await;
 }

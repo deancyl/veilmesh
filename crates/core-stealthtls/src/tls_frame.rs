@@ -1,6 +1,8 @@
+use fips203::ml_kem_768;
+use fips203::traits::{Decaps, Encaps, KeyGen, SerDes};
 use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
-use rand::{Rng, RngCore};
+use rand::Rng;
 
 use crate::StealthTlsError;
 
@@ -23,6 +25,12 @@ pub const MLKEM768_Q: u16 = 3329;
 pub const MLKEM768_POLY_BYTES: usize = 1152;
 /// FIPS 203 ML-KEM-768 encapsulation key total length (`1152 + 32` byte `rho` seed).
 pub const MLKEM768_EK_LEN: usize = MLKEM768_POLY_BYTES + 32;
+/// FIPS 203 ML-KEM-768 decapsulation key total length.
+pub const MLKEM768_DK_LEN: usize = 2400;
+/// FIPS 203 ML-KEM-768 ciphertext total length.
+pub const MLKEM768_CT_LEN: usize = 1088;
+pub const TLS_CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
+pub const TLS_CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 
 const HS_CLIENT_HELLO: u8 = 0x01;
 const HS_SERVER_HELLO: u8 = 0x02;
@@ -42,24 +50,57 @@ fn push_ext(out: &mut Vec<u8>, ext_type: u16, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-/// Generate a structurally valid FIPS 203 ML-KEM-768 encapsulation key (`1184` bytes).
+/// Generate a real FIPS 203 ML-KEM-768 keypair `(ek, dk)`.
 ///
-/// The first `1152` bytes encode `3 * 256 = 768` 12-bit polynomial coefficients
-/// via FIPS 203 `ByteEncode_12`, every single one strictly `< 3329`, followed by
-/// a 32-byte random matrix seed `rho`.
+/// Returns `(ek_bytes (1184B), dk_bytes (2400B))`.
+pub fn generate_mlkem768_keypair() -> (Vec<u8>, Vec<u8>) {
+    let (ek, dk) = ml_kem_768::KG::try_keygen()
+        .expect("FIPS 203 ML-KEM-768 keygen with OS RNG should not fail");
+    (ek.into_bytes().to_vec(), dk.into_bytes().to_vec())
+}
+
+/// Encapsulate a 32-byte shared secret against a peer's ML-KEM-768 encapsulation key.
+pub fn mlkem768_encaps(ek_bytes: &[u8]) -> Result<([u8; 32], Vec<u8>), StealthTlsError> {
+    let ek_arr: [u8; MLKEM768_EK_LEN] = ek_bytes
+        .try_into()
+        .map_err(|_| StealthTlsError::InvalidTlsRecord)?;
+    let ek = ml_kem_768::EncapsKey::try_from_bytes(ek_arr)
+        .map_err(|_| StealthTlsError::CryptoFailure)?;
+    let (ssk, ct) = ek
+        .try_encaps()
+        .map_err(|_| StealthTlsError::CryptoFailure)?;
+    Ok((ssk.into_bytes(), ct.into_bytes().to_vec()))
+}
+
+/// Decapsulate a 32-byte shared secret from an ML-KEM-768 ciphertext using `dk`.
+pub fn mlkem768_decaps(
+    dk_bytes: &[u8],
+    ct_bytes: &[u8],
+) -> Result<[u8; 32], StealthTlsError> {
+    let dk_arr: [u8; MLKEM768_DK_LEN] = dk_bytes
+        .try_into()
+        .map_err(|_| StealthTlsError::CryptoFailure)?;
+    let ct_arr: [u8; MLKEM768_CT_LEN] = ct_bytes
+        .try_into()
+        .map_err(|_| StealthTlsError::InvalidTlsRecord)?;
+    let dk = ml_kem_768::DecapsKey::try_from_bytes(dk_arr)
+        .map_err(|_| StealthTlsError::CryptoFailure)?;
+    let ct = ml_kem_768::CipherText::try_from_bytes(ct_arr)
+        .map_err(|_| StealthTlsError::InvalidTlsRecord)?;
+    let ssk = dk
+        .try_decaps(&ct)
+        .map_err(|_| StealthTlsError::CryptoFailure)?;
+    Ok(ssk.into_bytes())
+}
+
+/// Generate a valid FIPS 203 ML-KEM-768 encapsulation key (`1184` bytes).
+///
+/// Generated via real `fips203::ml_kem_768::KG::try_keygen()`, so every encoded
+/// 12-bit polynomial coefficient is naturally `< 3329`.
 pub fn generate_valid_mlkem768_ek() -> [u8; MLKEM768_EK_LEN] {
-    let mut ek = [0u8; MLKEM768_EK_LEN];
-    let mut i = 0;
-    while i < MLKEM768_POLY_BYTES {
-        let c0 = OsRng.gen_range(0..MLKEM768_Q);
-        let c1 = OsRng.gen_range(0..MLKEM768_Q);
-        ek[i] = (c0 & 0xFF) as u8;
-        ek[i + 1] = (((c0 >> 8) & 0x0F) | ((c1 & 0x0F) << 4)) as u8;
-        ek[i + 2] = ((c1 >> 4) & 0xFF) as u8;
-        i += 3;
-    }
-    OsRng.fill_bytes(&mut ek[MLKEM768_POLY_BYTES..MLKEM768_EK_LEN]);
-    ek
+    let (ek, _dk) = generate_mlkem768_keypair();
+    ek.try_into()
+        .expect("ML-KEM-768 encapsulation key must be 1184 bytes")
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +116,10 @@ pub struct ParsedClientHello {
 pub struct ParsedServerHello {
     pub server_random: [u8; 32],
     pub session_id: [u8; 32],
+    pub cipher_suite: u16,
+    pub selected_group: u16,
     pub key_share_x25519: [u8; 32],
+    pub key_share_pq_ct: Option<Vec<u8>>,
 }
 
 /// Build a Chrome 130+-style TLS 1.3 `ClientHello` record embedding:
@@ -88,6 +132,24 @@ pub fn build_chrome_client_hello(
     client_random: &[u8; 32],
     session_id: &[u8; 32],
     client_x25519_pub: &[u8; 32],
+) -> Vec<u8> {
+    build_chrome_client_hello_with_ek(
+        server_name,
+        client_random,
+        session_id,
+        client_x25519_pub,
+        None,
+    )
+}
+
+/// Build a Chrome 130+-style TLS 1.3 `ClientHello` using an explicit ML-KEM-768
+/// encapsulation key `ek` (`1184` bytes) if provided.
+pub fn build_chrome_client_hello_with_ek(
+    server_name: &str,
+    client_random: &[u8; 32],
+    session_id: &[u8; 32],
+    client_x25519_pub: &[u8; 32],
+    mlkem_ek: Option<&[u8]>,
 ) -> Vec<u8> {
     let grease_cipher = random_grease();
     let grease_group = random_grease();
@@ -168,14 +230,21 @@ pub fn build_chrome_client_hello(
     permuted.push((0x002B, sv));
 
     // key_share (0x0033): hybrid X25519MLKEM768 (0x11EC, 1216B) + X25519 (0x001D, 32B)
-    let mlkem_ek = generate_valid_mlkem768_ek();
+    let generated_ek;
+    let mlkem_ek_slice: &[u8] = match mlkem_ek {
+        Some(ek) if ek.len() == MLKEM768_EK_LEN => ek,
+        _ => {
+            generated_ek = generate_valid_mlkem768_ek();
+            &generated_ek
+        }
+    };
     let hybrid_len = MLKEM768_EK_LEN + 32; // 1216
     let ks_entries_len = (4 + hybrid_len) + (4 + 32);
     let mut ks = Vec::with_capacity(2 + ks_entries_len);
     ks.extend_from_slice(&(ks_entries_len as u16).to_be_bytes());
     ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
     ks.extend_from_slice(&(hybrid_len as u16).to_be_bytes());
-    ks.extend_from_slice(&mlkem_ek);
+    ks.extend_from_slice(mlkem_ek_slice);
     ks.extend_from_slice(client_x25519_pub);
     ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
     ks.extend_from_slice(&32u16.to_be_bytes());
@@ -227,20 +296,36 @@ pub fn build_chrome_client_hello(
     wrap_handshake_record(HS_CLIENT_HELLO, &body, TLS_RECORD_HEADER_VERSION)
 }
 
-/// Build a TLS 1.3 `ServerHello` carrying the server's ephemeral X25519 key share.
+/// Build a TLS 1.3 `ServerHello` carrying either:
+/// - hybrid `X25519MLKEM768` (`0x11EC`) with `pq_ct (1088B) || e_s_pub (32B)` and
+///   `TLS_AES_128_GCM_SHA256` (`0x1301`) when `pq_ct` is `Some`, or
+/// - pure `X25519` (`0x001D`) with `TLS_CHACHA20_POLY1305_SHA256` (`0x1303`) when `None`.
 pub fn build_server_hello(
     server_random: &[u8; 32],
     session_id: &[u8; 32],
     server_x25519_pub: &[u8; 32],
+    pq_ct: Option<&[u8]>,
 ) -> Vec<u8> {
-    let mut exts = Vec::with_capacity(64);
+    let mut exts = Vec::with_capacity(64 + pq_ct.map_or(0, |c| c.len()));
     // supported_versions (TLS 1.3)
     push_ext(&mut exts, 0x002B, &0x0304u16.to_be_bytes());
-    // key_share (X25519)
-    let mut ks = Vec::with_capacity(36);
-    ks.extend_from_slice(&0x001Du16.to_be_bytes());
-    ks.extend_from_slice(&32u16.to_be_bytes());
-    ks.extend_from_slice(server_x25519_pub);
+    let (cipher_suite, ks) = match pq_ct {
+        Some(ct) => {
+            let mut ks = Vec::with_capacity(4 + ct.len() + 32);
+            ks.extend_from_slice(&GROUP_X25519_MLKEM768.to_be_bytes());
+            ks.extend_from_slice(&((ct.len() + 32) as u16).to_be_bytes());
+            ks.extend_from_slice(ct);
+            ks.extend_from_slice(server_x25519_pub);
+            (TLS_CIPHER_AES_128_GCM_SHA256, ks)
+        }
+        None => {
+            let mut ks = Vec::with_capacity(36);
+            ks.extend_from_slice(&GROUP_X25519.to_be_bytes());
+            ks.extend_from_slice(&32u16.to_be_bytes());
+            ks.extend_from_slice(server_x25519_pub);
+            (TLS_CIPHER_CHACHA20_POLY1305_SHA256, ks)
+        }
+    };
     push_ext(&mut exts, 0x0033, &ks);
 
     let mut body = Vec::with_capacity(96 + exts.len());
@@ -248,7 +333,7 @@ pub fn build_server_hello(
     body.extend_from_slice(server_random);
     body.push(32);
     body.extend_from_slice(session_id);
-    body.extend_from_slice(&0x1303u16.to_be_bytes()); // TLS_CHACHA20_POLY1305_SHA256
+    body.extend_from_slice(&cipher_suite.to_be_bytes());
     body.push(0x00); // null compression
     body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
     body.extend_from_slice(&exts);
@@ -415,7 +500,9 @@ pub fn parse_server_hello(buf: &[u8]) -> Result<ParsedServerHello, StealthTlsErr
     }
     let mut session_id = [0u8; 32];
     session_id.copy_from_slice(&body[pos..pos + 32]);
-    pos += 32 + 2 + 1; // cipher + compression
+    pos += 32;
+    let cipher_suite = u16::from_be_bytes([body[pos], body[pos + 1]]);
+    pos += 2 + 1; // cipher + compression
     let ext_total = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
     if body.len() < pos + ext_total {
@@ -423,7 +510,9 @@ pub fn parse_server_hello(buf: &[u8]) -> Result<ParsedServerHello, StealthTlsErr
     }
     let exts = &body[pos..pos + ext_total];
     let mut epos = 0;
+    let mut selected_group = None;
     let mut key_share_x25519 = None;
+    let mut key_share_pq_ct = None;
     while epos + 4 <= exts.len() {
         let etype = u16::from_be_bytes([exts[epos], exts[epos + 1]]);
         let elen = u16::from_be_bytes([exts[epos + 2], exts[epos + 3]]) as usize;
@@ -433,21 +522,37 @@ pub fn parse_server_hello(buf: &[u8]) -> Result<ParsedServerHello, StealthTlsErr
         }
         let ebody = &exts[epos..epos + elen];
         epos += elen;
-        if etype == 0x0033 && ebody.len() == 36 {
+        if etype == 0x0033 && ebody.len() >= 4 {
             let group = u16::from_be_bytes([ebody[0], ebody[1]]);
             let klen = u16::from_be_bytes([ebody[2], ebody[3]]) as usize;
-            if group == 0x001D && klen == 32 {
+            if 4 + klen > ebody.len() {
+                continue;
+            }
+            if group == GROUP_X25519 && klen == 32 {
                 let mut pk = [0u8; 32];
                 pk.copy_from_slice(&ebody[4..36]);
+                selected_group = Some(GROUP_X25519);
                 key_share_x25519 = Some(pk);
+                key_share_pq_ct = None;
+            } else if group == GROUP_X25519_MLKEM768 && klen == MLKEM768_CT_LEN + 32 {
+                let ct = ebody[4..4 + MLKEM768_CT_LEN].to_vec();
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&ebody[4 + MLKEM768_CT_LEN..4 + MLKEM768_CT_LEN + 32]);
+                selected_group = Some(GROUP_X25519_MLKEM768);
+                key_share_x25519 = Some(pk);
+                key_share_pq_ct = Some(ct);
             }
         }
     }
     let key_share_x25519 = key_share_x25519.ok_or(StealthTlsError::MissingKeyShare)?;
+    let selected_group = selected_group.ok_or(StealthTlsError::MissingKeyShare)?;
     Ok(ParsedServerHello {
         server_random,
         session_id,
+        cipher_suite,
+        selected_group,
         key_share_x25519,
+        key_share_pq_ct,
     })
 }
 

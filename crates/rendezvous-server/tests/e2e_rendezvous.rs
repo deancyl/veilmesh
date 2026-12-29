@@ -853,3 +853,331 @@ async fn e2e_dual_mode_policy_put_signed_document_json() {
         }
     );
 }
+
+#[tokio::test]
+async fn e2e_split_stream_full_duplex_multi_turn() {
+    let fallback_addr = spawn_mock_fallback().await;
+
+    // Echo target server supporting multiple back-and-forth turns on a single TCP connection.
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut reply = b"ECHO:".to_vec();
+                        reply.extend_from_slice(&buf[..n]);
+                        if sock.write_all(&reply).await.is_err() {
+                            break;
+                        }
+                        let _ = sock.flush().await;
+                    }
+                }
+            }
+        }
+    });
+
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmstrm01";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: true,
+    };
+    tokio::spawn(async move {
+        let _ = run_server_with_options(listener, cfg, true).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut stream =
+        StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+            .await
+            .unwrap();
+
+    send_req(
+        &mut stream,
+        &ClientMessage::SplitStreamOpen {
+            stream_id: 1,
+            host: "127.0.0.1".into(),
+            port: target_addr.port(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::SplitStreamOpened { stream_id: 1 }
+    );
+
+    for turn in 1..=4 {
+        let payload = format!("ws-turn-{turn}");
+        send_req(
+            &mut stream,
+            &ClientMessage::SplitStreamData {
+                stream_id: 1,
+                data_hex: hex::encode(payload.as_bytes()),
+            },
+        )
+        .await;
+        match recv_resp(&mut stream).await {
+            ServerMessage::SplitStreamData {
+                stream_id,
+                data_hex,
+            } => {
+                assert_eq!(stream_id, 1);
+                let got = hex::decode(data_hex).unwrap();
+                assert_eq!(got, format!("ECHO:{payload}").as_bytes());
+            }
+            other => panic!("expected SplitStreamData on turn {turn}, got: {other:?}"),
+        }
+    }
+
+    send_req(&mut stream, &ClientMessage::SplitStreamClose { stream_id: 1 }).await;
+}
+
+#[tokio::test]
+async fn e2e_split_stream_large_payload_over_100kib() {
+    let fallback_addr = spawn_mock_fallback().await;
+
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+    let total_len: usize = 128 * 1024;
+    let expected: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+    let expected_for_srv = expected.clone();
+
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = target_listener.accept().await {
+            let mut received = vec![0u8; expected_for_srv.len()];
+            if sock.read_exact(&mut received).await.is_ok() && received == expected_for_srv {
+                let _ = sock.write_all(&received).await;
+                let _ = sock.flush().await;
+            }
+            let _ = sock.shutdown().await;
+        }
+    });
+
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmstrm02";
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: true,
+    };
+    tokio::spawn(async move {
+        let _ = run_server_with_options(listener, cfg, true).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut stream =
+        StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+            .await
+            .unwrap();
+
+    send_req(
+        &mut stream,
+        &ClientMessage::SplitStreamOpen {
+            stream_id: 7,
+            host: "127.0.0.1".into(),
+            port: target_addr.port(),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::SplitStreamOpened { stream_id: 7 }
+    );
+
+    // Send 128 KiB in 16 KiB chunks (protocol frame limit).
+    for chunk in expected.chunks(rendezvous_server::protocol::MAX_SPLIT_STREAM_CHUNK_BYTES) {
+        send_req(
+            &mut stream,
+            &ClientMessage::SplitStreamData {
+                stream_id: 7,
+                data_hex: hex::encode(chunk),
+            },
+        )
+        .await;
+    }
+
+    let mut fb = FrameBuffer::default();
+    let mut received = Vec::with_capacity(total_len);
+    loop {
+        let msg: ServerMessage = loop {
+            if let Some(m) = fb.try_pop().unwrap() {
+                break m;
+            }
+            let chunk = stream.recv_data().await.unwrap().expect("expected stream frame");
+            fb.push(&chunk);
+        };
+        match msg {
+            ServerMessage::SplitStreamData {
+                stream_id,
+                data_hex,
+            } => {
+                assert_eq!(stream_id, 7);
+                received.extend_from_slice(&hex::decode(data_hex).unwrap());
+            }
+            ServerMessage::SplitStreamClosed { stream_id, reason } => {
+                assert_eq!(stream_id, 7);
+                assert_eq!(reason, None);
+                break;
+            }
+            other => panic!("unexpected message during large stream: {other:?}"),
+        }
+    }
+
+    assert_eq!(received.len(), total_len);
+    assert_eq!(received, expected);
+}
+
+#[tokio::test]
+async fn e2e_split_stream_ssrf_blocked() {
+    let fallback_addr = spawn_mock_fallback().await;
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmstrm03";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: true,
+    };
+    tokio::spawn(async move {
+        let _ = run_server(listener, cfg).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut stream =
+        StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+            .await
+            .unwrap();
+
+    for (idx, blocked_host) in ["192.168.1.1", "10.0.0.1", "127.0.0.1", "169.254.1.1", "::1"]
+        .iter()
+        .enumerate()
+    {
+        let sid = (idx + 1) as u32;
+        send_req(
+            &mut stream,
+            &ClientMessage::SplitStreamOpen {
+                stream_id: sid,
+                host: (*blocked_host).into(),
+                port: 80,
+            },
+        )
+        .await;
+        match recv_resp(&mut stream).await {
+            ServerMessage::SplitStreamClosed {
+                stream_id,
+                reason: Some(reason),
+            } => {
+                assert_eq!(stream_id, sid);
+                assert!(
+                    reason.contains("SSRF blocked"),
+                    "expected SSRF blocked for {blocked_host}, got: {reason}"
+                );
+            }
+            other => panic!("expected SplitStreamClosed SSRF error for {blocked_host}, got: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn e2e_split_stream_disabled_by_default() {
+    let fallback_addr = spawn_mock_fallback().await;
+    let sk = StaticSecret::random_from_rng(OsRng);
+    let pk = PublicKey::from(&sk).to_bytes();
+    let short_id = *b"vmstrm04";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let cfg = RendezvousConfig {
+        stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+        allow_mesh_relay: false,
+        enable_split_outbound: false,
+    };
+    tokio::spawn(async move {
+        let _ = run_server(listener, cfg).await;
+    });
+
+    let cli_cfg = StealthClientConfig {
+        server_name: "www.example.com".into(),
+        server_public_key: pk,
+        short_id,
+        padding: PaddingScheme {
+            initial_packets: 0,
+            ..PaddingScheme::default()
+        },
+    };
+    let mut stream =
+        StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+            .await
+            .unwrap();
+
+    send_req(
+        &mut stream,
+        &ClientMessage::SplitStreamOpen {
+            stream_id: 1,
+            host: "127.0.0.1".into(),
+            port: 80,
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::SplitOutboundDisabled
+    );
+
+    send_req(
+        &mut stream,
+        &ClientMessage::SplitStreamData {
+            stream_id: 1,
+            data_hex: hex::encode(b"ping"),
+        },
+    )
+    .await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::SplitOutboundDisabled
+    );
+
+    send_req(&mut stream, &ClientMessage::SplitStreamClose { stream_id: 1 }).await;
+    assert_eq!(
+        recv_resp(&mut stream).await,
+        ServerMessage::SplitOutboundDisabled
+    );
+}

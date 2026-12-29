@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
@@ -5,17 +6,36 @@ use core_stealthtls::{AcceptOutcome, StealthServerConfig, StealthStream, Stealth
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{lookup_host, TcpListener, TcpStream};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 use crate::protocol::{
     current_unix_sec, encode_frame, verify_policy_put, verify_registration_with_bucket,
     ClientMessage, FrameBuffer, ServerMessage, SplitOutboundPayload,
-    MAX_SPLIT_OUTBOUND_RESPONSE_BYTES,
+    MAX_SPLIT_OUTBOUND_RESPONSE_BYTES, MAX_SPLIT_STREAMS_PER_CONN, MAX_SPLIT_STREAM_CHUNK_BYTES,
 };
 use crate::state::RendezvousState;
 
 const OUTBOUND_QUEUE_CAP: usize = 64;
 const SPLIT_OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
+const SPLIT_STREAM_WRITE_QUEUE_CAP: usize = 32;
+
+struct SplitStreamHandle {
+    tx: mpsc::Sender<Vec<u8>>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl SplitStreamHandle {
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed() || self.reader_task.is_finished() || self.writer_task.is_finished()
+    }
+
+    fn abort(self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
 
 #[derive(Clone)]
 pub struct RendezvousConfig {
@@ -72,6 +92,7 @@ async fn handle_connection(
 
     let mut registered_node_id: Option<String> = None;
     let mut registered_network_bucket: Option<String> = None;
+    let mut split_streams: HashMap<u32, SplitStreamHandle> = HashMap::new();
     let mut frame_buf = FrameBuffer::default();
     let mut read_err: Option<String> = None;
 
@@ -234,6 +255,136 @@ async fn handle_connection(
                         .await
                     }
                 }
+                ClientMessage::SplitStreamOpen {
+                    stream_id,
+                    host,
+                    port,
+                } => {
+                    if !config.enable_split_outbound {
+                        ServerMessage::SplitOutboundDisabled
+                    } else {
+                        split_streams.retain(|_, h| !h.is_closed());
+                        if split_streams.contains_key(&stream_id) {
+                            ServerMessage::Error {
+                                message: format!("split stream {stream_id} is already open"),
+                            }
+                        } else if split_streams.len() >= MAX_SPLIT_STREAMS_PER_CONN {
+                            ServerMessage::SplitStreamClosed {
+                                stream_id,
+                                reason: Some("max split streams per connection exceeded".into()),
+                            }
+                        } else {
+                            match resolve_and_connect_split_target(
+                                &host,
+                                port,
+                                allow_loopback_for_test,
+                            )
+                            .await
+                            {
+                                Ok(outbound) => {
+                                    // Notify client before spawning reader so SplitStreamOpened
+                                    // is strictly ordered before any SplitStreamData/Closed.
+                                    if out_tx
+                                        .send(ServerMessage::SplitStreamOpened { stream_id })
+                                        .await
+                                        .is_err()
+                                    {
+                                        read_err = Some("outbound writer closed".into());
+                                        break;
+                                    }
+                                    let handle = spawn_split_stream_tasks(
+                                        stream_id,
+                                        outbound,
+                                        out_tx.clone(),
+                                    );
+                                    split_streams.insert(stream_id, handle);
+                                    continue;
+                                }
+                                Err(reason) => ServerMessage::SplitStreamClosed {
+                                    stream_id,
+                                    reason: Some(reason),
+                                },
+                            }
+                        }
+                    }
+                }
+                ClientMessage::SplitStreamData {
+                    stream_id,
+                    data_hex,
+                } => {
+                    if !config.enable_split_outbound {
+                        ServerMessage::SplitOutboundDisabled
+                    } else {
+                        let bytes = match hex::decode(&data_hex) {
+                            Ok(b) => b,
+                            Err(err) => {
+                                if let Some(h) = split_streams.remove(&stream_id) {
+                                    h.abort();
+                                }
+                                let msg = ServerMessage::SplitStreamClosed {
+                                    stream_id,
+                                    reason: Some(format!("invalid split stream data_hex: {err}")),
+                                };
+                                if out_tx.send(msg).await.is_err() {
+                                    read_err = Some("outbound writer closed".into());
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        if bytes.len() > MAX_SPLIT_STREAM_CHUNK_BYTES {
+                            if let Some(h) = split_streams.remove(&stream_id) {
+                                h.abort();
+                            }
+                            let msg = ServerMessage::SplitStreamClosed {
+                                stream_id,
+                                reason: Some(format!(
+                                    "split stream chunk exceeds {MAX_SPLIT_STREAM_CHUNK_BYTES} bytes"
+                                )),
+                            };
+                            if out_tx.send(msg).await.is_err() {
+                                read_err = Some("outbound writer closed".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(handle) = split_streams.get(&stream_id) {
+                            if !bytes.is_empty() && handle.tx.send(bytes).await.is_err() {
+                                if let Some(h) = split_streams.remove(&stream_id) {
+                                    h.abort();
+                                }
+                                let msg = ServerMessage::SplitStreamClosed {
+                                    stream_id,
+                                    reason: Some("split stream upstream writer closed".into()),
+                                };
+                                if out_tx.send(msg).await.is_err() {
+                                    read_err = Some("outbound writer closed".into());
+                                    break;
+                                }
+                            }
+                        } else {
+                            let msg = ServerMessage::SplitStreamClosed {
+                                stream_id,
+                                reason: Some("split stream not found or closed".into()),
+                            };
+                            if out_tx.send(msg).await.is_err() {
+                                read_err = Some("outbound writer closed".into());
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                ClientMessage::SplitStreamClose { stream_id } => {
+                    if !config.enable_split_outbound {
+                        ServerMessage::SplitOutboundDisabled
+                    } else {
+                        if let Some(handle) = split_streams.remove(&stream_id) {
+                            handle.abort();
+                        }
+                        continue;
+                    }
+                }
             };
 
             if out_tx.send(resp).await.is_err() {
@@ -245,6 +396,10 @@ async fn handle_connection(
         if read_err.is_some() {
             break;
         }
+    }
+
+    for (_, handle) in split_streams.drain() {
+        handle.abort();
     }
 
     if let Some(node_id) = registered_node_id {
@@ -308,6 +463,105 @@ pub fn is_forbidden_ip(ip: IpAddr, allow_loopback_for_test: bool) -> bool {
     }
 }
 
+async fn resolve_and_connect_split_target(
+    host: &str,
+    port: u16,
+    allow_loopback_for_test: bool,
+) -> Result<TcpStream, String> {
+    let host = host.trim();
+    if host.is_empty() || port == 0 {
+        return Err("split outbound target host and non-zero port are required".into());
+    }
+
+    let target_addr: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip, allow_loopback_for_test) {
+            return Err(format!("SSRF blocked: destination IP {ip} is not allowed"));
+        }
+        SocketAddr::new(ip, port)
+    } else {
+        let resolved = match tokio::time::timeout(
+            SPLIT_OUTBOUND_TIMEOUT,
+            lookup_host((host, port)),
+        )
+        .await
+        {
+            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
+            Ok(Err(err)) => {
+                return Err(format!("split outbound DNS lookup failed: {err}"));
+            }
+            Err(_) => {
+                return Err("split outbound DNS lookup timed out".into());
+            }
+        };
+
+        if resolved.is_empty() {
+            return Err("split outbound DNS lookup returned no addresses".into());
+        }
+        if let Some(bad) = resolved
+            .iter()
+            .find(|addr| is_forbidden_ip(addr.ip(), allow_loopback_for_test))
+        {
+            return Err(format!("SSRF blocked: resolved IP {} is not allowed", bad.ip()));
+        }
+        resolved[0]
+    };
+
+    match tokio::time::timeout(SPLIT_OUTBOUND_TIMEOUT, TcpStream::connect(target_addr)).await {
+        Ok(Ok(sock)) => Ok(sock),
+        Ok(Err(err)) => Err(format!("split outbound connect failed: {err}")),
+        Err(_) => Err("split outbound connect timed out".into()),
+    }
+}
+
+fn spawn_split_stream_tasks(
+    stream_id: u32,
+    outbound: TcpStream,
+    out_tx: mpsc::Sender<ServerMessage>,
+) -> SplitStreamHandle {
+    let (mut read_half, mut write_half) = tokio::io::split(outbound);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(SPLIT_STREAM_WRITE_QUEUE_CAP);
+
+    let writer_task = tokio::spawn(async move {
+        while let Some(chunk) = rx.recv().await {
+            if write_half.write_all(&chunk).await.is_err() {
+                break;
+            }
+            if write_half.flush().await.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.shutdown().await;
+    });
+
+    let reader_task = tokio::spawn(async move {
+        let mut buf = vec![0u8; MAX_SPLIT_STREAM_CHUNK_BYTES];
+        let reason = loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) => break None,
+                Ok(n) => {
+                    let msg = ServerMessage::SplitStreamData {
+                        stream_id,
+                        data_hex: hex::encode(&buf[..n]),
+                    };
+                    if out_tx.send(msg).await.is_err() {
+                        return;
+                    }
+                }
+                Err(err) => break Some(format!("split stream read failed: {err}")),
+            }
+        };
+        let _ = out_tx
+            .send(ServerMessage::SplitStreamClosed { stream_id, reason })
+            .await;
+    });
+
+    SplitStreamHandle {
+        tx,
+        reader_task,
+        writer_task,
+    }
+}
+
 async fn handle_split_outbound(
     request_id: &str,
     e2ee_envelope: &str,
@@ -322,13 +576,6 @@ async fn handle_split_outbound(
         }
     };
 
-    let host = payload.host.trim();
-    if host.is_empty() || payload.port == 0 {
-        return ServerMessage::Error {
-            message: "split outbound target host and non-zero port are required".into(),
-        };
-    }
-
     let req_bytes = match hex::decode(&payload.request_hex) {
         Ok(b) => b,
         Err(err) => {
@@ -338,66 +585,15 @@ async fn handle_split_outbound(
         }
     };
 
-    let target_addr: SocketAddr = if let Ok(ip) = host.parse::<IpAddr>() {
-        if is_forbidden_ip(ip, allow_loopback_for_test) {
-            return ServerMessage::Error {
-                message: format!("SSRF blocked: destination IP {ip} is not allowed"),
-            };
-        }
-        SocketAddr::new(ip, payload.port)
-    } else {
-        let resolved = match tokio::time::timeout(
-            SPLIT_OUTBOUND_TIMEOUT,
-            lookup_host((host, payload.port)),
-        )
-        .await
-        {
-            Ok(Ok(iter)) => iter.collect::<Vec<_>>(),
-            Ok(Err(err)) => {
-                return ServerMessage::Error {
-                    message: format!("split outbound DNS lookup failed: {err}"),
-                };
-            }
-            Err(_) => {
-                return ServerMessage::Error {
-                    message: "split outbound DNS lookup timed out".into(),
-                };
-            }
-        };
-
-        if resolved.is_empty() {
-            return ServerMessage::Error {
-                message: "split outbound DNS lookup returned no addresses".into(),
-            };
-        }
-        if let Some(bad) = resolved
-            .iter()
-            .find(|addr| is_forbidden_ip(addr.ip(), allow_loopback_for_test))
-        {
-            return ServerMessage::Error {
-                message: format!("SSRF blocked: resolved IP {} is not allowed", bad.ip()),
-            };
-        }
-        resolved[0]
-    };
-
-    let mut outbound = match tokio::time::timeout(
-        SPLIT_OUTBOUND_TIMEOUT,
-        TcpStream::connect(target_addr),
+    let mut outbound = match resolve_and_connect_split_target(
+        &payload.host,
+        payload.port,
+        allow_loopback_for_test,
     )
     .await
     {
-        Ok(Ok(sock)) => sock,
-        Ok(Err(err)) => {
-            return ServerMessage::Error {
-                message: format!("split outbound connect failed: {err}"),
-            };
-        }
-        Err(_) => {
-            return ServerMessage::Error {
-                message: "split outbound connect timed out".into(),
-            };
-        }
+        Ok(sock) => sock,
+        Err(message) => return ServerMessage::Error { message },
     };
 
     if !req_bytes.is_empty() {

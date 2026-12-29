@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "core-identity",
@@ -251,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "core-identity"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "core-mesh"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "core-identity",
  "serde",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "core-nat"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "rand",
  "thiserror",
@@ -284,7 +284,7 @@ dependencies = [
 
 [[package]]
 name = "core-netstack"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "smoltcp",
  "thiserror",
@@ -294,7 +294,7 @@ dependencies = [
 
 [[package]]
 name = "core-obfudp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -309,9 +309,10 @@ dependencies = [
 
 [[package]]
 name = "core-stealthtls"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chacha20poly1305",
+ "fips203",
  "hkdf",
  "rand",
  "sha2",
@@ -323,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "core-tun"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libc",
  "libloading",
@@ -498,6 +499,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "fips203"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "602e37d80ffd53e1b6037a91bbc471d94bd18a6d1f86493b721b7ef4609a013c"
+dependencies = [
+ "rand_core",
+ "sha3",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -589,6 +602,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -650,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "node-daemon"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -805,7 +827,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rendezvous-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "blake3",
  "clap",
@@ -896,6 +918,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.2.17",
  "digest",
+]
+
+[[package]]
+name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest",
+ "keccak",
+ "zeroize",
 ]
 
 [[package]]

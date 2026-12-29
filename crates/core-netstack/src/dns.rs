@@ -1,4 +1,5 @@
-use std::net::Ipv4Addr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use crate::fakeip::FakeIpPool;
 use crate::rules::{RouteAction, SplitRuleSet};
@@ -14,6 +15,10 @@ pub const DNS_TYPE_AAAA: u16 = 28;
 pub const DNS_CLASS_IN: u16 = 1;
 /// Default short TTL for FakeIP answers so stale mappings expire promptly.
 pub const DEFAULT_FAKEIP_DNS_TTL: u32 = 60;
+/// Default domain suffix for lightweight MagicDNS entries.
+pub const DEFAULT_MAGIC_DNS_SUFFIX: &str = "vm.local";
+/// Default TTL for MagicDNS records (seconds).
+pub const DEFAULT_MAGIC_DNS_TTL: u32 = 30;
 
 const MAX_DNS_NAME_LEN: usize = 255;
 const MAX_COMPRESSION_JUMPS: usize = 16;
@@ -168,6 +173,147 @@ pub fn build_fakeip_a_response(
     resp
 }
 
+/// Builds a minimal RFC 1035 DNS AAAA-record response pointing to `ip`.
+pub fn build_dns_aaaa_response(
+    query: &[u8],
+    question: &DnsQuestion,
+    ip: Ipv6Addr,
+    ttl: u32,
+) -> Vec<u8> {
+    let qsection = &query[DNS_HEADER_LEN..question.end_offset];
+    let mut resp = Vec::with_capacity(DNS_HEADER_LEN + qsection.len() + 28);
+
+    // Transaction ID
+    resp.extend_from_slice(&query[0..2]);
+    // Flags: QR=1, preserve OPCODE and RD, set RA=1, RCODE=0 (NOERROR).
+    let req_flags = u16::from_be_bytes([query[2], query[3]]);
+    let resp_flags = 0x8000 | (req_flags & 0x7900) | 0x0080;
+    resp.extend_from_slice(&resp_flags.to_be_bytes());
+    // QDCOUNT=1, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&1u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    resp.extend_from_slice(&0u16.to_be_bytes());
+    // Original question section
+    resp.extend_from_slice(qsection);
+    // Answer: compression pointer to offset 12, TYPE AAAA, CLASS IN, TTL, RDLENGTH=16, IPv6
+    resp.extend_from_slice(&[0xC0, 0x0C]);
+    resp.extend_from_slice(&DNS_TYPE_AAAA.to_be_bytes());
+    resp.extend_from_slice(&DNS_CLASS_IN.to_be_bytes());
+    resp.extend_from_slice(&ttl.to_be_bytes());
+    resp.extend_from_slice(&16u16.to_be_bytes());
+    resp.extend_from_slice(&ip.octets());
+
+    resp
+}
+
+/// Lightweight in-memory MagicDNS registry for mesh hostnames (default suffix `vm.local`).
+#[derive(Debug, Clone)]
+pub struct MagicDnsRegistry {
+    suffix: String,
+    entries: BTreeMap<String, IpAddr>,
+}
+
+impl Default for MagicDnsRegistry {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAGIC_DNS_SUFFIX)
+    }
+}
+
+impl MagicDnsRegistry {
+    pub fn new(suffix: impl Into<String>) -> Self {
+        let raw = suffix.into();
+        let normalized = raw.trim().trim_matches('.').to_ascii_lowercase();
+        Self {
+            suffix: if normalized.is_empty() {
+                DEFAULT_MAGIC_DNS_SUFFIX.to_string()
+            } else {
+                normalized
+            },
+            entries: BTreeMap::new(),
+        }
+    }
+
+    pub fn suffix(&self) -> &str {
+        &self.suffix
+    }
+
+    fn normalize_name(&self, name: &str) -> String {
+        let trimmed = name.trim().trim_end_matches('.').to_ascii_lowercase();
+        if trimmed.is_empty() {
+            return trimmed;
+        }
+        if trimmed.contains('.') {
+            trimmed
+        } else {
+            format!("{trimmed}.{}", self.suffix)
+        }
+    }
+
+    pub fn register(&mut self, hostname: &str, ip: IpAddr) {
+        let key = self.normalize_name(hostname);
+        if !key.is_empty() {
+            self.entries.insert(key, ip);
+        }
+    }
+
+    pub fn lookup(&self, hostname: &str) -> Option<IpAddr> {
+        let key = self.normalize_name(hostname);
+        self.entries.get(&key).copied()
+    }
+
+    pub fn remove(&mut self, hostname: &str) -> Option<IpAddr> {
+        let key = self.normalize_name(hostname);
+        self.entries.remove(&key)
+    }
+
+    pub fn entries(&self) -> &BTreeMap<String, IpAddr> {
+        &self.entries
+    }
+}
+
+/// Handles a local DNS query against `MagicDnsRegistry`, supporting `A` and `AAAA` with TTL=30.
+pub fn handle_magic_dns_query(
+    registry: &MagicDnsRegistry,
+    query_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, NetstackError> {
+    let question = parse_dns_question(query_bytes)?;
+    if question.qclass != DNS_CLASS_IN {
+        return Ok(None);
+    }
+    let Some(ip) = registry.lookup(&question.name) else {
+        return Ok(None);
+    };
+    match (question.qtype, ip) {
+        (DNS_TYPE_A, IpAddr::V4(v4)) => Ok(Some(build_fakeip_a_response(
+            query_bytes,
+            &question,
+            v4,
+            DEFAULT_MAGIC_DNS_TTL,
+        ))),
+        (DNS_TYPE_AAAA, IpAddr::V6(v6)) => Ok(Some(build_dns_aaaa_response(
+            query_bytes,
+            &question,
+            v6,
+            DEFAULT_MAGIC_DNS_TTL,
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Handles a DNS query by consulting `MagicDnsRegistry` first and falling back to FakeIP.
+pub fn handle_combined_dns_query(
+    magic: &MagicDnsRegistry,
+    pool: &mut FakeIpPool,
+    rules: &SplitRuleSet,
+    query_bytes: &[u8],
+) -> Result<Option<Vec<u8>>, NetstackError> {
+    if let Some(resp) = handle_magic_dns_query(magic, query_bytes)? {
+        return Ok(Some(resp));
+    }
+    handle_fakeip_dns_query(pool, rules, query_bytes)
+}
+
 /// Handles a local DNS query wire packet against `rules` and `pool`.
 ///
 /// - Returns `Ok(Some(response_bytes))` with a FakeIP `A` record (`198.18.x.x`) when the
@@ -290,5 +436,82 @@ mod tests {
             parse_dns_question(&[0u8; 6]),
             Err(NetstackError::InvalidDnsPacket(_))
         ));
+    }
+
+    #[test]
+    fn magic_dns_registry_a_aaaa_and_combined_priority() {
+        let mut magic = MagicDnsRegistry::default();
+        assert_eq!(magic.suffix(), "vm.local");
+
+        let nas_v4: IpAddr = "100.64.0.10".parse().unwrap();
+        let node_v6: IpAddr = "fd50::42".parse().unwrap();
+        magic.register("NAS", nas_v4);
+        magic.register("Gateway.VM.LOCAL.", node_v6);
+
+        assert_eq!(magic.lookup("nas.vm.local"), Some(nas_v4));
+        assert_eq!(magic.lookup("gateway"), Some(node_v6));
+        assert_eq!(magic.entries().len(), 2);
+
+        // Query A record for MagicDNS host
+        let q_a = build_dns_query(0x5555, "nas.vm.local", DNS_TYPE_A, DNS_CLASS_IN);
+        let resp_a = handle_magic_dns_query(&magic, &q_a)
+            .unwrap()
+            .expect("expected MagicDNS A response");
+        let ans_a = &resp_a[q_a.len()..];
+        assert_eq!(u16::from_be_bytes([ans_a[2], ans_a[3]]), DNS_TYPE_A);
+        assert_eq!(
+            u32::from_be_bytes([ans_a[6], ans_a[7], ans_a[8], ans_a[9]]),
+            DEFAULT_MAGIC_DNS_TTL
+        );
+        assert_eq!(u16::from_be_bytes([ans_a[10], ans_a[11]]), 4);
+        assert_eq!(
+            Ipv4Addr::new(ans_a[12], ans_a[13], ans_a[14], ans_a[15]),
+            Ipv4Addr::new(100, 64, 0, 10)
+        );
+
+        // Query AAAA record for MagicDNS host
+        let q_aaaa = build_dns_query(0x6666, "GATEWAY.VM.LOCAL", DNS_TYPE_AAAA, DNS_CLASS_IN);
+        let resp_aaaa = handle_magic_dns_query(&magic, &q_aaaa)
+            .unwrap()
+            .expect("expected MagicDNS AAAA response");
+        let ans_aaaa = &resp_aaaa[q_aaaa.len()..];
+        assert_eq!(u16::from_be_bytes([ans_aaaa[2], ans_aaaa[3]]), DNS_TYPE_AAAA);
+        assert_eq!(
+            u32::from_be_bytes([ans_aaaa[6], ans_aaaa[7], ans_aaaa[8], ans_aaaa[9]]),
+            DEFAULT_MAGIC_DNS_TTL
+        );
+        assert_eq!(u16::from_be_bytes([ans_aaaa[10], ans_aaaa[11]]), 16);
+        let mut octets = [0u8; 16];
+        octets.copy_from_slice(&ans_aaaa[12..28]);
+        assert_eq!(IpAddr::V6(Ipv6Addr::from(octets)), node_v6);
+
+        // Combined query prefers MagicDNS even when FakeIP rule also matches suffix
+        let mut pool = FakeIpPool::new(16).unwrap();
+        let mut rules = SplitRuleSet::new(RouteAction::Direct);
+        rules.add_domain_suffix("vm.local", RouteAction::StealthOutbound);
+        rules.add_domain_suffix("example.com", RouteAction::StealthOutbound);
+
+        let combined_magic = handle_combined_dns_query(&magic, &mut pool, &rules, &q_a)
+            .unwrap()
+            .expect("expected MagicDNS hit");
+        let cm_ans = &combined_magic[q_a.len()..];
+        assert_eq!(
+            Ipv4Addr::new(cm_ans[12], cm_ans[13], cm_ans[14], cm_ans[15]),
+            Ipv4Addr::new(100, 64, 0, 10)
+        );
+        assert_eq!(pool.len(), 0);
+
+        // Miss in MagicDNS falls back to FakeIP
+        let q_fake = build_dns_query(0x7777, "app.example.com", DNS_TYPE_A, DNS_CLASS_IN);
+        let combined_fake = handle_combined_dns_query(&magic, &mut pool, &rules, &q_fake)
+            .unwrap()
+            .expect("expected FakeIP fallback");
+        let cf_ans = &combined_fake[q_fake.len()..];
+        let assigned = Ipv4Addr::new(cf_ans[12], cf_ans[13], cf_ans[14], cf_ans[15]);
+        assert!(FakeIpPool::contains_ip(assigned));
+
+        // Remove entry
+        assert_eq!(magic.remove("NAS"), Some(nas_v4));
+        assert_eq!(magic.lookup("nas.vm.local"), None);
     }
 }

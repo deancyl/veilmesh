@@ -2,15 +2,15 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use core_nat::{
-    classify_candidates, classify_nat, decode_obf_punch_probe, decode_punch_probe,
-    decode_stun_message, encode_binding_request, encode_binding_response, encode_obf_punch_probe,
-    encode_punch_probe, execute_punch_plan, execute_sym_predict_spray, execute_udp_cone_punch,
-    has_global_ipv6, infer_port_stride, is_global_ipv6, plan_strategies, predict_next_ports,
-    prefer_ipv6_direct, probe_direct_upgrade, probe_dual_port_reflector, CandidateKind,
-    DualPortReflector, NatProbeObservations, NatType, PunchCapabilities, PunchOutcome,
-    PunchPlanContext, PunchState, PunchStateMachine, PunchStrategy, UpgradeToDirectConfig,
-    OBF_PUNCH_MAX_LEN, OBF_PUNCH_MIN_LEN, PROBE_KIND_ACK, PROBE_KIND_SYN, PUNCH_PROBE_MAGIC,
-    STUN_MAGIC_COOKIE,
+    classify_candidates, classify_nat, decode_obf_punch_probe, decode_stun_message,
+    encode_binding_request, encode_binding_response, encode_obf_punch_probe,
+    execute_birthday_paradox_punch, execute_punch_plan, execute_sym_predict_spray,
+    execute_udp_cone_punch, has_global_ipv6, infer_port_stride, is_global_ipv6, plan_strategies,
+    predict_next_ports, prefer_ipv6_direct, probe_direct_upgrade, probe_dual_port_reflector,
+    CandidateKind, DualPortReflector, NatProbeObservations, NatType, PunchCapabilities,
+    PunchOutcome, PunchPlanContext, PunchState, PunchStateMachine, PunchStrategy,
+    UpgradeToDirectConfig, OBF_PUNCH_MAX_LEN, OBF_PUNCH_MIN_LEN, PROBE_KIND_ACK, PROBE_KIND_SYN,
+    PUNCH_PROBE_MAGIC, STUN_MAGIC_COOKIE,
 };
 
 #[test]
@@ -297,13 +297,14 @@ async fn udp_bidirectional_simultaneous_punch_loopback() {
     let sock_b = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let addr_a = sock_a.local_addr().unwrap();
     let addr_b = sock_b.local_addr().unwrap();
+    let key = [0x77u8; 32];
     let token = [0xA5u8; 16];
 
     let task_a = tokio::spawn(async move {
-        execute_udp_cone_punch(&sock_a, &[addr_b], token, 5, Duration::from_millis(80)).await
+        execute_udp_cone_punch(&sock_a, &[addr_b], &key, token, 5, Duration::from_millis(80)).await
     });
     let task_b = tokio::spawn(async move {
-        execute_udp_cone_punch(&sock_b, &[addr_a], token, 5, Duration::from_millis(80)).await
+        execute_udp_cone_punch(&sock_b, &[addr_a], &key, token, 5, Duration::from_millis(80)).await
     });
 
     let res_a = task_a.await.unwrap().expect("peer A punch should succeed");
@@ -318,6 +319,7 @@ async fn sym_predict_spray_hits_listener() {
     let target_addr = listener.local_addr().unwrap();
     let base_ip = target_addr.ip();
     let target_port = target_addr.port();
+    let key = [0x88u8; 32];
     let token = [0x5Au8; 16];
 
     // Use a wide stride so predicted ports do not collide with adjacent ephemeral ports
@@ -333,9 +335,16 @@ async fn sym_predict_spray_hits_listener() {
             let Ok((n, peer)) = listener.recv_from(&mut buf).await else {
                 break;
             };
-            if let Some((PROBE_KIND_SYN, tok)) = decode_punch_probe(&buf[..n]) {
+            assert!(
+                !buf[..n]
+                    .windows(PUNCH_PROBE_MAGIC.len())
+                    .any(|w| w == PUNCH_PROBE_MAGIC),
+                "runtime spray probe must not contain plaintext VMP1 magic"
+            );
+            if let Some((PROBE_KIND_SYN, tok)) = decode_obf_punch_probe(&key, &buf[..n]) {
                 if tok == token {
-                    let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+                    let nonce = [0x12u8; 8];
+                    let ack = encode_obf_punch_probe(&key, PROBE_KIND_ACK, &token, &nonce, 4);
                     let _ = listener.send_to(&ack, peer).await;
                     break;
                 }
@@ -344,7 +353,7 @@ async fn sym_predict_spray_hits_listener() {
     });
 
     let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let hit = execute_sym_predict_spray(&sender, base_ip, &predicted, token)
+    let hit = execute_sym_predict_spray(&sender, base_ip, &predicted, &key, token)
         .await
         .expect("predicted spray should hit listener");
     assert_eq!(hit, target_addr);
@@ -353,7 +362,8 @@ async fn sym_predict_spray_hits_listener() {
 
 #[tokio::test]
 async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
-    // 1. Escalation: UdpCone fails on closed port -> UdpSymPredict succeeds? Or relay required.
+    // 1. Escalation: UdpCone fails on closed port -> relay required.
+    let key = [0x66u8; 32];
     let caps = PunchCapabilities {
         local_nat: NatType::PortRestricted,
         remote_nat: NatType::PortRestricted,
@@ -365,6 +375,7 @@ async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
     let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let ctx = PunchPlanContext {
         remote_udp_candidates: vec![],
+        probe_key: key,
         probe_token: [0x11u8; 16],
         cone_rounds: 1,
         cone_interval: Duration::from_millis(20),
@@ -385,9 +396,16 @@ async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
             let Ok((n, from)) = peer.recv_from(&mut buf).await else {
                 break;
             };
-            if let Some((PROBE_KIND_SYN, tok)) = decode_punch_probe(&buf[..n]) {
+            assert!(
+                !buf[..n]
+                    .windows(PUNCH_PROBE_MAGIC.len())
+                    .any(|w| w == PUNCH_PROBE_MAGIC),
+                "runtime upgrade probe must not contain plaintext VMP1 magic"
+            );
+            if let Some((PROBE_KIND_SYN, tok)) = decode_obf_punch_probe(&key, &buf[..n]) {
                 if tok == token {
-                    let ack = encode_punch_probe(PROBE_KIND_ACK, &token);
+                    let nonce = [0x34u8; 8];
+                    let ack = encode_obf_punch_probe(&key, PROBE_KIND_ACK, &token, &nonce, 6);
                     let _ = peer.send_to(&ack, from).await;
                 }
             }
@@ -401,6 +419,7 @@ async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
     let upgraded = probe_direct_upgrade(
         upgrader_sock,
         vec![peer_addr],
+        key,
         token,
         UpgradeToDirectConfig {
             interval: Duration::from_millis(15),
@@ -415,6 +434,59 @@ async fn execute_punch_plan_escalates_and_relay_to_direct_upgrade_succeeds() {
     let _ = tx.send(true);
     peer_task.abort();
     assert_eq!(upgraded, Some(peer_addr));
+}
+
+#[tokio::test]
+async fn birthday_paradox_punch_collides_on_loopback() {
+    let base_ip: IpAddr = "127.0.0.1".parse().unwrap();
+    let key = [0x55u8; 32];
+    let token = [0xC3u8; 16];
+
+    // Open a pool of ephemeral listener sockets simulating the peer's random symmetric NAT
+    // mappings; 128 listeners vs 64 * 160 random probes gives >99.9999% collision probability.
+    let mut listeners = Vec::with_capacity(128);
+    let mut listener_ports = std::collections::HashSet::new();
+    for _ in 0..128 {
+        let s = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = s.local_addr().unwrap().port();
+        listener_ports.insert(port);
+        let task = tokio::spawn(async move {
+            let mut buf = [0u8; 256];
+            loop {
+                let Ok((n, from)) = s.recv_from(&mut buf).await else {
+                    break;
+                };
+                if let Some((PROBE_KIND_SYN, tok)) = decode_obf_punch_probe(&key, &buf[..n]) {
+                    if tok == token {
+                        let nonce = [0x7Au8; 8];
+                        let ack = encode_obf_punch_probe(&key, PROBE_KIND_ACK, &token, &nonce, 8);
+                        let _ = s.send_to(&ack, from).await;
+                        break;
+                    }
+                }
+            }
+        });
+        listeners.push(task);
+    }
+
+    let (winning_sock, peer_addr) = execute_birthday_paradox_punch(
+        base_ip,
+        &key,
+        token,
+        64,
+        160,
+        Duration::from_secs(4),
+    )
+    .await
+    .expect("birthday paradox punch should hit one of the peer listeners");
+
+    assert_eq!(peer_addr.ip(), base_ip);
+    assert!(listener_ports.contains(&peer_addr.port()));
+    assert!(winning_sock.local_addr().is_ok());
+
+    for task in listeners {
+        task.abort();
+    }
 }
 
 #[test]

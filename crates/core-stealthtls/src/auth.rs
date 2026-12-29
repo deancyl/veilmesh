@@ -13,6 +13,9 @@ use crate::StealthTlsError;
 
 const AUTH_INFO: &[u8] = b"veilmesh-stealthtls-auth-v1";
 const SESSION_INFO: &[u8] = b"veilmesh-stealthtls-session-v1";
+const SESSION_HYBRID_INFO: &[u8] = b"veilmesh-stealthtls-session-hybrid-v1";
+const REPLAY_PRUNE_INTERVAL_SEC: u64 = 60;
+const REPLAY_PRUNE_THRESHOLD: usize = 512;
 pub const DEFAULT_TIME_WINDOW_SEC: u64 = 60;
 
 pub fn now_unix_sec() -> u64 {
@@ -40,6 +43,35 @@ pub fn derive_session_keys(
     let hk = Hkdf::<Sha256>::new(None, &ikm);
     let mut okm = [0u8; 64];
     hk.expand(SESSION_INFO, &mut okm)
+        .expect("HKDF-SHA256 expand 64 bytes cannot fail");
+    ikm.zeroize();
+    let mut c2s = [0u8; 32];
+    let mut s2c = [0u8; 32];
+    c2s.copy_from_slice(&okm[0..32]);
+    s2c.copy_from_slice(&okm[32..64]);
+    okm.zeroize();
+    (c2s, s2c)
+}
+
+/// Derive directional session keys, optionally mixing a post-quantum shared secret
+/// (e.g. FIPS 203 ML-KEM-768) into the HKDF IKM.
+///
+/// When `pq_shared` is `None`, the output is identical to [`derive_session_keys`].
+pub fn derive_session_keys_hybrid(
+    ephem_shared: &[u8; 32],
+    static_shared: &[u8; 32],
+    pq_shared: Option<&[u8]>,
+) -> ([u8; 32], [u8; 32]) {
+    let Some(pq) = pq_shared else {
+        return derive_session_keys(ephem_shared, static_shared);
+    };
+    let mut ikm = Vec::with_capacity(64 + pq.len());
+    ikm.extend_from_slice(ephem_shared);
+    ikm.extend_from_slice(static_shared);
+    ikm.extend_from_slice(pq);
+    let hk = Hkdf::<Sha256>::new(None, &ikm);
+    let mut okm = [0u8; 64];
+    hk.expand(SESSION_HYBRID_INFO, &mut okm)
         .expect("HKDF-SHA256 expand 64 bytes cannot fail");
     ikm.zeroize();
     let mut c2s = [0u8; 32];
@@ -137,10 +169,16 @@ pub fn verify_auth_session_id(
     Ok(static_shared)
 }
 
+#[derive(Default)]
+struct ReplayCacheState {
+    entries: HashMap<[u8; 32], u64>,
+    last_prune_sec: u64,
+}
+
 /// Bounded in-memory replay cache for authenticated `SessionID` tokens.
 #[derive(Default)]
 pub struct ReplayCache {
-    inner: Mutex<HashMap<[u8; 32], u64>>,
+    inner: Mutex<ReplayCacheState>,
 }
 
 impl ReplayCache {
@@ -151,20 +189,25 @@ impl ReplayCache {
     /// Returns `true` if `token` has not been seen yet and records it.
     pub fn check_and_insert(&self, token: [u8; 32], now_sec: u64, ttl_sec: u64) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() > 4096 {
-            guard.retain(|_, seen_at| now_sec.saturating_sub(*seen_at) <= ttl_sec);
-        } else {
-            // Opportunistic prune on collision check expiry
-            if let Some(&seen_at) = guard.get(&token) {
-                if now_sec.saturating_sub(seen_at) <= ttl_sec {
-                    return false;
-                }
+        let need_prune = guard.entries.len() > REPLAY_PRUNE_THRESHOLD
+            || now_sec.saturating_sub(guard.last_prune_sec) > REPLAY_PRUNE_INTERVAL_SEC;
+        if need_prune {
+            guard
+                .entries
+                .retain(|_, seen_at| now_sec.saturating_sub(*seen_at) <= ttl_sec);
+            guard.last_prune_sec = now_sec;
+        }
+        if let Some(&seen_at) = guard.entries.get(&token) {
+            if now_sec.saturating_sub(seen_at) <= ttl_sec {
+                return false;
             }
         }
-        if guard.contains_key(&token) {
-            return false;
-        }
-        guard.insert(token, now_sec);
+        guard.entries.insert(token, now_sec);
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).entries.len()
     }
 }

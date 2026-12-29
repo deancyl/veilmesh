@@ -13,14 +13,16 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroize;
 
 use crate::auth::{
-    build_auth_session_id, derive_session_keys, now_unix_sec, verify_auth_session_id, ReplayCache,
-    DEFAULT_TIME_WINDOW_SEC,
+    build_auth_session_id, derive_session_keys_hybrid, now_unix_sec, verify_auth_session_id,
+    ReplayCache, DEFAULT_TIME_WINDOW_SEC,
 };
 use crate::padding::{MimicProfile, PaddingScheme};
 use crate::tls_frame::{
-    build_chrome_client_hello, build_server_hello, parse_client_hello, parse_server_hello,
-    MAX_TLS_CIPHERTEXT_LEN, MAX_TLS_PLAINTEXT_LEN, TLS_CHANGE_CIPHER_SPEC_RECORD,
-    TLS_CONTENT_APPDATA, TLS_CONTENT_CCS, TLS_LEGACY_VERSION,
+    build_chrome_client_hello_with_ek, build_server_hello, extract_key_share_mlkem768,
+    generate_mlkem768_keypair, mlkem768_decaps, mlkem768_encaps, parse_client_hello,
+    parse_server_hello, GROUP_X25519_MLKEM768, MAX_TLS_CIPHERTEXT_LEN, MAX_TLS_PLAINTEXT_LEN,
+    MLKEM768_EK_LEN, TLS_CHANGE_CIPHER_SPEC_RECORD, TLS_CONTENT_APPDATA, TLS_CONTENT_CCS,
+    TLS_LEGACY_VERSION,
 };
 use crate::StealthTlsError;
 
@@ -416,20 +418,45 @@ impl StealthStream {
             now_unix_sec(),
         )?;
 
-        let hello =
-            build_chrome_client_hello(&cfg.server_name, &client_random, &session_id, &e_c_pub);
+        let (mlkem_ek, mut mlkem_dk) = generate_mlkem768_keypair();
+        let hello = build_chrome_client_hello_with_ek(
+            &cfg.server_name,
+            &client_random,
+            &session_id,
+            &e_c_pub,
+            Some(&mlkem_ek),
+        );
         tcp.write_all(&hello).await?;
         tcp.flush().await?;
 
         let rec = read_tls_record(&mut tcp).await?;
         let parsed = parse_server_hello(&rec)?;
         if parsed.session_id != session_id {
+            mlkem_dk.zeroize();
             return Err(StealthTlsError::AuthenticationFailed);
         }
 
         let e_s_pk = PublicKey::from(parsed.key_share_x25519);
         let ephem_shared = e_c_secret.diffie_hellman(&e_s_pk).to_bytes();
-        let (c2s, s2c) = derive_session_keys(&ephem_shared, &static_shared);
+        let mut pq_shared = if parsed.selected_group == GROUP_X25519_MLKEM768 {
+            let pq_ct = parsed
+                .key_share_pq_ct
+                .as_deref()
+                .ok_or(StealthTlsError::MissingKeyShare)?;
+            let ss = mlkem768_decaps(&mlkem_dk, pq_ct)?;
+            Some(ss)
+        } else {
+            None
+        };
+        mlkem_dk.zeroize();
+        let (c2s, s2c) = derive_session_keys_hybrid(
+            &ephem_shared,
+            &static_shared,
+            pq_shared.as_ref().map(|s| s.as_slice()),
+        );
+        if let Some(ref mut ss) = pq_shared {
+            ss.zeroize();
+        }
 
         let mut stream = Self::from_tcp(tcp, c2s, s2c, cfg.padding.clone());
         if mimic.enabled {
@@ -516,17 +543,35 @@ impl StealthStream {
             }
         };
 
+        let (pq_shared, pq_ct) = match extract_key_share_mlkem768(&peek).ok().flatten() {
+            Some(hybrid) if hybrid.len() == MLKEM768_EK_LEN + 32 => {
+                match mlkem768_encaps(&hybrid[..MLKEM768_EK_LEN]) {
+                    Ok((ss, ct)) => (Some(ss), Some(ct)),
+                    Err(_) => (None, None),
+                }
+            }
+            _ => (None, None),
+        };
+        let mut pq_shared = pq_shared;
+
         let e_s_secret = StaticSecret::random_from_rng(OsRng);
         let e_s_pub = PublicKey::from(&e_s_secret).to_bytes();
         let mut server_random = [0u8; 32];
         OsRng.fill_bytes(&mut server_random);
-        let sh = build_server_hello(&server_random, &session_id, &e_s_pub);
+        let sh = build_server_hello(&server_random, &session_id, &e_s_pub, pq_ct.as_deref());
         tcp.write_all(&sh).await?;
         tcp.flush().await?;
 
         let c_ephem_pk = PublicKey::from(c_ephem_pub);
         let ephem_shared = e_s_secret.diffie_hellman(&c_ephem_pk).to_bytes();
-        let (c2s, s2c) = derive_session_keys(&ephem_shared, &static_shared);
+        let (c2s, s2c) = derive_session_keys_hybrid(
+            &ephem_shared,
+            &static_shared,
+            pq_shared.as_ref().map(|s| s.as_slice()),
+        );
+        if let Some(ref mut ss) = pq_shared {
+            ss.zeroize();
+        }
 
         let mut stream = Self::from_tcp(tcp, s2c, c2s, cfg.padding.clone());
         stream.writer.emit_server_mimic_flight(&cfg.mimic).await?;

@@ -6,8 +6,10 @@ pub mod rules;
 pub mod tcp_stack;
 
 pub use dns::{
-    build_fakeip_a_response, handle_fakeip_dns_query, parse_dns_question, DnsQuestion,
-    DEFAULT_FAKEIP_DNS_TTL, DNS_CLASS_IN, DNS_HEADER_LEN, DNS_TYPE_A, DNS_TYPE_AAAA,
+    build_dns_aaaa_response, build_fakeip_a_response, handle_combined_dns_query,
+    handle_fakeip_dns_query, handle_magic_dns_query, parse_dns_question, DnsQuestion,
+    MagicDnsRegistry, DEFAULT_FAKEIP_DNS_TTL, DEFAULT_MAGIC_DNS_SUFFIX, DEFAULT_MAGIC_DNS_TTL,
+    DNS_CLASS_IN, DNS_HEADER_LEN, DNS_TYPE_A, DNS_TYPE_AAAA,
 };
 pub use fakeip::{FakeIpPool, DEFAULT_FAKEIP_CAPACITY, FAKEIP_BASE, FAKEIP_MASK};
 pub use mux::{

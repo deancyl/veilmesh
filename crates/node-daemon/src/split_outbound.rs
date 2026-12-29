@@ -2,6 +2,7 @@ use core_netstack::{FakeIpPool, RouteAction, SplitRuleSet};
 use core_stealthtls::StealthStream;
 use rendezvous_server::protocol::{
     encode_frame, ClientMessage, FrameBuffer, ServerMessage, SplitOutboundPayload,
+    MAX_SPLIT_STREAM_CHUNK_BYTES,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use thiserror::Error;
@@ -200,6 +201,173 @@ pub async fn execute_split_outbound(
     }
 }
 
+/// Full-duplex multiplexed streaming tunnel over an established `StealthTLS v2` session.
+pub struct SplitTunnelStream {
+    stream_id: u32,
+    stream: StealthStream,
+    frame_buf: FrameBuffer,
+    closed: bool,
+}
+
+impl SplitTunnelStream {
+    pub async fn open(
+        mut stream: StealthStream,
+        stream_id: u32,
+        host: &str,
+        port: u16,
+    ) -> Result<Self, SplitOutboundError> {
+        let req = ClientMessage::SplitStreamOpen {
+            stream_id,
+            host: host.to_string(),
+            port,
+        };
+        let frame = encode_frame(&req).map_err(|e| SplitOutboundError::Protocol(e.to_string()))?;
+        stream
+            .send_data(&frame)
+            .await
+            .map_err(|e| SplitOutboundError::Transport(e.to_string()))?;
+
+        let mut frame_buf = FrameBuffer::default();
+        loop {
+            let msg: ServerMessage = loop {
+                if let Some(parsed) = frame_buf
+                    .try_pop::<ServerMessage>()
+                    .map_err(SplitOutboundError::Protocol)?
+                {
+                    break parsed;
+                }
+                let chunk = stream
+                    .recv_data()
+                    .await
+                    .map_err(|e| SplitOutboundError::Transport(e.to_string()))?
+                    .ok_or(SplitOutboundError::Closed)?;
+                frame_buf.push(&chunk);
+            };
+
+            match msg {
+                ServerMessage::SplitStreamOpened { stream_id: id } if id == stream_id => {
+                    return Ok(Self {
+                        stream_id,
+                        stream,
+                        frame_buf,
+                        closed: false,
+                    });
+                }
+                ServerMessage::SplitStreamClosed {
+                    stream_id: id,
+                    reason,
+                } if id == stream_id => {
+                    return Err(SplitOutboundError::ServerError(
+                        reason.unwrap_or_else(|| "split stream closed during open".into()),
+                    ));
+                }
+                ServerMessage::SplitOutboundDisabled => {
+                    return Err(SplitOutboundError::Disabled);
+                }
+                ServerMessage::Error { message } => {
+                    return Err(SplitOutboundError::ServerError(message));
+                }
+                _ => {
+                    // Ignore unrelated frames (e.g. previous stream close notices).
+                }
+            }
+        }
+    }
+
+    pub async fn send(&mut self, data: &[u8]) -> Result<(), SplitOutboundError> {
+        if self.closed {
+            return Err(SplitOutboundError::Closed);
+        }
+        for chunk in data.chunks(MAX_SPLIT_STREAM_CHUNK_BYTES) {
+            let msg = ClientMessage::SplitStreamData {
+                stream_id: self.stream_id,
+                data_hex: hex::encode(chunk),
+            };
+            let frame =
+                encode_frame(&msg).map_err(|e| SplitOutboundError::Protocol(e.to_string()))?;
+            self.stream
+                .send_data(&frame)
+                .await
+                .map_err(|e| SplitOutboundError::Transport(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Result<Option<Vec<u8>>, SplitOutboundError> {
+        if self.closed {
+            return Ok(None);
+        }
+        loop {
+            let msg: ServerMessage = loop {
+                if let Some(parsed) = self
+                    .frame_buf
+                    .try_pop::<ServerMessage>()
+                    .map_err(SplitOutboundError::Protocol)?
+                {
+                    break parsed;
+                }
+                let Some(chunk) = self
+                    .stream
+                    .recv_data()
+                    .await
+                    .map_err(|e| SplitOutboundError::Transport(e.to_string()))?
+                else {
+                    self.closed = true;
+                    return Ok(None);
+                };
+                self.frame_buf.push(&chunk);
+            };
+
+            match msg {
+                ServerMessage::SplitStreamData {
+                    stream_id: id,
+                    data_hex,
+                } if id == self.stream_id => {
+                    let bytes = hex::decode(&data_hex)
+                        .map_err(|e| SplitOutboundError::InvalidHex(e.to_string()))?;
+                    return Ok(Some(bytes));
+                }
+                ServerMessage::SplitStreamClosed {
+                    stream_id: id,
+                    reason,
+                } if id == self.stream_id => {
+                    self.closed = true;
+                    return match reason {
+                        None => Ok(None),
+                        Some(msg) => Err(SplitOutboundError::ServerError(msg)),
+                    };
+                }
+                ServerMessage::SplitOutboundDisabled => {
+                    self.closed = true;
+                    return Err(SplitOutboundError::Disabled);
+                }
+                ServerMessage::Error { message } => {
+                    return Err(SplitOutboundError::ServerError(message));
+                }
+                _ => {
+                    // Skip frames belonging to other stream IDs.
+                }
+            }
+        }
+    }
+
+    pub async fn close(mut self) -> Result<(), SplitOutboundError> {
+        if !self.closed {
+            self.closed = true;
+            let msg = ClientMessage::SplitStreamClose {
+                stream_id: self.stream_id,
+            };
+            let frame =
+                encode_frame(&msg).map_err(|e| SplitOutboundError::Protocol(e.to_string()))?;
+            self.stream
+                .send_data(&frame)
+                .await
+                .map_err(|e| SplitOutboundError::Transport(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,5 +503,80 @@ mod tests {
         assert_eq!(result.request_id, "split-client-1");
         assert!(!result.truncated);
         assert!(String::from_utf8_lossy(&result.response_bytes).ends_with("SPLIT-PONG!"));
+    }
+
+    #[tokio::test]
+    async fn split_tunnel_stream_full_duplex_and_large_payload() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if sock.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                            let _ = sock.flush().await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let fallback_addr = spawn_echo_http_target().await;
+        let sk = StaticSecret::random_from_rng(OsRng);
+        let pk = PublicKey::from(&sk).to_bytes();
+        let short_id = *b"vmsplit2";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = listener.local_addr().unwrap();
+        let cfg = RendezvousConfig {
+            stealth: StealthServerConfig::new(sk.to_bytes(), short_id, fallback_addr),
+            allow_mesh_relay: false,
+            enable_split_outbound: true,
+        };
+        tokio::spawn(async move {
+            let _ = run_server_with_options(listener, cfg, true).await;
+        });
+
+        let cli_cfg = StealthClientConfig {
+            server_name: "www.example.com".into(),
+            server_public_key: pk,
+            short_id,
+            padding: PaddingScheme {
+                initial_packets: 0,
+                ..PaddingScheme::default()
+            },
+        };
+        let raw_stream =
+            StealthStream::connect(TcpStream::connect(srv_addr).await.unwrap(), &cli_cfg)
+                .await
+                .unwrap();
+
+        let mut tunnel = SplitTunnelStream::open(raw_stream, 42, "127.0.0.1", target_addr.port())
+            .await
+            .expect("open SplitTunnelStream should succeed");
+
+        // Multi-turn small messages.
+        for msg in [b"hello".as_slice(), b"world".as_slice()] {
+            tunnel.send(msg).await.unwrap();
+            let got = tunnel.recv().await.unwrap().expect("expected echo bytes");
+            assert_eq!(got, msg);
+        }
+
+        // Large payload (>100 KiB) auto-chunked by SplitTunnelStream::send.
+        let large: Vec<u8> = (0..(112 * 1024)).map(|i| (i % 251) as u8).collect();
+        tunnel.send(&large).await.unwrap();
+        let mut received = Vec::with_capacity(large.len());
+        while received.len() < large.len() {
+            let chunk = tunnel.recv().await.unwrap().expect("expected chunk");
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received, large);
+
+        tunnel.close().await.unwrap();
     }
 }

@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::config::ObfConfig;
-use crate::session::{peek_receiver_index as session_peek_receiver_index, FrameType, TransportSession, TRANSPORT_HEADER_LEN};
+use crate::session::{peek_receiver_index as session_peek_receiver_index, FrameType, TransportSession};
 use crate::ObfUdpError;
 
 /// Default grace period for keeping a previous session key alive after a rekey.
@@ -181,14 +181,14 @@ impl SessionTable {
         packet: &[u8],
         src_addr: SocketAddr,
     ) -> Result<DecryptedPacket, ObfUdpError> {
-        if packet.len() < TRANSPORT_HEADER_LEN {
-            return Err(ObfUdpError::MalformedPacket);
-        }
-        if packet[0..4] != self.config.h3 {
+        let hdr = self
+            .config
+            .unmask_header(packet)
+            .ok_or(ObfUdpError::MalformedPacket)?;
+        if !self.config.matches_h3(&hdr[0..4]) {
             return Err(ObfUdpError::UnexpectedHeader);
         }
-        let receiver_index =
-            u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let receiver_index = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
 
         let now = Instant::now();
         let is_expired = self
