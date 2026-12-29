@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, ValueEnum};
 use core_identity::{ExitMode, NodeId};
+use core_obfudp::UdpHopConfig;
 
 pub const DEFAULT_API_LISTEN: &str = "127.0.0.1:18920";
 pub const DEFAULT_UDP_LISTEN: &str = "0.0.0.0:0";
@@ -11,6 +12,44 @@ pub const DEFAULT_MESH_CIDR_V4: &str = "100.64.0.0/10";
 pub const DEFAULT_RENDEZVOUS_SNI: &str = "www.microsoft.com";
 pub const DEFAULT_RENDEZVOUS_SHORT_ID: &str = "766d73686f727431";
 pub const DEFAULT_REFLECTOR_PORTS: &str = "3478,3479";
+pub const DEFAULT_UDP_HOP_INTERVAL_SECS: u64 = 60;
+pub const DEFAULT_PEER_RELAY_MAX_RTT_MS: u32 = 120;
+
+/// Parse `--udp-hop-range <START-END>` and validate port bounds.
+pub fn parse_udp_hop_range(raw: &str) -> Result<(u16, u16), String> {
+    let (a, b) = raw
+        .trim()
+        .split_once('-')
+        .ok_or_else(|| format!("invalid --udp-hop-range '{raw}': expected START-END"))?;
+    let port_start: u16 = a
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid start port in --udp-hop-range '{raw}': {e}"))?;
+    let port_end: u16 = b
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid end port in --udp-hop-range '{raw}': {e}"))?;
+    let check = UdpHopConfig {
+        port_start,
+        port_end,
+        interval_secs: DEFAULT_UDP_HOP_INTERVAL_SECS,
+        grace_secs: (DEFAULT_UDP_HOP_INTERVAL_SECS / 6).min(10),
+    };
+    check.validate()?;
+    Ok((port_start, port_end))
+}
+
+/// Parse `--udp-hop-interval <SECS>` and ensure `>= 10`.
+pub fn parse_udp_hop_interval(raw: &str) -> Result<u64, String> {
+    let secs: u64 = raw
+        .trim()
+        .parse()
+        .map_err(|e| format!("invalid --udp-hop-interval '{raw}': {e}"))?;
+    if secs < 10 {
+        return Err(format!("--udp-hop-interval ({secs}) must be >= 10"));
+    }
+    Ok(secs)
+}
 
 /// Parsed `--peer <node_id_hex>@<x25519_pub_hex>@<ip:port>` specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,6 +232,41 @@ pub struct DaemonConfig {
     /// On Windows with --tun-mode auto and --exit-peer, install split default routes (0.0.0.0/1, 128.0.0.0/1).
     #[arg(long, default_value_t = false)]
     pub apply_exit_routes: bool,
+
+    /// Optional HMAC time-sliced UDP port-hopping range `<START-END>` (e.g. `45820-45920`).
+    #[arg(long, value_parser = parse_udp_hop_range)]
+    pub udp_hop_range: Option<(u16, u16)>,
+
+    /// Port-hopping epoch interval in seconds (`>= 10`, default 60).
+    #[arg(long, default_value_t = DEFAULT_UDP_HOP_INTERVAL_SECS, value_parser = parse_udp_hop_interval)]
+    pub udp_hop_interval: u64,
+
+    /// Disable dynamic domestic peer relay fallback for double hard NAT.
+    #[arg(long, default_value_t = false)]
+    pub disable_peer_relay: bool,
+
+    /// Maximum RTT EWMA (ms) allowed for promoting a healthy DomesticPeer as a dynamic relay.
+    #[arg(long, default_value_t = DEFAULT_PEER_RELAY_MAX_RTT_MS)]
+    pub peer_relay_max_rtt_ms: u32,
+}
+
+impl DaemonConfig {
+    /// Build a validated `UdpHopConfig` when `--udp-hop-range` is configured.
+    pub fn udp_hop_config(&self) -> Result<Option<UdpHopConfig>, String> {
+        let Some((port_start, port_end)) = self.udp_hop_range else {
+            return Ok(None);
+        };
+        let interval_secs = self.udp_hop_interval;
+        let grace_secs = (interval_secs / 6).min(10);
+        let cfg = UdpHopConfig {
+            port_start,
+            port_end,
+            interval_secs,
+            grace_secs,
+        };
+        cfg.validate()?;
+        Ok(Some(cfg))
+    }
 }
 
 impl Default for DaemonConfig {
@@ -221,6 +295,10 @@ impl Default for DaemonConfig {
             rendezvous_short_id: DEFAULT_RENDEZVOUS_SHORT_ID.to_string(),
             reflector_ports: DEFAULT_REFLECTOR_PORTS.to_string(),
             apply_exit_routes: false,
+            udp_hop_range: None,
+            udp_hop_interval: DEFAULT_UDP_HOP_INTERVAL_SECS,
+            disable_peer_relay: false,
+            peer_relay_max_rtt_ms: DEFAULT_PEER_RELAY_MAX_RTT_MS,
         }
     }
 }

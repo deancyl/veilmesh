@@ -1017,9 +1017,17 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
                 0x564D_0001,
                 12,
             ))),
+            pareto_engine: Arc::new(Mutex::new(core_obfudp::ParetoEvolutionEngine::new_seeded(
+                0x564D_0002,
+                12,
+            ))),
             active_genome: Arc::new(RwLock::new(core_obfudp::ObfGenome::default_baseline())),
             evolution_samples: Arc::new(Mutex::new(Vec::new())),
+            udp_hop: Arc::new(RwLock::new(None)),
             magic_dns: Arc::new(RwLock::new(core_netstack::MagicDnsRegistry::default())),
+            peer_relay_max_rtt_ms: Arc::new(std::sync::atomic::AtomicU32::new(
+                node_daemon::config::DEFAULT_PEER_RELAY_MAX_RTT_MS,
+            )),
         }
     };
 
@@ -2956,4 +2964,276 @@ async fn stage2_obfudp_v3_masked_header_evolution_magic_dns_and_remaps() {
 
     let _ = shutdown_tx.send(true);
     let _ = http_task.await;
+}
+
+#[tokio::test]
+async fn p2_status_exposes_action_tree_pareto_and_udphop() {
+    let root = RootKeyPair::generate();
+
+    // 1. Default config: udp_hop disabled, action_tree & pareto_front_size populated.
+    let cfg_off = DaemonConfig::default();
+    let state_off = DaemonState::new_with_root(&cfg_off, root.public_key());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_off = listener.local_addr().unwrap();
+    let (tx_off, rx_off) = watch::channel(false);
+    let task_off = tokio::spawn(serve_http(listener, state_off, rx_off));
+
+    let (code, _hdr, body) = http_exchange(
+        addr_off,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {addr_off}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        !st["obf_genome"]["action_tree"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "expected non-empty action_tree: {st}"
+    );
+    assert!(
+        st["obf_genome"]["pareto_front_size"].as_u64().unwrap_or(0) >= 1,
+        "expected pareto_front_size >= 1: {st}"
+    );
+    assert_eq!(st["udp_hop"]["enabled"], false);
+    assert_eq!(st["udp_hop"]["current_port"], 0);
+
+    let _ = tx_off.send(true);
+    let _ = task_off.await;
+
+    // 2. Enabled via DaemonConfig udp_hop_range & udp_hop_interval.
+    let cfg_on = DaemonConfig {
+        udp_hop_range: Some((45_820, 45_920)),
+        udp_hop_interval: 60,
+        ..DaemonConfig::default()
+    };
+    let state_on = DaemonState::new_with_root(&cfg_on, root.public_key());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_on = listener.local_addr().unwrap();
+    let (tx_on, rx_on) = watch::channel(false);
+    let task_on = tokio::spawn(serve_http(listener, state_on, rx_on));
+
+    let (code, _hdr, body) = http_exchange(
+        addr_on,
+        &format!("GET /api/status HTTP/1.1\r\nHost: {addr_on}\r\n\r\n"),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let st_on: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(st_on["udp_hop"]["enabled"], true);
+    assert_eq!(st_on["udp_hop"]["port_start"], 45_820);
+    assert_eq!(st_on["udp_hop"]["port_end"], 45_920);
+    assert_eq!(st_on["udp_hop"]["interval_secs"], 60);
+    let cur_port = st_on["udp_hop"]["current_port"].as_u64().unwrap_or(0);
+    assert!(
+        (45_820..=45_920).contains(&cur_port),
+        "current_port {cur_port} out of configured hop range"
+    );
+    let next_in = st_on["udp_hop"]["next_hop_in_secs"].as_u64().unwrap_or(0);
+    assert!((1..=60).contains(&next_in), "unexpected next_hop_in_secs {next_in}");
+
+    let _ = tx_on.send(true);
+    let _ = task_on.await;
+}
+
+#[tokio::test]
+async fn p1_5_dynamic_domestic_peer_relay_bridges_double_hard_nat() {
+    use std::sync::Arc;
+    let psk = [0xA5u8; 32];
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+    let net_id = core_identity::NetworkId(psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_r = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let key_overseas = NodeKeyPair::generate();
+    let id_a = key_a.node_id();
+    let id_r = key_r.node_id();
+    let id_b = key_b.node_id();
+    let id_overseas = key_overseas.node_id();
+
+    let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let sock_r = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let addr_a = sock_a.local_addr().unwrap();
+    let addr_r = sock_r.local_addr().unwrap();
+    let addr_b = sock_b.local_addr().unwrap();
+
+    let ip_a = Ipv4Addr::new(100, 64, 10, 1);
+    let ip_r = Ipv4Addr::new(100, 64, 10, 2);
+    let ip_b = Ipv4Addr::new(100, 64, 10, 3);
+
+    let vaddrs_a = VirtualAddrs::derive(&net_id, &id_a);
+    let vaddrs_r = VirtualAddrs::derive(&net_id, &id_r);
+    let vaddrs_b = VirtualAddrs::derive(&net_id, &id_b);
+
+    let plane_a = SharedDataPlane::new_with_config(
+        id_a,
+        net_id,
+        vaddrs_a,
+        *key_a.x25519_secret_bytes(),
+        core_identity::Ipv4Cidr::CGNAT,
+    );
+    let plane_r = SharedDataPlane::new_with_config(
+        id_r,
+        net_id,
+        vaddrs_r,
+        *key_r.x25519_secret_bytes(),
+        core_identity::Ipv4Cidr::CGNAT,
+    );
+    let plane_b = SharedDataPlane::new_with_config(
+        id_b,
+        net_id,
+        vaddrs_b,
+        *key_b.x25519_secret_bytes(),
+        core_identity::Ipv4Cidr::CGNAT,
+    );
+
+    // Only establish sessions A <-> R and R <-> B. Strictly NO direct A <-> B session or link!
+    let (sess_ar_a, sess_ar_r) = establish_v2_pair(&obf_cfg, psk, 301, 401);
+    let (sess_rb_r, sess_rb_b) = establish_v2_pair(&obf_cfg, psk, 402, 502);
+    plane_a
+        .sessions
+        .lock()
+        .await
+        .insert_session(*id_r.as_bytes(), addr_r, sess_ar_a);
+    plane_r
+        .sessions
+        .lock()
+        .await
+        .insert_session(*id_a.as_bytes(), addr_a, sess_ar_r);
+    plane_r
+        .sessions
+        .lock()
+        .await
+        .insert_session(*id_b.as_bytes(), addr_b, sess_rb_r);
+    plane_b
+        .sessions
+        .lock()
+        .await
+        .insert_session(*id_r.as_bytes(), addr_r, sess_rb_b);
+
+    // Shared IP -> NodeId map.
+    for plane in [&plane_a, &plane_r, &plane_b] {
+        let mut ip_map = plane.ip_to_node.write().await;
+        ip_map.insert(IpAddr::V4(ip_a), id_a);
+        ip_map.insert(IpAddr::V4(ip_r), id_r);
+        ip_map.insert(IpAddr::V4(ip_b), id_b);
+    }
+
+    // Configure routers: R is a normal DomesticPeer (NOT DomesticRelay),
+    // and OverseasRendezvous is present with ultra-low RTT (1ms) and MUST be excluded.
+    let setup_router = |local, peer_1, peer_2, is_hub: bool| {
+        let mut r = MeshRouter::new(local);
+        r.set_node_class(id_a, core_mesh::NodeClass::DomesticPeer);
+        r.set_node_class(id_r, core_mesh::NodeClass::DomesticPeer);
+        r.set_node_class(id_b, core_mesh::NodeClass::DomesticPeer);
+        r.set_node_class(id_overseas, core_mesh::NodeClass::OverseasRendezvous);
+        if is_hub {
+            r.record_link_received(local, peer_1, true, Some(20));
+            r.upsert_link(peer_1, local, LinkMetrics::direct(20));
+            r.record_link_received(local, peer_2, true, Some(25));
+            r.upsert_link(peer_2, local, LinkMetrics::direct(25));
+        } else {
+            // Spoke <-> R with healthy LinkStats (20ms, 0% loss).
+            r.record_link_received(local, peer_1, true, Some(20));
+            r.upsert_link(peer_1, local, LinkMetrics::direct(20));
+            // R <-> remote spoke (known topology edge, no direct spoke-spoke edge!).
+            r.upsert_bidirectional_link(peer_1, peer_2, LinkMetrics::direct(25));
+            // Fast overseas rendezvous edge MUST never be promoted or traversed.
+            r.record_link_received(local, id_overseas, true, Some(1));
+            r.upsert_link(id_overseas, local, LinkMetrics::direct(1));
+            r.upsert_bidirectional_link(id_overseas, peer_2, LinkMetrics::direct(1));
+        }
+        r
+    };
+
+    *plane_a.router.write().await = setup_router(id_a, id_r, id_b, false);
+    *plane_r.router.write().await = setup_router(id_r, id_a, id_b, true);
+    *plane_b.router.write().await = setup_router(id_b, id_r, id_a, false);
+
+    // Before promotion, A and B cannot reach each other via normal DomesticPeer R.
+    assert!(plane_a.router.read().await.next_hop_for(&id_b).is_none());
+    assert!(plane_b.router.read().await.next_hop_for(&id_a).is_none());
+
+    let (mut app_a, tun_a) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-a", ip_a, 10, "fd00::1".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-a", ip_a, 10, "fd00::1".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+    let (_app_r, tun_r) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-r", ip_r, 10, "fd00::2".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-r", ip_r, 10, "fd00::2".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-b", ip_b, 10, "fd00::3".parse().unwrap(), 64),
+        TunConfig::with_dual_stack("rt-b", ip_b, 10, "fd00::3".parse().unwrap(), 64),
+        16,
+    )
+    .unwrap();
+
+    let mut rt_a = DaemonRuntime::start(tun_a, sock_a, id_a, plane_a.clone());
+    let mut rt_r = DaemonRuntime::start(tun_r, sock_r, id_r, plane_r.clone());
+    let mut rt_b = DaemonRuntime::start(tun_b, sock_b, id_b, plane_b.clone());
+
+    // Wait for the maintenance tick to automatically promote healthy DomesticPeer R.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let a_ok = plane_a.router.read().await.active_dynamic_relays() == vec![id_r];
+            let b_ok = plane_b.router.read().await.active_dynamic_relays() == vec![id_r];
+            if a_ok && b_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("maintenance tick must promote healthy DomesticPeer R on A and B");
+
+    // Verify overseas rendezvous is strictly excluded from active dynamic relays and routes.
+    let route_ab = plane_a.router.read().await.next_hop_for(&id_b).expect("A->R->B route");
+    assert!(route_ab.via_relay);
+    assert_eq!(route_ab.path, vec![id_a, id_r, id_b]);
+    assert!(!route_ab.path.contains(&id_overseas));
+
+    // Real IPv4 A -> R -> B.
+    let pkt_ab = make_ipv4_packet(ip_a, ip_b, b"p1-5-a-to-b-via-dynamic-peer-relay");
+    app_a.write_packet(&pkt_ab).await.unwrap();
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for A->R->B packet on TUN_B")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], pkt_ab.as_slice());
+
+    // Real IPv4 B -> R -> A.
+    let pkt_ba = make_ipv4_packet(ip_b, ip_a, b"p1-5-b-to-a-via-dynamic-peer-relay");
+    app_b.write_packet(&pkt_ba).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_secs(2), app_a.read_packet(&mut rx_buf))
+        .await
+        .expect("timeout waiting for B->R->A packet on TUN_A")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], pkt_ba.as_slice());
+
+    // Verify node R relayed both packets.
+    let relayed_r = plane_r.metrics.snapshot().relayed_packets;
+    assert!(
+        relayed_r >= 2,
+        "expected node R relayed_packets >= 2, got {relayed_r}"
+    );
+    let pr_a = plane_a.peer_relay_status().await;
+    assert!(pr_a.enabled);
+    assert_eq!(pr_a.max_rtt_ms, node_daemon::config::DEFAULT_PEER_RELAY_MAX_RTT_MS);
+    assert_eq!(pr_a.active_relays, vec![id_r.to_hex()]);
+    assert!(pr_a.relayed_packets >= 1);
+
+    rt_a.shutdown().await;
+    rt_r.shutdown().await;
+    rt_b.shutdown().await;
 }

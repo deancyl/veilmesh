@@ -151,8 +151,8 @@
 | **P1-1** | **真实后量子混合握手（X25519 + ML-KEM-768）+ `h4` 无状态 Cookie**（**`StealthTLS` 真 `fips203` 混合握手与 `ObfUDP` `h4` 无状态 Cookie 已于 `v0.1.6` 落地**；`ObfUDP` 带外/分片混合 KEM 重密钥待后续） | Rosenpass、ML-KEM (FIPS 203) | `core-stealthtls`、`core-obfudp`、`core-identity` | `core-stealthtls` 10/10 + WSL2 musl 静态编译通过；`ObfUDP` KEM 重密钥待后续 |
 | **P1-2** | ~~**TLS 指纹与站点飞行包长动态校准**~~（**已于 `v0.1.6` 实测落地**）：支持从目标 `fallback_addr` 校准飞行包长分布 | Xray REALITY、uTLS / JA4S | `core-stealthtls`（`tls_frame.rs`、`stream.rs`） | 已通过 `core-stealthtls` 10/10 + WSL2 DPI 审计 14/14 |
 | **P1-3** | **全双工透明 `builtin_split` + 策略增量同步**（**全双工流式 `SplitStreamOpen/Data/Close` 已于 `v0.1.6` 落地**；`VMPOL1` 策略增量 diff + 分片重组待后续） | Xray XHTTP/XMUX、分布式状态同步 | `node-daemon`（`split_outbound.rs`、`runtime.rs`）、`rendezvous-server` | `rendezvous-server` 9/9（128 KiB 逐字节核验 + 双重 SSRF 拦截）通过；策略增量 diff 待后续 |
-| **P1-4** | **统一 `core-ffi` 与 `node-daemon` Runtime + 移动端真机闭环**：将 `rendezvous_client`（自动发现、STUN、`IP_TTL=2`、防抖选路、gossip）抽离为共享核心供 `core-ffi` 复用；去掉 iOS/Android 硬编码回退 IP，完成真机签名、50 MiB Jetsam 与 Wi-Fi↔5G 切网实测 | Iroh 切网无感迁流、架构单一真相源 | `core-ffi`、`node-daemon`、`apps/android`、`apps/ios` | iOS RSS `< 20 MiB`（实测）；Android/iOS 仅凭邀请码完成真机打洞与切网不断流 |
-| **P1-5** | **动态 Peer Relay 数据面**：允许低延迟在线节点按策略动态承担双硬 NAT 节点的加密中转（不经境外信令服） | Tailscale Peer Relays | `core-mesh`、`node-daemon`、`rendezvous-server` | 双硬随机 NAT 在存在同网在线节点时自动建链成功，RTT 显著低于境外中转 |
+| **P1-4** | **统一 `core-ffi` 自动发现 / STUN / 混淆打洞 + 移动端真机闭环**（**`core-ffi` 已于 `v0.1.7` 统一接入 `core-nat` STUN/混淆打洞 + `core-stealthtls` 零知识发现 + `ObfUDP v3` 握手，零 C ABI 破坏，11/11 单测通过**；Android/iOS 真机签名、50 MiB Jetsam 与 Wi-Fi↔5G 切网仍为 **Experimental / 待真机验证**） | Iroh 切网无感迁流、架构单一真相源 | `core-ffi`、`node-daemon`、`apps/android`、`apps/ios` | `core-ffi` 11/11 通过（`pool_budget_bytes < 20 MiB`）；Android/iOS 真机闭环待实测 |
+| **P1-5** | ~~**动态国内 Peer Relay 数据面**~~（**已于 `v0.1.7` 实测落地**）：`core-mesh` 自动按 RTT/丢包升降级健康 `DomesticPeer` 为动态中继（严格排除 `OverseasRendezvous` 与吊销节点）；`node-daemon` 新增 `--disable-peer-relay` / `--peer-relay-max-rtt-ms` 与 `GET /api/status` `peer_relay` 状态 | Tailscale Peer Relays | `core-mesh`、`node-daemon` | 已通过 `core-mesh` 7/7 + `node-daemon` 3 节点 E2E（`p1_5_dynamic_domestic_peer_relay_bridges_double_hard_nat`，`OverseasRendezvous` 严禁入选） |
 
 ---
 
@@ -160,10 +160,10 @@
 
 | 编号 | 目标能力 | 理论来源 | 涉及 Crate / 目录 | 可量化验证指标 |
 | :--- | :--- | :--- | :--- | :--- |
-| **P2-1** | **受限动作树基因引擎（Pareto 多目标在线演化）**：将 `ObfGenome` 从标量参数升级为受限安全 **Action Tree**，综合隐蔽度、RTT、丢包与封锁反馈在线演化 | Geneva (ACM CCS) | `core-obfudp`（`genome.rs`） | 在多组模拟 DPI 状态机 + 弱网场景中自动发现可穿透策略且零死循环/零越界 |
-| **P2-2** | **传输层多样性：`udphop` + 受限 pacing/FEC + 可选 XHTTP 上下行分离**：为 ObfUDP 叠加 HMAC 时间片主动端口跳跃与丢包自适应 pacing/FEC；为 StealthTLS 增加轻量 IAT 微抖动与可选上下行分离模式 | `udphop`、Hysteria2、obfs4、XHTTP / MASQUE | `core-obfudp`、`core-stealthtls`、`core-nat` | 10% 丢包弱网吞吐显著提升；单端口限速/QoS 场景下跳港无缝保活 |
-| **P2-3** | **子网 CIDR 冲突重映射 + MagicDNS + 证书 ACL**：支持 `192.168.1.0/24 -> 10.50.1.0/24` 自动重映射；内置零配置域名解析（`hostname.mesh`）；支持 Root 签发带过期时间的子 CA 与设备组级本地 ACL | EasyTier、Tailscale MagicDNS、Nebula | `core-mesh`、`core-netstack`、`core-identity` | 同名局域网冲突 0 断网；全端可用主机名互访；子密钥可独立吊销轮换无需重建根信任 |
-| **P2-4** | **消费者级极简 UX（人类视角终局）**：合并 `panel-web` 与 `client-web` 双入口心智；支持**二维码扫码 / 短邀请码 / SSO** 入网；内置大白话**实时拓扑与路径诊断页**（“直连家里 4ms，未过境外服务器”）；Windows 原生 IP Helper API 替代 `netsh` 子进程 + 一键系统服务/托盘开机自启；`nk=` 缺失改为默认强拦截 | Tailscale / NetBird / Headscale | `apps/client-web`、`apps/panel-web`、`apps/desktop-win`、`core-tun` | 非技术用户 30 秒内完成“扫码 → 入网 → 互访”；冷启动与路由切换耗时显著降低 |
+| **P2-1** | **受限动作树基因引擎（Pareto 多目标在线演化）**（**已于 `v0.1.7` 实测落地**）：`core-obfudp` 新增 `ActionNode`/`ActionTree`（限深 3 / 限节点 6 / 限放大 4）与 NSGA-II 风格 `ParetoEvolutionEngine`（隐蔽/延迟/可靠性三维支配与拥挤度选择）；`node-daemon` `GET /api/status` 透出 `obf_genome.action_tree` 与 `pareto_front_size` | Geneva (ACM CCS) | `core-obfudp`（`genome.rs`）、`node-daemon` | 已通过 `core-obfudp` 500 次变异越界测试 + 15 代模拟 DPI 收敛单测 + `node-daemon` E2E |
+| **P2-2** | **传输层多样性：`udphop` 时间片端口跳跃**（**`udphop` 调度核心与 `node-daemon` CLI/状态透出已于 `v0.1.7` 落地**；受限 pacing/FEC 与 XHTTP 上下行分离待后续）：基于 keyed-BLAKE3 `blake3::keyed_hash(psk, "veilmesh-udphop-v1" || epoch_le)` 与边界 grace 窗口；新增 `--udp-hop-range` / `--udp-hop-interval` 与 `GET /api/status` `udp_hop` 对象 | `udphop`、Hysteria2、obfs4、XHTTP / MASQUE | `core-obfudp`（`udphop.rs`）、`node-daemon` | 已通过 `core-obfudp` 确定性/跨 PSK/边界重叠单测 + `node-daemon` E2E |
+| **P2-3** | **子网 CIDR 冲突重映射 + MagicDNS + 证书 ACL**（CIDR 重映射与轻量 MagicDNS 已落地；子 CA 组级 ACL 待后续）：支持 `192.168.1.0/24 -> 10.50.1.0/24` 自动重映射；内置零配置域名解析（`hostname.mesh`）；支持 Root 签发带过期时间的子 CA 与设备组级本地 ACL | EasyTier、Tailscale MagicDNS、Nebula | `core-mesh`、`core-netstack`、`core-identity` | 同名局域网冲突 0 断网；全端可用主机名互访；子密钥可独立吊销轮换无需重建根信任 |
+| **P2-4** | **消费者级极简 UX（人类视角终局）**（**原生 Python 3.11 + PySide6 桌面客户端 `veilmesh_qt.py`（系统托盘、单实例、无黑框 `pythonw.exe`、竞争 TUN 一键切回仅组网）、零依赖 QR SVG、`VM1-...` 短邀请码与统一双 Tab 控制台均已于 `v0.1.7` 实测落地**；Windows 原生 IP Helper API 与 `nk=` 默认强拦截待后续） | Tailscale / NetBird / Headscale | `apps/client-web`、`apps/panel-web`、`apps/desktop-win`、`core-tun` | 已通过 Qt 客户端 10/10 离屏+单测 + Web 25/25 单测；30 秒扫码/短码入网闭环就绪 |
 
 ---
 

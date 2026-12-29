@@ -4,6 +4,42 @@
 
 ---
 
+## v0.1.8（2026-12-29）—— 原生 Python/Qt 桌面端、P2 动作树/udphop/扫码控制台与 P1-4/P1-5 闭环
+
+> **一句话总结**：Windows 日常使用彻底告别浏览器，迎来零黑框 **Python 3.11 + PySide6 原生桌面客户端**（带系统托盘、单实例唤醒、红色「彻底退出」强杀后台与桌面快捷方式）；同步落地 **P2-1 受限动作树 Pareto 基因引擎**、**P2-2 `udphop` 端口跳跃**、**P2-4 零依赖二维码 SVG 与 `VM1-` 短码统一 Web 控制台**、**P1-4 `core-ffi` 自动发现/打洞统一**以及 **P1-5 国内动态 Peer Relay（绝不走境外节点）**。
+
+### 一、大白话解读：这版新增了什么？背后的技术怎么做？
+
+1. **Windows 原生 Python + Qt（PySide6）桌面客户端**
+   - **白话**：以前双击图标会打开浏览器页面，日常用起来不如原生软件顺手。现在用独立的 Python 3.11 + PySide6 做了深色原生客户端，支持系统托盘后台常驻、重复双击唤醒已有窗口、右上角红色 **「彻底退出」** 一键停止/强杀后台服务；「连接与入网」可直接粘贴完整链接或 `VM1-...` 短码预览入网，遇 Clash/Mihomo/sing-box 代理 TUN 时会弹出和平共存横幅并支持一键切回仅组网。
+   - **技术细节**：新增 `apps/desktop-win/{veilmesh_qt.py, client_api.py, requirements.txt, install-shortcut.ps1, .gitignore}` 与 `tests/test_qt_client.py`；`run-gui.vbs` 保持纯 ASCII 无 BOM，优先无窗口拉起 `.venv\Scripts\pythonw.exe veilmesh_qt.py`；`DaemonManager::stop_managed_daemon(force_all=True)` 兜底回收外部启动的 `veilmesh-daemon.exe`；`连接与入网` 采用 `QScrollArea` 防止低分辨率裁剪。
+2. **P2-1：受限动作树 + Pareto 多目标基因演化引擎**
+   - **白话**：基因引擎从“调几个数字参数”升级为像 Geneva 一样的**受限动作树**（前导拟态、变长填充、微抖动、控制帧冗余、前缀拆分），并且不再只盯单一分数，而是同时权衡**隐蔽性、延迟、可靠性**三条目标，在模拟 DPI 状态机下 15 代内就能自动收敛出可穿透组合，同时硬性锁死树深度/节点数/放大倍数防死循环或发包放大。
+   - **技术细节**：`crates/core-obfudp/src/genome.rs` 新增 `ActionNode`、`ActionTree`（`MAX_TREE_DEPTH=3`、`MAX_TREE_NODES=6`、`MAX_TOTAL_AMPLIFICATION=4`）、`ParetoObjectives`、`evaluate_pareto` 与 `ParetoEvolutionEngine`（非支配前沿 + 拥挤度排序 + 精英保留）；保留原有 `ObfGenome`/`EvolutionaryEngine` 100% 向后兼容；`GET /api/status` 透出 `obf_genome.action_tree` 与 `obf_genome.pareto_front_size`。
+3. **P2-2：BLAKE3 时间片 `udphop` 端口跳跃**
+   - **白话**：针对单端口限速或特征聚簇，新增基于共享密钥的时间片端口跳跃表。双方不用额外协商就能在约定时间窗口里同步换端口，而且在切换边界留有宽限期重叠窗口，时钟差几秒或在途老包也不会丢。
+   - **技术细节**：新增 `crates/core-obfudp/src/udphop.rs`（`UdpHopConfig`、`UdpHopSchedule`），使用 `BLAKE3_keyed(psk, "veilmesh-udphop-v1" || epoch_le)` 确定性派生端口与 `valid_ports_at` 边界重叠集；`node-daemon` 新增可选 `--udp-hop-range <START-END>`、`--udp-hop-interval <SECS>`，并在 `GET /api/status` 透出 `udp_hop` 状态。
+4. **P2-4：统一 Web 控制台 + 零依赖二维码 SVG + `VM1-` 短码 + 实时路径诊断**
+   - **白话**：网页端把「客户端连接与诊断」和「管理员控制台与路由」合二为一（顶部一键切换），管理员生成邀请码时会直接画出**可扫码的二维码**和更短的 **`VM1-...` 短邀请码**（带校验防抄错），普通用户粘贴就能看到大白话路径结论（局域网直连/公网直连/中继、流量是否出境）。
+   - **技术细节**：新增纯原生零依赖 `apps/panel-web/qrcode.mjs`（ISO/IEC 18004 Byte-mode QR Version 1..20, ECC L + GF(256) Reed-Solomon + 8-mask 优选 + `VM1-<base64url>-<crc16>` 编解码）；`apps/client-web/client.mjs` 独立同步短码编解码与 `formatPathDiagnosticVerdict`；`apps/desktop-win/client_api.py` 已通过跨语言 Node.js 互操作向量校验。
+5. **P1-4：`core-ffi` 内核统一自动发现、STUN 与无特征混淆打洞**
+   - **白话**：把手机端底层引擎也接上了自动发现、STUN 探测和无特征混淆打洞，不再是一套缺少自动建链能力的精简壳子；Android/iOS 改为优先读取引擎动态分配的虚拟 IPv4/IPv6，并保持 `< 20 MiB` 内存预算与 C ABI 兼容。**注：手机真机签名、50 MiB Jetsam 实测与 Wi-Fi↔5G 切网仍待真机验证，严禁标为生产就绪。**
+   - **技术细节**：`crates/core-ffi/Cargo.toml` 引入纯 Rust `core-nat`、`core-stealthtls`、`chacha20poly1305`；`crates/core-ffi/src/lib.rs` 在单线程 Tokio 运行时内接入 `run_auto_discovery_task`（支持 `VmProtectSocketFn`、零知识 `RegisterEndpoints`/`ListNetworkPeers`、0 明文 `VMP1` 的 `encode_obf_punch_probe`/`decode_obf_punch_probe` 并自动触发 `ObfUDP v3` 握手）；`EngineStatus` 新增 `rendezvous_connected`/`discovered_peers`/`auto_punch_active`/`nat_type`。
+6. **P1-5：国内动态 Peer Relay 兜底双硬 NAT（严禁经过境外节点）**
+   - **白话**：万一两台设备都在最难打通的双硬随机对称 NAT 后面，现在会自动挑一台延迟低、丢包少的**国内普通节点**临时帮忙加密转发（对方只能看到密文，劣化自动降级）。**红线锁死：境外打洞服务器绝不参与任何国内数据中转。**
+   - **技术细节**：`crates/core-mesh/src/router.rs` 新增 `dynamic_peer_relay_enabled`（默认 `true`）、`promote_dynamic_relays(max_rtt_ms, max_loss_pct)` 与 `active_dynamic_relays`，严格过滤 `OverseasRendezvous` 与已吊销节点；`node-daemon` 新增 `--disable-peer-relay` 与 `--peer-relay-max-rtt-ms`（默认 `120`），维护周期自动升降级并在 `GET /api/status` 透出 `peer_relay`。
+
+### 二、实测验证汇总
+
+- **Rust Workspace (`cargo test --workspace`)**：**149 passed, 0 failed, 1 ignored**，0 Rust warnings（含 `core-ffi` 11/11、`core-mesh` 7/7、`core-obfudp` 24/24、`node-daemon` 39/39）。
+- **Python PySide6 原生客户端 (`QT_QPA_PLATFORM=offscreen`)**：**10/10 OK**（含跨语言 `VM1-` 短码互通、主窗口渲染与「彻底退出」按钮断言）。
+- **Web 前端 (`node --test`)**：**25/25 pass**（含 QR SVG、短码防篡改与双 Tab 诊断）。
+- **Windows 实进程探针 (`sandbox/test-windows-daemon-live.ps1`)**：**PASS=12, FAIL=0**。
+- **GitHub Actions CI**：`VeilMesh CI` **6/6 success** + 独立 `Build iOS XCFramework` Run `52441820497` **success**。
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：干净暂存仓 **`PRIVACY_HITS=0`**。
+
+---
+
 ## v0.1.7（2026-12-29）—— 局域网选路防抖滞回加固 & 清理残留 `VMP1` 日志文案
 
 > **一句话总结**：在 `v0.1.6` 三端（Windows ↔ 境外 VPS ↔ 物理 OpenWrt）9 秒实网自动打通的基础上，顺手修掉了实测抓到的 2 个体验小细节：防止局域网路径在握手还没完成时被公网/CGNAT 候选抢走，并把日志里遗留的旧字样 `VMP1` 统一改成更贴合实际的 `obf-punch`。

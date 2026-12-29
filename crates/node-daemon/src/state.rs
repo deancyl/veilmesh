@@ -189,6 +189,18 @@ pub struct ObfGenomeStatus {
     pub burst_count: u8,
     pub iat_jitter_ms: u16,
     pub junk_count: u8,
+    pub action_tree: String,
+    pub pareto_front_size: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UdpHopStatus {
+    pub enabled: bool,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub interval_secs: u64,
+    pub current_port: u16,
+    pub next_hop_in_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +208,14 @@ pub struct SubnetRemapStatus {
     pub virtual_prefix: String,
     pub target_prefix: String,
     pub via_node: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerRelayStatus {
+    pub enabled: bool,
+    pub max_rtt_ms: u32,
+    pub active_relays: Vec<String>,
+    pub relayed_packets: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -234,6 +254,8 @@ pub struct StatusResponse {
     pub policy_synced_epoch: u64,
     pub active_peer_endpoints: Vec<PeerEndpointStatus>,
     pub obf_genome: ObfGenomeStatus,
+    pub udp_hop: UdpHopStatus,
+    pub peer_relay: PeerRelayStatus,
     pub magic_dns_entries: BTreeMap<String, String>,
     pub subnet_remaps: Vec<SubnetRemapStatus>,
     pub peers: Vec<PeerStatusEntry>,
@@ -865,6 +887,27 @@ impl DaemonState {
             *node_keys.x25519_secret_bytes(),
             mesh_cidr_v4,
         );
+        plane
+            .peer_relay_max_rtt_ms
+            .store(cfg.peer_relay_max_rtt_ms, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut r) = plane.router.try_write() {
+            r.set_dynamic_peer_relay(!cfg.disable_peer_relay);
+        }
+        match cfg.udp_hop_config() {
+            Ok(Some(hop_cfg)) => {
+                let psk = *network_id.as_bytes();
+                match core_obfudp::UdpHopSchedule::new(psk, hop_cfg) {
+                    Ok(sched) => {
+                        if let Ok(mut slot) = plane.udp_hop.try_write() {
+                            *slot = Some(sched);
+                        }
+                    }
+                    Err(err) => warn!(error = %err, "Failed to initialize UdpHopSchedule"),
+                }
+            }
+            Ok(None) => {}
+            Err(err) => warn!(error = %err, "Invalid --udp-hop-range/--udp-hop-interval config"),
+        }
         let fakeip_pool = FakeIpPool::new(DEFAULT_FAKEIP_CAPACITY).expect("valid default fakeip");
         let split_rules = SplitRuleSet::new(RouteAction::Direct);
 
@@ -1071,6 +1114,13 @@ impl DaemonState {
         };
 
         let m = plane.metrics.snapshot();
+        let pr = plane.peer_relay_status().await;
+        let peer_relay = PeerRelayStatus {
+            enabled: pr.enabled,
+            max_rtt_ms: pr.max_rtt_ms,
+            active_relays: pr.active_relays,
+            relayed_packets: pr.relayed_packets,
+        };
         let sessions = plane.sessions.lock().await;
         let router = plane.router.read().await;
         let active_sessions = m.active_sessions.max(sessions.active_session_count());
@@ -1104,6 +1154,7 @@ impl DaemonState {
         active_peer_endpoints.sort_by(|a, b| a.node_id.cmp(&b.node_id));
 
         let (generation, active_genome) = plane.obf_genome_snapshot().await;
+        let (_pareto_gen, action_tree, pareto_front_size) = plane.action_tree_snapshot().await;
         let obf_genome = ObfGenomeStatus {
             generation,
             summary: active_genome.summary(),
@@ -1111,6 +1162,17 @@ impl DaemonState {
             burst_count: active_genome.burst_count,
             iat_jitter_ms: active_genome.iat_jitter_ms,
             junk_count: active_genome.junk_count,
+            action_tree,
+            pareto_front_size,
+        };
+        let hop = plane.udp_hop_status();
+        let udp_hop = UdpHopStatus {
+            enabled: hop.enabled,
+            port_start: hop.port_start,
+            port_end: hop.port_end,
+            interval_secs: hop.interval_secs,
+            current_port: hop.current_port,
+            next_hop_in_secs: hop.next_hop_in_secs,
         };
         let magic_dns_entries: BTreeMap<String, String> = plane
             .magic_dns
@@ -1239,6 +1301,8 @@ impl DaemonState {
             policy_synced_epoch,
             active_peer_endpoints,
             obf_genome,
+            udp_hop,
+            peer_relay,
             magic_dns_entries,
             subnet_remaps,
             peers,

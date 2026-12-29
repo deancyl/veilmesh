@@ -16,7 +16,7 @@ use core_nat::{
 use core_netstack::{MagicDnsRegistry, DEFAULT_MAGIC_DNS_SUFFIX};
 use core_obfudp::{
     respond_handshake, EvolutionaryEngine, FitnessSample, FrameType, InitiatorHandshake, ObfConfig,
-    ObfGenome, RelayPacket, SessionTable,
+    ObfGenome, ParetoEvolutionEngine, RelayPacket, SessionTable, UdpHopConfig, UdpHopSchedule,
 };
 use core_tun::{TunDevice, WindowsExitRouteGuard};
 use tokio::net::UdpSocket;
@@ -179,6 +179,26 @@ pub fn extract_destination_ip(packet: &[u8]) -> Option<IpAddr> {
     }
 }
 
+/// Snapshot of dynamic domestic peer relay status exposed by `GET /api/status`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerRelayStatusSnapshot {
+    pub enabled: bool,
+    pub max_rtt_ms: u32,
+    pub active_relays: Vec<String>,
+    pub relayed_packets: u64,
+}
+
+/// Snapshot of time-sliced `udphop` port-hopping state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UdpHopStatusSnapshot {
+    pub enabled: bool,
+    pub port_start: u16,
+    pub port_end: u16,
+    pub interval_secs: u64,
+    pub current_port: u16,
+    pub next_hop_in_secs: u64,
+}
+
 /// Shared live data-plane state referenced simultaneously by `DaemonState` (control plane)
 /// and `DaemonRuntime` (TUN <-> ObfUDP pump loop) so policy hot-updates take effect immediately.
 #[derive(Clone)]
@@ -205,9 +225,12 @@ pub struct SharedDataPlane {
     pub inbound_policy_tx: broadcast::Sender<(SignedPolicyDocument, String)>,
     pub local_policy_epoch: Arc<AtomicU64>,
     pub evolution_engine: Arc<Mutex<EvolutionaryEngine>>,
+    pub pareto_engine: Arc<Mutex<ParetoEvolutionEngine>>,
     pub active_genome: Arc<RwLock<ObfGenome>>,
     pub evolution_samples: Arc<Mutex<Vec<FitnessSample>>>,
+    pub udp_hop: Arc<RwLock<Option<UdpHopSchedule>>>,
     pub magic_dns: Arc<RwLock<MagicDnsRegistry>>,
+    pub peer_relay_max_rtt_ms: Arc<AtomicU32>,
 }
 
 impl SharedDataPlane {
@@ -268,9 +291,35 @@ impl SharedDataPlane {
             inbound_policy_tx,
             local_policy_epoch: Arc::new(AtomicU64::new(0)),
             evolution_engine: Arc::new(Mutex::new(EvolutionaryEngine::new_seeded(evo_seed, 12))),
+            pareto_engine: Arc::new(Mutex::new(ParetoEvolutionEngine::new_seeded(
+                evo_seed ^ 0x5041_5245_544F_5F32,
+                12,
+            ))),
             active_genome: Arc::new(RwLock::new(baseline_genome)),
             evolution_samples: Arc::new(Mutex::new(Vec::new())),
+            udp_hop: Arc::new(RwLock::new(None)),
             magic_dns: Arc::new(RwLock::new(magic_dns)),
+            peer_relay_max_rtt_ms: Arc::new(AtomicU32::new(
+                crate::config::DEFAULT_PEER_RELAY_MAX_RTT_MS,
+            )),
+        }
+    }
+
+    /// Snapshot of dynamic domestic peer relay configuration, active relays, and relayed counter.
+    pub async fn peer_relay_status(&self) -> PeerRelayStatusSnapshot {
+        let router = self.router.read().await;
+        let enabled = router.is_dynamic_peer_relay_enabled();
+        let active_relays = router
+            .active_dynamic_relays()
+            .into_iter()
+            .map(|id| id.to_hex())
+            .collect();
+        drop(router);
+        PeerRelayStatusSnapshot {
+            enabled,
+            max_rtt_ms: self.peer_relay_max_rtt_ms.load(Ordering::Relaxed),
+            active_relays,
+            relayed_packets: self.metrics.relayed_packets.load(Ordering::Relaxed),
         }
     }
 
@@ -292,6 +341,57 @@ impl SharedDataPlane {
         let gen = self.evolution_engine.lock().await.generation();
         let genome = *self.active_genome.read().await;
         (gen, genome)
+    }
+
+    /// Read the current Pareto `ActionTree` snapshot:
+    /// `(generation, best_balanced_summary, pareto_front_size)`.
+    pub async fn action_tree_snapshot(&self) -> (u32, String, usize) {
+        let engine = self.pareto_engine.lock().await;
+        let gen = engine.generation();
+        let summary = engine.best_balanced().summary();
+        let front_size = engine.pareto_front().len();
+        (gen, summary, front_size)
+    }
+
+    /// Enable, update, or disable the time-sliced `udphop` schedule derived from
+    /// the current `network_psk`.
+    pub async fn configure_udp_hop(&self, config: Option<UdpHopConfig>) -> Result<(), String> {
+        let schedule = match config {
+            Some(cfg) => {
+                let psk = *self.network_psk.read().await;
+                Some(UdpHopSchedule::new(psk, cfg)?)
+            }
+            None => None,
+        };
+        let mut slot = self.udp_hop.write().await;
+        *slot = schedule;
+        Ok(())
+    }
+
+    /// Return a synchronous snapshot of current `udphop` scheduling state.
+    pub fn udp_hop_status(&self) -> UdpHopStatusSnapshot {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let guard = match self.udp_hop.try_read() {
+            Ok(g) => g,
+            Err(_) => return UdpHopStatusSnapshot::default(),
+        };
+        match guard.as_ref() {
+            Some(sched) => {
+                let cfg = sched.config();
+                UdpHopStatusSnapshot {
+                    enabled: true,
+                    port_start: cfg.port_start,
+                    port_end: cfg.port_end,
+                    interval_secs: cfg.interval_secs,
+                    current_port: sched.active_port_at(now_secs),
+                    next_hop_in_secs: sched.seconds_until_next_hop(now_secs),
+                }
+            }
+            None => UdpHopStatusSnapshot::default(),
+        }
     }
 
     /// Build an effective `ObfConfig` by applying the active `ObfGenome` onto a clone
@@ -331,6 +431,16 @@ impl SharedDataPlane {
             engine.evolve_generation();
             (engine.generation(), engine.best_genome().clamped())
         };
+
+        {
+            let mut pareto = self.pareto_engine.lock().await;
+            let mut idx = 0usize;
+            pareto.evaluate_and_step(|_tree| {
+                let s = batch[idx % batch.len()];
+                idx += 1;
+                s
+            });
+        }
 
         {
             let mut active = self.active_genome.write().await;
@@ -511,6 +621,14 @@ async fn run_pump_loop<T: TunDevice + 'static>(
                 let now = Instant::now();
                 let mut pending = plane.pending_handshakes.lock().await;
                 pending.retain(|p| now.duration_since(p.created_at) < PENDING_HANDSHAKE_TTL);
+                drop(pending);
+
+                let max_rtt_ms = plane.peer_relay_max_rtt_ms.load(Ordering::Relaxed);
+                plane
+                    .router
+                    .write()
+                    .await
+                    .promote_dynamic_relays(max_rtt_ms, 15.0);
             }
             _ = handshake_tick.tick() => {
                 initiate_missing_peer_handshakes(local_node_id, &udp_sock, &plane).await;
@@ -857,6 +975,9 @@ async fn handle_tun_outbound(
                 return;
             }
             plane.metrics.tx_packets.fetch_add(1, Ordering::Relaxed);
+            if route.via_relay {
+                plane.metrics.relayed_packets.fetch_add(1, Ordering::Relaxed);
+            }
             let mut r = plane.router.write().await;
             r.record_link_sent(local_node_id, next_hop, !route.via_relay);
         }

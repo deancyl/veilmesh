@@ -42,6 +42,13 @@ import {
   NETWORK_ID_DOMAIN,
   POLICY_DOMAIN,
 } from "../crypto.mjs";
+import {
+  SHORT_CODE_PREFIX,
+  decodeShortInviteCode,
+  encodeShortInviteCode,
+  generateQrMatrix,
+  renderQrSvg,
+} from "../qrcode.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PANEL_ROOT = path.resolve(__dirname, "..");
@@ -686,4 +693,82 @@ test("static panel assets exist and expose expected API hooks and UI controls", 
     assert.ok(app.includes(checkName), `Missing OpenWrt doctor check: ${checkName}`);
   }
   assert.ok(!app.includes("localStorage"), "Root keys and panel state must not touch localStorage");
+  assert.ok(html.includes('id="tabBtnClient"'));
+  assert.ok(html.includes('id="tabBtnAdmin"'));
+  assert.ok(html.includes('id="clientWorkspace"'));
+  assert.ok(html.includes('id="adminWorkspace"'));
+  assert.ok(html.includes('id="inviteQrBox"'));
+  assert.ok(html.includes('id="txtInviteShortCode"'));
+  assert.ok(html.includes('id="btnCopyShortCode"'));
+  assert.ok(html.includes('id="clientPathVerdict"'));
+  assert.ok(html.includes('id="clientDiagPills"'));
+  assert.ok(app.includes("./qrcode.mjs"));
+  assert.ok(app.includes("/api/client/join"));
+  assert.ok(app.includes("/api/client/exit"));
+});
+
+test("QR matrix generates valid finder patterns, timing patterns, and SVG for ~550-char join URI", () => {
+  const uri = `veilmesh://join?net=${NET_ID}&rk=${"ab".repeat(32)}&rdv=rdv.example.com%3A8443&sid=0102030405060708&exp=1893456000&name=%E6%88%91%E5%AE%B6%E5%86%85%E7%BD%91&spk=${"42".repeat(32)}&sni=www.microsoft.com&nk=${"99".repeat(32)}&sig=${"cc".repeat(64)}`;
+  assert.ok(uri.length >= 500, `Expected ~500+ char URI, got ${uri.length}`);
+
+  const { size, version, eccLevel, modules } = generateQrMatrix(uri);
+  assert.equal(eccLevel, "L");
+  assert.ok(version >= 1 && version <= 20);
+  assert.equal(size, 17 + 4 * version);
+  assert.equal(modules.length, size);
+  assert.equal(modules[0].length, size);
+
+  const checkFinder = (r0, c0) => {
+    for (let dr = 0; dr < 7; dr += 1) {
+      for (let dc = 0; dc < 7; dc += 1) {
+        const expected =
+          dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4);
+        assert.equal(modules[r0 + dr][c0 + dc], expected, `Finder mismatch at (${r0 + dr},${c0 + dc})`);
+      }
+    }
+  };
+  checkFinder(0, 0);
+  checkFinder(0, size - 7);
+  checkFinder(size - 7, 0);
+
+  // Dark module at (4*v + 9, 8)
+  assert.equal(modules[4 * version + 9][8], true);
+
+  const svg = renderQrSvg(uri, {
+    quietZone: 4,
+    moduleSize: 3,
+    darkColor: "#111827",
+    lightColor: "#ffffff",
+    title: "VeilMesh Test QR",
+  });
+  assert.ok(svg.startsWith("<svg "));
+  assert.ok(svg.endsWith("</svg>"));
+  assert.ok(svg.includes(`viewBox="0 0 ${size + 8} ${size + 8}"`));
+  assert.ok(svg.includes(`data-qr-quiet-zone="4"`));
+  assert.ok(svg.includes("<title>VeilMesh Test QR</title>"));
+  assert.ok(svg.includes('fill="#111827"'));
+  assert.ok(svg.includes("<path d=\"M"));
+});
+
+test("VM1 short invite code round-trip preserves exact veilmesh://join URI and rejects tampering", () => {
+  const uri = `veilmesh://join?net=${NET_ID}&rk=${"de".repeat(32)}&rdv=rdv.example.com%3A8443&sid=0102030405060708&exp=1893456000&name=%E5%AE%B6%E5%BA%AD%E7%BB%84%E7%BD%91&spk=${"42".repeat(32)}&sni=www.microsoft.com&nk=${"99".repeat(32)}&sig=${"aa".repeat(64)}`;
+  const shortCode = encodeShortInviteCode(uri);
+  assert.ok(shortCode.startsWith(SHORT_CODE_PREFIX));
+  assert.match(shortCode, /^VM1-[A-Za-z0-9_-]+-[0-9a-f]{4}$/);
+  assert.equal(decodeShortInviteCode(shortCode), uri);
+
+  // Reject wrong prefix
+  assert.throws(() => decodeShortInviteCode("VM2-abc-0000"), /VM1-/);
+  // Reject bad CRC format
+  assert.throws(() => decodeShortInviteCode(`${SHORT_CODE_PREFIX}abcd-zzzz`), /校验位/);
+  // Reject tampered payload byte
+  const idx = SHORT_CODE_PREFIX.length + 5;
+  const tamperedChar = shortCode[idx] === "A" ? "B" : "A";
+  const tamperedPayload = shortCode.slice(0, idx) + tamperedChar + shortCode.slice(idx + 1);
+  assert.throws(() => decodeShortInviteCode(tamperedPayload), /校验失败|篡改/);
+  // Reject tampered CRC
+  const badCrc = shortCode.slice(0, -1) + (shortCode.endsWith("0") ? "1" : "0");
+  assert.throws(() => decodeShortInviteCode(badCrc), /校验失败|篡改/);
+  // Reject truncated
+  assert.throws(() => decodeShortInviteCode(shortCode.slice(0, 20)), /格式错误/);
 });

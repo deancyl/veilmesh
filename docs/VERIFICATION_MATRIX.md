@@ -27,21 +27,21 @@
 
 ## 2. 仅通过单元测试/回环仿真
 
-| 组件 / Crate | 验证方式 | 最近实测结果（`v0.1.6` `cargo test --workspace`） | 局限性说明 |
+| 组件 / Crate | 验证方式 | 最近实测结果（`v0.1.7` `cargo test --workspace`） | 局限性说明 |
 | :--- | :--- | :--- | :--- |
 | `core-identity` | `cargo test` | **11 passed, 0 failed** | 签名/InviteUri/Policy 逻辑验证，不含真机时钟漂移测试。 |
-| `core-mesh` (lib + `mesh_tests`) | `cargo test` | **2 + 4 = 6 passed, 0 failed** | 含 `SubnetRemapRule` 双向 CIDR 冲突重映射与内存路由单测。 |
+| `core-mesh` (lib + `mesh_tests`) | `cargo test` | **2 + 5 = 7 passed, 0 failed** | 含 `SubnetRemapRule` 双向 CIDR 冲突重映射与 P1-5 动态国内 Peer Relay 升降级/境外排除单测。 |
 | `core-nat` (lib + `nat_tests`) | `cargo test` | **2 + 10 = 12 passed, 0 failed** | 含无特征高熵打洞包（全运行期 0 明文 `VMP1`）与 `execute_birthday_paradox_punch` 多 socket 碰撞单测。 |
 | `core-netstack` | `cargo test` | **20 passed, 0 failed** | 含 `MagicDnsRegistry` (`*.vm.local` A/AAAA) 与 `handle_combined_dns_query` 优先解析单测。 |
-| `core-obfudp` | `cargo test` | **17 passed, 0 failed** | 含 ObfUDP v3 16B 包头掩码、`h1..h4` 动态范围、2048-bit 防重放、USENIX'23 低熵拟态前导、`h4` 无状态 Cookie 与 `ObfGenome` 单测（已在 WSL2 补真实 `AF_PACKET` 抓包验证）。 |
+| `core-obfudp` | `cargo test` | **24 passed, 0 failed** | 含 ObfUDP v3 16B 包头掩码、`h1..h4` 动态范围、2048-bit 防重放、USENIX'23 低熵拟态前导、`h4` 无状态 Cookie、`ObfGenome`、`ActionTree` + Pareto 多目标演化（500 次变异/交叉越界 + 15 代模拟 DPI 收敛）与 keyed-BLAKE3 `udphop` 端口跳跃单测（v0.1.6 已在 WSL2 补真实 `AF_PACKET` 抓包验证）。 |
 | `core-stealthtls` | `cargo test` | **10 passed, 0 failed** | 含真 FIPS 203 `ML-KEM-768` + X25519 混合握手、`ReplayCache` 定时清理与回落站点飞行包长校准单测（已在 WSL2 + VPS 补主动探测回落验证）。 |
 | `core-tun` | `cargo test` | **16 passed, 0 failed** | Mock/抽象 TUN 接口与 Windows 竞争代理 TUN 三态检测单测，不含长期跨设备休眠/唤醒回归。 |
-| `core-ffi` (`veilmesh_ffi`) | `cargo test` | **10 passed, 0 failed** | 已适配 ObfUDP v3 范围头与解掩码，含真实 UDP 双向数据面、`VmProtectSocketFn` 校验与零泄漏单测；不含 Android/iOS 真机链接运行。 |
-| `node-daemon` (lib + `closed_loop_e2e`) | `cargo test` | **16 + 19 = 35 passed, 0 failed** | 含 ObfUDP v3、`ObfGenome` 在线演化不掉会话、Birthday Paradox 兜底、MagicDNS/CIDR 重映射透出、全双工 `SplitTunnelStream` 与策略双模同步测试。 |
+| `core-ffi` (`veilmesh_ffi`) | `cargo test` | **11 passed, 0 failed** | 已统一 P1-4 自动发现 / STUN / `core-nat` 混淆打洞 / `ObfUDP v3` 握手（零 C ABI 破坏，`pool_budget_bytes < 20 MiB`）；不含 Android/iOS 真机链接运行。 |
+| `node-daemon` (lib + `closed_loop_e2e`) | `cargo test` | **18 + 21 = 39 passed, 0 failed** | 含 ObfUDP v3、`ObfGenome` 在线演化、`ActionTree`/Pareto 与 `udphop`、`p1_5_dynamic_domestic_peer_relay_bridges_double_hard_nat` 3 节点动态国内中继 E2E（严禁境外中转）、Birthday Paradox、MagicDNS/CIDR 重映射、全双工 `SplitTunnelStream` 与策略同步测试。 |
 | `rendezvous-server` (`e2e_rendezvous`) | `cargo test` | **9 passed, 0 failed, 1 ignored** | 含全双工流式 `SplitStreamOpen/Data/Close`（128 KiB 逐字节核验 + 双重 SSRF 拦截 + 默认禁用）、双模 `verify_policy_put` 与 bucket 隔离单测；公网高并发压测待做。 |
-| **Rust Workspace 合计** | `cargo test --workspace` | **136 passed, 0 failed, 1 ignored**（0 Rust warnings） | `v0.1.6` 终版代码全量绿灯。 |
-| `apps/panel-web` | `node --test` | **12 passed, 0 failed** | 单元与加解密一致性测试，不含真浏览器长期 E2E 交互回归。 |
-| `apps/client-web` | `node --test` | **9 passed, 0 failed** | 单元与客户端逻辑测试，不含真浏览器长期 E2E 交互回归。 |
+| **Rust Workspace 合计** | `cargo test --workspace` | **149 passed, 0 failed, 1 ignored**（0 Rust warnings） | `v0.1.7` 终版代码全量绿灯。 |
+| `apps/panel-web` + `apps/client-web` | `node --test` | **25 passed, 0 failed** | 含零依赖 QR SVG、可逆 `VM1-...` 短邀请码、统一双 Tab 控制台与大白话路径诊断测试，不含真浏览器长期 E2E 交互回归。 |
+| `apps/desktop-win` (原生 PySide6 Qt 客户端) | `unittest` (`QT_QPA_PLATFORM=offscreen`) + `run-gui.vbs` 校验 | **10 passed, 0 failed** (`EXIT_CODE=0`) | 原生 Python 3.11 + PySide6 客户端（`veilmesh_qt.py`，系统托盘、单实例、无黑框 `pythonw.exe`、`VM1-` 短码跨语言互通、竞争 TUN 一键切回仅组网）；`run-gui.vbs` 纯 ASCII 无 BOM（`1285B`），桌面快捷方式有效。 |
 | `scripts/privacy-scan.ps1` | PowerShell 正则扫描 | **Git 跟踪文件 0 泄漏** | 本地唯一命中为 `.gitignore` 忽略的 `config/keys/` 本地私钥文件；CI 干净 checkout 为 `PRIVACY_HITS=0`。 |
 
 ---

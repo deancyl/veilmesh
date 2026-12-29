@@ -120,8 +120,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         logMemoryStats(handle)
 
         let status = readStatusJson(handle)
-        let ipv4 = (status?["virtual_ipv4"] as? String) ?? "100.64.0.2"
-        let ipv6 = (status?["virtual_ipv6"] as? String) ?? "fd00::2"
+        let ipv4 = (status?["virtual_ipv4"] as? String)?.nilIfBlank ?? "100.64.0.2"
+        let ipv6 = (status?["virtual_ipv6"] as? String)?.nilIfBlank ?? "fd00::2"
 
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         let v4 = NEIPv4Settings(addresses: [ipv4], subnetMasks: ["255.192.0.0"])

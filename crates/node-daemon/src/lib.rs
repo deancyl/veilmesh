@@ -8,9 +8,10 @@ pub mod state;
 
 pub use api::serve_http;
 pub use config::{
-    parse_so_mark, CliExitMode, CliTunMode, DaemonConfig, StaticPeerSpec, DEFAULT_API_LISTEN,
-    DEFAULT_MESH_CIDR_V4, DEFAULT_REFLECTOR_PORTS, DEFAULT_RENDEZVOUS_SHORT_ID,
-    DEFAULT_RENDEZVOUS_SNI, DEFAULT_SO_MARK,
+    parse_so_mark, parse_udp_hop_interval, parse_udp_hop_range, CliExitMode, CliTunMode,
+    DaemonConfig, StaticPeerSpec, DEFAULT_API_LISTEN, DEFAULT_MESH_CIDR_V4,
+    DEFAULT_REFLECTOR_PORTS, DEFAULT_RENDEZVOUS_SHORT_ID, DEFAULT_RENDEZVOUS_SNI, DEFAULT_SO_MARK,
+    DEFAULT_UDP_HOP_INTERVAL_SECS,
 };
 pub use openwrt_fw4::{
     generate_fw4_ruleset, generate_fw4_teardown, run_openwrt_doctor, DoctorCheck, DoctorStatus,
@@ -25,10 +26,10 @@ pub use rendezvous_client::{
 };
 pub use runtime::{
     extract_destination_ip, DaemonRuntime, RuntimeMetrics, RuntimeMetricsSnapshot,
-    SharedDataPlane, DEFAULT_RELAY_TTL,
+    SharedDataPlane, UdpHopStatusSnapshot, DEFAULT_RELAY_TTL,
 };
 pub use state::{
     ApplyPolicyError, ClientExitError, ClientExitResponse, ClientJoinError, ClientJoinResponse,
     DaemonState, HealthResponse, PeerEndpointStatus, PolicyApplyResponse, RendezvousBootstrapInfo,
-    RoutesResponse, StatusResponse,
+    RoutesResponse, StatusResponse, UdpHopStatus,
 };

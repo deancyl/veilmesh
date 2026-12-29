@@ -292,3 +292,87 @@ fn link_stats_reroutes_high_loss_high_rtt_direct_via_domestic_relay() {
     assert!(!recovered.via_relay);
     assert_eq!(recovered.next_hop, b);
 }
+
+#[test]
+fn dynamic_domestic_peer_relay_promotion_demotion_and_guards() {
+    let a = NodeKeyPair::generate().node_id();
+    let b = NodeKeyPair::generate().node_id();
+    let peer_r = NodeKeyPair::generate().node_id();
+    let overseas = NodeKeyPair::generate().node_id();
+
+    let mut router = MeshRouter::new(a);
+    assert!(router.is_dynamic_peer_relay_enabled());
+    router.set_node_class(b, NodeClass::DomesticPeer);
+    router.set_node_class(peer_r, NodeClass::DomesticPeer);
+    router.set_node_class(overseas, NodeClass::OverseasRendezvous);
+
+    // No direct A-B link; A <-> R <-> B via a normal DomesticPeer.
+    let mut ar_stats = LinkStats::with_params(true, 0.5, 10);
+    for _ in 0..5 {
+        ar_stats.record_sent();
+        ar_stats.record_received(Some(25));
+    }
+    router.update_link_stats(a, peer_r, ar_stats);
+    router.upsert_link(peer_r, a, LinkMetrics::direct(25));
+    router.upsert_bidirectional_link(peer_r, b, LinkMetrics::direct(30));
+
+    // Overseas rendezvous looks artificially fast (1ms, 0% loss), MUST NEVER be promoted.
+    let mut ov_stats = LinkStats::with_params(true, 0.5, 10);
+    for _ in 0..5 {
+        ov_stats.record_sent();
+        ov_stats.record_received(Some(1));
+    }
+    router.update_link_stats(a, overseas, ov_stats);
+    router.upsert_link(overseas, a, LinkMetrics::direct(1));
+    router.upsert_bidirectional_link(overseas, b, LinkMetrics::direct(1));
+
+    // Before promotion, normal DomesticPeer cannot transit.
+    assert!(router.next_hop_for(&b).is_none());
+
+    // Promote healthy DomesticPeer.
+    let active = router.promote_dynamic_relays(120, 15.0);
+    assert_eq!(active, vec![peer_r]);
+    assert_eq!(router.active_dynamic_relays(), vec![peer_r]);
+    assert!(!active.contains(&overseas));
+
+    let route = router.next_hop_for(&b).expect("route via promoted peer_r");
+    assert!(route.via_relay);
+    assert_eq!(route.next_hop, peer_r);
+    assert_eq!(route.path, vec![a, peer_r, b]);
+    assert!(!route.path.contains(&overseas));
+
+    // Disabling dynamic peer relay immediately stops transit via DomesticPeer.
+    router.set_dynamic_peer_relay(false);
+    assert!(!router.is_dynamic_peer_relay_enabled());
+    assert!(router.active_dynamic_relays().is_empty());
+    assert!(router.next_hop_for(&b).is_none());
+
+    // Re-enable and verify route returns.
+    router.set_dynamic_peer_relay(true);
+    assert_eq!(router.active_dynamic_relays(), vec![peer_r]);
+    assert!(router.next_hop_for(&b).is_some());
+
+    // Degrade peer_r with high RTT -> demoted.
+    for _ in 0..8 {
+        router.record_link_sent(a, peer_r, true);
+        router.record_link_received(a, peer_r, true, Some(250));
+    }
+    let after_rtt = router.promote_dynamic_relays(120, 15.0);
+    assert!(after_rtt.is_empty());
+    assert!(router.next_hop_for(&b).is_none());
+
+    // Recover RTT, then degrade with high packet loss -> demoted.
+    let mut lossy_stats = LinkStats::with_params(true, 1.0, 10);
+    for _ in 0..4 {
+        lossy_stats.record_sent();
+        lossy_stats.record_received(Some(20));
+    }
+    for _ in 0..6 {
+        lossy_stats.record_sent();
+        lossy_stats.record_lost();
+    }
+    router.update_link_stats(a, peer_r, lossy_stats);
+    let after_loss = router.promote_dynamic_relays(120, 15.0);
+    assert!(after_loss.is_empty());
+    assert!(router.next_hop_for(&b).is_none());
+}

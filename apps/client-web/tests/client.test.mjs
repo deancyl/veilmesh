@@ -9,10 +9,14 @@ import {
   buildClientExitPayload,
   buildExitOptions,
   createDemoClientStatus,
+  decodeShortInviteCode,
+  encodeShortInviteCode,
   formatBytes,
   formatInvitePreview,
+  formatPathDiagnosticVerdict,
   mapPathTierLabel,
   normalizeClientStatus,
+  resolveJoinInput,
   validateJoinUri,
 } from "../client.mjs";
 
@@ -314,4 +318,67 @@ test("static client-web assets expose required UI sections and API hooks", () =>
   assert.ok(js.includes("/api/health"));
   assert.ok(js.includes("/api/status"));
   assert.ok(!js.includes("localStorage"));
+  assert.ok(html.includes('id="pathVerdictBox"'));
+  assert.ok(html.includes('id="diagPillsRow"'));
+  assert.ok(html.includes("VM1-"));
+  assert.ok(js.includes("resolveJoinInput"));
+  assert.ok(js.includes("formatPathDiagnosticVerdict"));
+});
+
+test("VM1 short invite code round-trip, tamper rejection, and resolveJoinInput", () => {
+  const uri = `veilmesh://join?net=${VALID_NET}&rk=${VALID_RK}&rdv=rdv.example.com%3A8443&sid=${VALID_SID}&exp=1893456000&name=%E5%AE%B6%E5%BA%AD%E7%BB%84%E7%BD%91&sig=${VALID_SIG}`;
+  const shortCode = encodeShortInviteCode(uri);
+  assert.ok(shortCode.startsWith("VM1-"));
+  assert.equal(decodeShortInviteCode(shortCode), uri);
+
+  const fromShort = resolveJoinInput(shortCode);
+  assert.equal(fromShort.fromShortCode, true);
+  assert.equal(fromShort.uri, uri);
+  assert.equal(fromShort.network_name, "家庭组网");
+
+  const fromUri = resolveJoinInput(uri);
+  assert.equal(fromUri.fromShortCode, false);
+  assert.equal(fromUri.uri, uri);
+
+  const tampered = shortCode.slice(0, -1) + (shortCode.endsWith("0") ? "1" : "0");
+  assert.throws(() => decodeShortInviteCode(tampered), /校验失败|篡改/);
+});
+
+test("formatPathDiagnosticVerdict handles LAN, public, no peer, and optional obf_genome/udp_hop fields", () => {
+  const lan = formatPathDiagnosticVerdict({
+    rtt_ms: 4,
+    relay_hops: 0,
+    active_peer_endpoints: [{ path_tier: "LanPhysical", rtt_ms: 4 }],
+    peers: [{ node_id: "aa".repeat(32), online: true, rtt_ms: 4, relay_hops: 0 }],
+    obf_mode: "v3-xor",
+    pq_kem: "ML-KEM-768",
+    obf_genome: { generation: 5, action_tree: ["pad", "split"] },
+    udp_hop: { enabled: true, current_port: 49210, interval_sec: 15 },
+  });
+  assert.equal(lan.verdictVariant, "ok");
+  assert.ok(lan.verdict.includes("局域网直连"));
+  assert.ok(lan.verdict.includes("4ms"));
+  assert.ok(lan.verdict.includes("流量不出境"));
+  const genomePill = lan.pills.find((p) => p.id === "obf_genome");
+  assert.ok(genomePill.label.includes("Gen 5"));
+  assert.ok(genomePill.label.includes("ActionTree"));
+  const hopPill = lan.pills.find((p) => p.id === "udp_hop");
+  assert.ok(hopPill.label.includes("已开启"));
+  assert.ok(hopPill.label.includes("49210"));
+
+  const pub = formatPathDiagnosticVerdict({
+    rtt_ms: 28,
+    relay_hops: 0,
+    active_peer_endpoints: [{ path_tier: "DirectPublicIpv4", rtt_ms: 28 }],
+    peers: [{ node_id: "bb".repeat(32), online: true, rtt_ms: 28, relay_hops: 0 }],
+  });
+  assert.equal(pub.verdictVariant, "ok");
+  assert.ok(pub.verdict.includes("公网直连"));
+  assert.ok(pub.verdict.includes("28ms"));
+  assert.ok(pub.pills.find((p) => p.id === "obf_genome").label.includes("待探测"));
+  assert.ok(pub.pills.find((p) => p.id === "udp_hop").label.includes("未开启"));
+
+  const empty = formatPathDiagnosticVerdict({ peers: [] });
+  assert.equal(empty.verdictVariant, "neutral");
+  assert.ok(empty.verdict.includes("尚未发现对端"));
 });

@@ -4,9 +4,14 @@ pub mod handshake;
 pub mod replay;
 pub mod session;
 pub mod table;
+pub mod udphop;
 
 pub use config::{ObfConfig, PreambleMode};
-pub use genome::{score_fitness, EvolutionaryEngine, FitnessSample, ObfGenome};
+pub use genome::{
+    evaluate_pareto, score_fitness, ActionNode, ActionTree, EvolutionaryEngine, FitnessSample,
+    ObfGenome, ParetoEvolutionEngine, ParetoObjectives, MAX_TOTAL_AMPLIFICATION, MAX_TREE_DEPTH,
+    MAX_TREE_NODES,
+};
 pub use handshake::{respond_handshake, CookieGenerator, InitiatorHandshake};
 pub use replay::ReplayWindow;
 pub use session::{
@@ -14,6 +19,7 @@ pub use session::{
     TRANSPORT_HEADER_LEN,
 };
 pub use table::{DecryptedPacket, SessionEntry, SessionTable, DEFAULT_REKEY_GRACE_WINDOW};
+pub use udphop::{UdpHopConfig, UdpHopSchedule};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ObfUdpError {

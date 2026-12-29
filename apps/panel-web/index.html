@@ -28,6 +28,121 @@
 
     <div id="statusBanner" class="notice-banner" hidden></div>
 
+    <!-- Top-level Workspace Tab Switcher -->
+    <nav class="workspace-tabs" role="tablist" aria-label="工作区切换">
+      <button id="tabBtnClient" type="button" class="workspace-tab" role="tab" aria-selected="false" aria-controls="clientWorkspace" data-tab="client">
+        客户端连接与诊断
+      </button>
+      <button id="tabBtnAdmin" type="button" class="workspace-tab active" role="tab" aria-selected="true" aria-controls="adminWorkspace" data-tab="admin">
+        管理员控制台与路由
+      </button>
+    </nav>
+
+    <!-- Client Workspace Tab -->
+    <div id="clientWorkspace" class="client-workspace" role="tabpanel" aria-labelledby="tabBtnClient" hidden>
+      <div id="clientCompetingTunBanner" class="notice-banner warn" role="alert" hidden></div>
+
+      <section class="card">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">实时拓扑与大白话路径诊断</h2>
+            <p class="card-desc">实时展示当前连接路径、传输掩码、抗量子密钥协商、基因引擎与端口跳跃状态（兼容旧版 Daemon 可选字段）</p>
+          </div>
+          <div class="row-inline">
+            <span id="clientLinkBadge" class="badge badge-neutral">待探测</span>
+            <button id="btnClientRefresh" type="button" class="btn btn-sm">刷新诊断</button>
+          </div>
+        </div>
+
+        <div id="clientPathVerdict" class="verdict-box neutral" role="status">正在探测连接路径…</div>
+        <div id="clientDiagPills" class="pills-row" aria-label="传输与加密诊断"></div>
+
+        <div class="client-metrics-grid">
+          <div class="stat-card">
+            <div class="stat-label">当前连接通道</div>
+            <div id="clientValPathTier" class="stat-value">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">当前上网模式</div>
+            <div id="clientValEgressMode" class="stat-value">仅设备互通</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">代理共存状态</div>
+            <div id="clientValCoexistence" class="stat-value">无冲突 · 可自由切换</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">虚拟内网 IPv4 / IPv6</div>
+            <div id="clientValIps" class="stat-value mono">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">虚拟网卡（TUN）状态</div>
+            <div id="clientValTun" class="stat-value">—</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">实时延迟 / 流量</div>
+            <div id="clientValTraffic" class="stat-value mono">—</div>
+          </div>
+        </div>
+      </section>
+
+      <div class="client-two-col">
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">一键入网（支持链接或短邀请码）</h2>
+              <p class="card-desc">粘贴 <span class="mono">veilmesh://join?...</span> 完整链接或 <span class="mono">VM1-...</span> 短邀请码，预览确认后提交入网</p>
+            </div>
+            <span id="clientJoinStatusBadge" class="badge badge-neutral">未入网</span>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="clientJoinInput">入网邀请链接或 VM1-... 短码</label>
+            <textarea id="clientJoinInput" placeholder="粘贴 veilmesh://join?net=... 或 VM1-... 短邀请码"></textarea>
+          </div>
+
+          <div id="clientInvitePreviewCard" class="preview-card" hidden></div>
+
+          <div class="row-inline">
+            <button id="btnClientJoinSubmit" type="button" class="btn btn-primary">确认并加入网络</button>
+            <button id="btnClientJoinClear" type="button" class="btn">清空</button>
+          </div>
+
+          <div id="clientJoinFeedback" class="notice-banner" hidden></div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">出口节点切换与代理共存</h2>
+              <p class="card-desc">「仅组网」与 Clash / Mihomo / sing-box 和平共存；切换「家里路由器出口」时会自动检测其他代理 TUN 路由冲突</p>
+            </div>
+            <span id="clientExitCurrentBadge" class="badge badge-info">仅设备互通</span>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="clientExitSelect">选择上网出口</label>
+            <select id="clientExitSelect"></select>
+          </div>
+
+          <label class="switch-row" for="clientApplySystemRoutes">
+            <div>
+              <div class="radio-title">同时接管本机系统路由</div>
+              <div class="radio-sub">全流量走指定出口；恢复直连或退出客户端会自动还原网络</div>
+            </div>
+            <input id="clientApplySystemRoutes" type="checkbox" />
+          </label>
+
+          <div class="row-inline">
+            <button id="btnClientApplyExit" type="button" class="btn btn-primary">应用出口设置</button>
+            <span id="clientExitHint" class="field-help"></span>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Admin Workspace Tab -->
+    <div id="adminWorkspace" role="tabpanel" aria-labelledby="tabBtnAdmin">
+
     <!-- 3-Step Quick Setup Wizard -->
     <details id="quickWizard" class="wizard-card" open>
       <summary class="wizard-summary">
@@ -349,13 +464,28 @@
 
         <div class="row-inline">
           <button id="btnGenerateInvite" type="button" class="btn btn-primary">生成邀请链接（自动含真零知识 nk）</button>
-          <button id="btnCopyInvite" type="button" class="btn">复制邀请码</button>
+          <button id="btnCopyShortCode" type="button" class="btn">复制短码 (VM1-)</button>
+          <button id="btnCopyInvite" type="button" class="btn">复制完整链接</button>
           <button id="btnVerifyInvite" type="button" class="btn">解析验证</button>
         </div>
 
-        <div class="field-group">
-          <label class="field-label" for="txtInviteUri">邀请链接 URI（复制给路由器/电脑/手机，或粘贴已有链接点「解析验证」）</label>
-          <textarea id="txtInviteUri" placeholder="veilmesh://join?net=...&amp;rk=...&amp;rdv=...&amp;sid=...&amp;exp=...&amp;nk=...&amp;sig=..."></textarea>
+        <div class="invite-share-grid">
+          <div class="invite-qr-pane">
+            <div id="inviteQrBox" class="invite-qr-box" aria-label="入网二维码">
+              <span class="field-help">生成邀请码后在此显示二维码</span>
+            </div>
+            <span class="field-help">手机/平板扫码即可入网，零外网依赖本机纯 SVG 生成</span>
+          </div>
+          <div class="invite-codes-pane">
+            <div class="field-group">
+              <label class="field-label" for="txtInviteShortCode">短邀请码（VM1-...，含 CRC-16 防篡改校验，适合聊天软件发送）</label>
+              <textarea id="txtInviteShortCode" readonly placeholder="生成后自动输出 VM1-... 短邀请码"></textarea>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="txtInviteUri">完整邀请链接 URI（也可直接粘贴已有链接或 VM1-... 短码点「解析验证」）</label>
+              <textarea id="txtInviteUri" placeholder="veilmesh://join?net=...&amp;rk=...&amp;rdv=...&amp;sid=...&amp;exp=...&amp;nk=...&amp;sig=..."></textarea>
+            </div>
+          </div>
         </div>
 
         <div id="inviteResultBox" class="notice-banner" hidden></div>
@@ -407,6 +537,7 @@
         <div id="logContainer" class="log-box" role="log" aria-live="polite"></div>
       </section>
     </main>
+    </div>
 
     <footer class="footer">
       <span id="footerApiInfo">本地接口：/api/health · /api/status · /api/policy · /api/routes · /api/doctor</span>

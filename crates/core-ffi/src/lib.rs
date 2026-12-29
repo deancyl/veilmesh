@@ -16,15 +16,25 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chacha20poly1305::aead::{Aead, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use core_identity::invite::{network_bucket_id, InviteUri};
 use core_identity::{
     IdentityError, NetworkId, NodeId, NodeKeyPair, RootKeyPair, SignedPolicyDocument, VirtualAddrs,
 };
 use core_mesh::{LinkMetrics, MeshRouter};
+use core_nat::{
+    classify_nat, decode_obf_punch_probe, decode_stun_message, encode_binding_request,
+    encode_obf_punch_probe, NatProbeObservations, NatType, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
+    PROBE_KIND_SYN,
+};
 use core_obfudp::{
     respond_handshake, FrameType, InitiatorHandshake, ObfConfig, SessionTable,
 };
+use core_stealthtls::{PaddingScheme, StealthClientConfig, StealthStream};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
@@ -106,6 +116,23 @@ fn socket_raw_fd(_sock: &std::net::UdpSocket) -> i32 {
     -1
 }
 
+#[cfg(unix)]
+fn tcp_raw_fd(sock: &tokio::net::TcpStream) -> i32 {
+    use std::os::unix::io::AsRawFd;
+    sock.as_raw_fd()
+}
+
+#[cfg(windows)]
+fn tcp_raw_fd(sock: &tokio::net::TcpStream) -> i32 {
+    use std::os::windows::io::AsRawSocket;
+    sock.as_raw_socket() as i32
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tcp_raw_fd(_sock: &tokio::net::TcpStream) -> i32 {
+    -1
+}
+
 fn derive_network_psk(network_id: &NetworkId) -> [u8; 32] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"veilmesh-ffi-obfudp-psk-v2");
@@ -113,10 +140,456 @@ fn derive_network_psk(network_id: &NetworkId) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
+fn derive_punch_probe_key(network_id_bytes: &[u8; 32], network_key: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veilmesh-obf-punch-v2");
+    hasher.update(network_key.unwrap_or(network_id_bytes));
+    *hasher.finalize().as_bytes()
+}
+
+fn derive_endpoint_key(network_id: &NetworkId, network_key: Option<[u8; 32]>) -> [u8; 32] {
+    if let Some(nk) = network_key {
+        return nk;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"veilmesh-ep-fallback-v1");
+    hasher.update(network_id.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+fn build_obf_punch_probe(key: &[u8; 32], kind: u8, token: &[u8; 16]) -> Vec<u8> {
+    let mut nonce = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut nonce);
+    let mut pad_byte = [0u8; 1];
+    rand::rngs::OsRng.fill_bytes(&mut pad_byte);
+    let pad_len = (pad_byte[0] as usize) % (OBF_PUNCH_MAX_PAD + 1);
+    encode_obf_punch_probe(key, kind, token, &nonce, pad_len)
+}
+
+fn format_nat_type(nat: NatType) -> String {
+    match nat {
+        NatType::Open => "Open".to_string(),
+        NatType::FullCone => "FullCone".to_string(),
+        NatType::RestrictedCone => "RestrictedCone".to_string(),
+        NatType::PortRestricted => "PortRestricted".to_string(),
+        NatType::SymmetricIncremental { stride } => format!("SymmetricIncremental({stride})"),
+        NatType::SymmetricRandom => "SymmetricRandom".to_string(),
+        NatType::Unknown => "Unknown".to_string(),
+    }
+}
+
+const RDV_REG_DOMAIN: &[u8] = b"veilmesh-rdv-reg-v1";
+const RDV_MAX_ENVELOPE_BYTES: usize = 256 * 1024;
+const DISCOVERY_IO_TIMEOUT: Duration = Duration::from_secs(2);
+const DISCOVERY_REGISTRATION_TTL_SEC: u64 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EndpointPayload {
+    x25519_pub_hex: String,
+    #[serde(default)]
+    candidates: Vec<String>,
+    #[serde(default)]
+    nat_type: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RdvClientMsg {
+    RegisterEndpoints {
+        node_id: String,
+        e2ee_endpoints_blob: String,
+        ttl_sec: u64,
+        timestamp_sec: u64,
+        signature_hex: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        network_bucket: Option<String>,
+    },
+    ListNetworkPeers {
+        network_bucket: String,
+    },
+}
+
+#[derive(Debug, Deserialize)]
+struct RdvPeerEntry {
+    node_id: String,
+    e2ee_endpoints_blob: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RdvServerMsg {
+    Ack,
+    NetworkPeers { peers: Vec<RdvPeerEntry> },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Default)]
+struct RdvFrameBuffer {
+    buf: Vec<u8>,
+}
+
+impl RdvFrameBuffer {
+    fn push(&mut self, chunk: &[u8]) {
+        self.buf.extend_from_slice(chunk);
+    }
+
+    fn try_pop(&mut self) -> Result<Option<RdvServerMsg>, ()> {
+        if self.buf.len() < 4 {
+            return Ok(None);
+        }
+        let len = u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize;
+        if len > RDV_MAX_ENVELOPE_BYTES {
+            self.buf.clear();
+            return Err(());
+        }
+        if self.buf.len() < 4 + len {
+            return Ok(None);
+        }
+        let msg = serde_json::from_slice(&self.buf[4..4 + len]).map_err(|_| ())?;
+        self.buf.drain(..4 + len);
+        Ok(Some(msg))
+    }
+}
+
+fn encode_rdv_frame(msg: &RdvClientMsg) -> Result<Vec<u8>, ()> {
+    let body = serde_json::to_vec(msg).map_err(|_| ())?;
+    let mut out = Vec::with_capacity(4 + body.len());
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+fn encrypt_endpoint_blob(key: &[u8; 32], payload: &EndpointPayload) -> Result<String, ()> {
+    let pt = serde_json::to_vec(payload).map_err(|_| ())?;
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let mut nonce_bytes = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let ct = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), pt.as_slice())
+        .map_err(|_| ())?;
+    let mut out = Vec::with_capacity(12 + ct.len());
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ct);
+    Ok(hex::encode(out))
+}
+
+fn decrypt_endpoint_blob(key: &[u8; 32], blob_hex: &str) -> Result<EndpointPayload, ()> {
+    let raw = hex::decode(blob_hex.trim()).map_err(|_| ())?;
+    if raw.len() < 12 + 16 {
+        return Err(());
+    }
+    let (nonce_bytes, ct) = raw.split_at(12);
+    let cipher = ChaCha20Poly1305::new(key.into());
+    let pt = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ct)
+        .map_err(|_| ())?;
+    serde_json::from_slice(&pt).map_err(|_| ())
+}
+
+fn registration_digest_with_bucket(
+    node_id: &NodeId,
+    timestamp_sec: u64,
+    e2ee_endpoints_blob: &str,
+    network_bucket: &str,
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(RDV_REG_DOMAIN);
+    hasher.update(node_id.as_bytes());
+    hasher.update(&timestamp_sec.to_be_bytes());
+    hasher.update(e2ee_endpoints_blob.as_bytes());
+    hasher.update(network_bucket.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveryConfig {
+    rendezvous_addr: Option<String>,
+    network_id: NetworkId,
+    network_key: Option<[u8; 32]>,
+    server_pubkey: Option<[u8; 32]>,
+    short_id: Option<[u8; 8]>,
+    sni: Option<String>,
+    stun_server: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveryState {
+    rendezvous_connected: bool,
+    discovered_peers: usize,
+    auto_punch_active: bool,
+    nat_type: String,
+}
+
+impl Default for DiscoveryState {
+    fn default() -> Self {
+        Self {
+            rendezvous_connected: false,
+            discovered_peers: 0,
+            auto_punch_active: false,
+            nat_type: "Unknown".to_string(),
+        }
+    }
+}
+
+async fn probe_stun_nat(
+    stun_addr: &str,
+    protect_cb: Option<ProtectCallback>,
+) -> (NatType, Option<SocketAddr>) {
+    let Ok(target_addr) = tokio::net::lookup_host(stun_addr)
+        .await
+        .ok()
+        .and_then(|mut it| it.next())
+        .ok_or(())
+    else {
+        return (NatType::Unknown, None);
+    };
+
+    let bind_addr = if target_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(std_sock) = std::net::UdpSocket::bind(bind_addr) else {
+        return (NatType::Unknown, None);
+    };
+    if std_sock.set_nonblocking(true).is_err() {
+        return (NatType::Unknown, None);
+    }
+    if let Some(protect) = protect_cb {
+        let fd = socket_raw_fd(&std_sock);
+        let rc = unsafe { (protect.func)(fd, protect.user_data as *mut c_void) };
+        if rc != VM_OK {
+            return (NatType::Unknown, None);
+        }
+    }
+    let Ok(sock) = tokio::net::UdpSocket::from_std(std_sock) else {
+        return (NatType::Unknown, None);
+    };
+
+    let mut tx_id = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut tx_id);
+    let req = encode_binding_request(tx_id, false, false);
+    if sock.send_to(&req, target_addr).await.is_err() {
+        return (NatType::Unknown, None);
+    }
+
+    let mut buf = [0u8; 512];
+    let recv = tokio::time::timeout(DISCOVERY_IO_TIMEOUT, sock.recv_from(&mut buf)).await;
+    let Ok(Ok((n, _))) = recv else {
+        return (NatType::Unknown, None);
+    };
+    let Ok(msg) = decode_stun_message(&buf[..n]) else {
+        return (NatType::Unknown, None);
+    };
+    if msg.tx_id != tx_id {
+        return (NatType::Unknown, None);
+    }
+    let Some(mapped) = msg.effective_mapped_addr() else {
+        return (NatType::Unknown, None);
+    };
+    let Ok(local_addr) = sock.local_addr() else {
+        return (NatType::Unknown, Some(mapped));
+    };
+    let obs = NatProbeObservations {
+        local_addr,
+        mapped_primary: mapped,
+        mapped_alt_port: None,
+        mapped_alt_ip: None,
+        recv_from_alt_ip_alt_port: false,
+        recv_from_same_ip_alt_port: false,
+        mapped_samples: Vec::new(),
+    };
+    (classify_nat(&obs), Some(mapped))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_auto_discovery_task(
+    cfg: DiscoveryConfig,
+    node_keys: NodeKeyPair,
+    local_udp_addr: SocketAddr,
+    protect_cb: Option<ProtectCallback>,
+    discovery_state: Arc<Mutex<DiscoveryState>>,
+    control_tx: mpsc::Sender<RuntimeControl>,
+) {
+    {
+        if let Ok(mut ds) = discovery_state.lock() {
+            ds.auto_punch_active = true;
+            ds.rendezvous_connected = false;
+        }
+    }
+
+    let mut candidates = vec![local_udp_addr.to_string()];
+    let nat_label = if let Some(ref stun_addr) = cfg.stun_server {
+        let (nat_type, mapped_opt) = probe_stun_nat(stun_addr, protect_cb).await;
+        if let Some(mapped) = mapped_opt {
+            let s = mapped.to_string();
+            if !candidates.contains(&s) {
+                candidates.push(s);
+            }
+        }
+        let label = format_nat_type(nat_type);
+        if let Ok(mut ds) = discovery_state.lock() {
+            ds.nat_type = label.clone();
+        }
+        label
+    } else {
+        "Unknown".to_string()
+    };
+
+    let (Some(rdv_addr), Some(server_pk), Some(short_id)) = (
+        cfg.rendezvous_addr.as_deref(),
+        cfg.server_pubkey,
+        cfg.short_id,
+    ) else {
+        return;
+    };
+
+    let Ok(Ok(tcp)) =
+        tokio::time::timeout(DISCOVERY_IO_TIMEOUT, tokio::net::TcpStream::connect(rdv_addr)).await
+    else {
+        return;
+    };
+    if let Some(protect) = protect_cb {
+        let fd = tcp_raw_fd(&tcp);
+        let rc = unsafe { (protect.func)(fd, protect.user_data as *mut c_void) };
+        if rc != VM_OK {
+            return;
+        }
+    }
+
+    let cli_cfg = StealthClientConfig {
+        server_name: cfg
+            .sni
+            .clone()
+            .unwrap_or_else(|| "www.cloudflare.com".to_string()),
+        server_public_key: server_pk,
+        short_id,
+        padding: PaddingScheme::default(),
+    };
+    let Ok(Ok(mut stream)) =
+        tokio::time::timeout(DISCOVERY_IO_TIMEOUT, StealthStream::connect(tcp, &cli_cfg)).await
+    else {
+        return;
+    };
+
+    let ep_key = derive_endpoint_key(&cfg.network_id, cfg.network_key);
+    let bucket_hex = hex::encode(network_bucket_id(&cfg.network_id));
+    let payload = EndpointPayload {
+        x25519_pub_hex: hex::encode(node_keys.x25519_public()),
+        candidates,
+        nat_type: nat_label,
+    };
+    let Ok(blob) = encrypt_endpoint_blob(&ep_key, &payload) else {
+        return;
+    };
+    let node_id = node_keys.node_id();
+    let ts = unix_now_sec();
+    let digest = registration_digest_with_bucket(&node_id, ts, &blob, &bucket_hex);
+    let sig_hex = hex::encode(node_keys.sign(&digest));
+
+    let reg_msg = RdvClientMsg::RegisterEndpoints {
+        node_id: node_id.to_hex(),
+        e2ee_endpoints_blob: blob,
+        ttl_sec: DISCOVERY_REGISTRATION_TTL_SEC,
+        timestamp_sec: ts,
+        signature_hex: sig_hex,
+        network_bucket: Some(bucket_hex.clone()),
+    };
+    let list_msg = RdvClientMsg::ListNetworkPeers {
+        network_bucket: bucket_hex,
+    };
+    let (Ok(reg_frame), Ok(list_frame)) = (encode_rdv_frame(&reg_msg), encode_rdv_frame(&list_msg))
+    else {
+        return;
+    };
+    if stream.send_data(&reg_frame).await.is_err() {
+        return;
+    }
+    if stream.send_data(&list_frame).await.is_err() {
+        return;
+    }
+
+    if let Ok(mut ds) = discovery_state.lock() {
+        ds.rendezvous_connected = true;
+    }
+
+    let mut frame_buf = RdvFrameBuffer::default();
+    let mut got_peers = false;
+    while !got_peers {
+        let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(DISCOVERY_IO_TIMEOUT, stream.recv_data()).await
+        else {
+            break;
+        };
+        frame_buf.push(&chunk);
+        loop {
+            match frame_buf.try_pop() {
+                Ok(Some(RdvServerMsg::Ack)) => {}
+                Ok(Some(RdvServerMsg::NetworkPeers { peers })) => {
+                    let mut count = 0usize;
+                    let self_hex = node_id.to_hex();
+                    for entry in peers {
+                        if entry.node_id == self_hex {
+                            continue;
+                        }
+                        let Ok(peer_id) = NodeId::from_hex(&entry.node_id) else {
+                            continue;
+                        };
+                        let Ok(ep) = decrypt_endpoint_blob(&ep_key, &entry.e2ee_endpoints_blob)
+                        else {
+                            continue;
+                        };
+                        let Ok(x_bytes) = hex::decode(ep.x25519_pub_hex.trim()) else {
+                            continue;
+                        };
+                        let Ok(x25519_pub) = <[u8; 32]>::try_from(x_bytes) else {
+                            continue;
+                        };
+                        let mut sent_any = false;
+                        for cand in ep.candidates {
+                            if let Ok(addr) = cand.parse::<SocketAddr>() {
+                                sent_any = true;
+                                let _ = control_tx
+                                    .send(RuntimeControl::SendObfPunch {
+                                        node_id: peer_id,
+                                        x25519_pub,
+                                        addr,
+                                    })
+                                    .await;
+                            }
+                        }
+                        if sent_any {
+                            count += 1;
+                        }
+                    }
+                    if let Ok(mut ds) = discovery_state.lock() {
+                        ds.discovered_peers = count;
+                    }
+                    got_peers = true;
+                    break;
+                }
+                Ok(Some(RdvServerMsg::Other)) => {}
+                Ok(None) => break,
+                Err(()) => {
+                    got_peers = true;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 enum RuntimeControl {
     UpdatePacketFlowCb(Option<PacketFlowCallback>),
     UpdateExitNode(Option<NodeId>),
     UpdateRevoked(BTreeSet<NodeId>),
+    UpdateJoinUri(DiscoveryConfig),
+    SendObfPunch {
+        node_id: NodeId,
+        x25519_pub: [u8; 32],
+        addr: SocketAddr,
+    },
     #[cfg_attr(not(test), allow(dead_code))]
     RegisterPeer {
         node_id: NodeId,
@@ -128,6 +601,7 @@ enum RuntimeControl {
 
 struct RuntimeStartParams {
     node_id: NodeId,
+    ed25519_secret: [u8; 32],
     x25519_secret: [u8; 32],
     psk: [u8; 32],
     listen_addr: String,
@@ -135,6 +609,9 @@ struct RuntimeStartParams {
     protect_cb: Option<ProtectCallback>,
     packet_flow_cb: Option<PacketFlowCallback>,
     exit_node: Option<NodeId>,
+    discovery_cfg: Option<DiscoveryConfig>,
+    discovery_state: Arc<Mutex<DiscoveryState>>,
+    has_active_peer: Arc<AtomicBool>,
     in_flight_outbound: Arc<AtomicUsize>,
 }
 
@@ -155,6 +632,7 @@ impl EngineRuntime {
         let (outbound_tx, mut outbound_rx) =
             mpsc::channel::<Vec<u8>>(params.pool_capacity.clamp(1, MAX_POOL_CAPACITY_SLOTS));
         let (control_tx, mut control_rx) = mpsc::channel::<RuntimeControl>(32);
+        let control_tx_worker = control_tx.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr, i32>>();
         let alive = Arc::new(AtomicBool::new(false));
         let alive_worker = Arc::clone(&alive);
@@ -219,9 +697,41 @@ impl EngineRuntime {
                         SocketAddr,
                         (NodeId, [u8; 32], InitiatorHandshake),
                     > = HashMap::new();
+                    let mut pending_punches: HashMap<[u8; 16], (NodeId, [u8; 32], SocketAddr)> =
+                        HashMap::new();
+                    let mut punch_key: [u8; 32] = params
+                        .discovery_cfg
+                        .as_ref()
+                        .map(|dc| {
+                            derive_punch_probe_key(
+                                dc.network_id.as_bytes(),
+                                dc.network_key.as_ref(),
+                            )
+                        })
+                        .unwrap_or_else(|| derive_punch_probe_key(&[0u8; 32], Some(&params.psk)));
                     let mut packet_flow_cb = params.packet_flow_cb;
                     let mut exit_node = params.exit_node;
                     let mut recv_buf = vec![0u8; POOL_SLOT_BYTES];
+                    let mut discovery_handle: Option<tokio::task::JoinHandle<()>> = None;
+
+                    if let Some(dcfg) = params.discovery_cfg.clone() {
+                        punch_key = derive_punch_probe_key(
+                            dcfg.network_id.as_bytes(),
+                            dcfg.network_key.as_ref(),
+                        );
+                        let node_keys =
+                            NodeKeyPair::from_secrets(params.ed25519_secret, params.x25519_secret);
+                        let ds = Arc::clone(&params.discovery_state);
+                        let ctrl_tx_bg = control_tx_worker.clone();
+                        discovery_handle = Some(tokio::spawn(run_auto_discovery_task(
+                            dcfg,
+                            node_keys,
+                            local_addr,
+                            params.protect_cb,
+                            ds,
+                            ctrl_tx_bg,
+                        )));
+                    }
 
                     alive_worker.store(true, Ordering::Release);
                     let _ = ready_tx.send(Ok(local_addr));
@@ -243,6 +753,43 @@ impl EngineRuntime {
                                     RuntimeControl::UpdateRevoked(revoked) => {
                                         router.set_revoked_nodes(revoked);
                                     }
+                                    RuntimeControl::UpdateJoinUri(dcfg) => {
+                                        if let Some(h) = discovery_handle.take() {
+                                            h.abort();
+                                        }
+                                        punch_key = derive_punch_probe_key(
+                                            dcfg.network_id.as_bytes(),
+                                            dcfg.network_key.as_ref(),
+                                        );
+                                        let node_keys = NodeKeyPair::from_secrets(
+                                            params.ed25519_secret,
+                                            params.x25519_secret,
+                                        );
+                                        let ds = Arc::clone(&params.discovery_state);
+                                        let ctrl_tx_bg = control_tx_worker.clone();
+                                        discovery_handle = Some(tokio::spawn(run_auto_discovery_task(
+                                            dcfg,
+                                            node_keys,
+                                            local_addr,
+                                            params.protect_cb,
+                                            ds,
+                                            ctrl_tx_bg,
+                                        )));
+                                    }
+                                    RuntimeControl::SendObfPunch {
+                                        node_id,
+                                        x25519_pub,
+                                        addr,
+                                    } => {
+                                        peer_x25519_by_node.insert(node_id, x25519_pub);
+                                        node_by_x25519.insert(x25519_pub, node_id);
+                                        let mut token = [0u8; 16];
+                                        rand::rngs::OsRng.fill_bytes(&mut token);
+                                        pending_punches.insert(token, (node_id, x25519_pub, addr));
+                                        let probe =
+                                            build_obf_punch_probe(&punch_key, PROBE_KIND_SYN, &token);
+                                        let _ = socket.send_to(&probe, addr).await;
+                                    }
                                     RuntimeControl::RegisterPeer {
                                         node_id,
                                         x25519_pub,
@@ -251,6 +798,7 @@ impl EngineRuntime {
                                     } => {
                                         peer_x25519_by_node.insert(node_id, x25519_pub);
                                         node_by_x25519.insert(x25519_pub, node_id);
+                                        params.has_active_peer.store(true, Ordering::Release);
                                         router.upsert_bidirectional_link(
                                             params.node_id,
                                             node_id,
@@ -319,6 +867,7 @@ impl EngineRuntime {
                                             src_addr,
                                             resp_sess,
                                         );
+                                        params.has_active_peer.store(true, Ordering::Release);
                                         if let Some(&peer_node) = node_by_x25519.get(&peer_x25519) {
                                             router.upsert_bidirectional_link(
                                                 params.node_id,
@@ -338,11 +887,50 @@ impl EngineRuntime {
                                                 src_addr,
                                                 init_sess,
                                             );
+                                            params.has_active_peer.store(true, Ordering::Release);
                                             router.upsert_bidirectional_link(
                                                 params.node_id,
                                                 peer_node,
                                                 LinkMetrics::direct(1),
                                             );
+                                        }
+                                    }
+                                } else if let Some((kind, token)) =
+                                    decode_obf_punch_probe(&punch_key, wire)
+                                {
+                                    if kind == PROBE_KIND_SYN {
+                                        let ack =
+                                            build_obf_punch_probe(&punch_key, PROBE_KIND_ACK, &token);
+                                        let _ = socket.send_to(&ack, src_addr).await;
+                                    } else if kind == PROBE_KIND_ACK {
+                                        if let Some((peer_node, peer_x25519, _)) =
+                                            pending_punches.remove(&token)
+                                        {
+                                            peer_x25519_by_node.insert(peer_node, peer_x25519);
+                                            node_by_x25519.insert(peer_x25519, peer_node);
+                                            params.has_active_peer.store(true, Ordering::Release);
+                                            router.upsert_bidirectional_link(
+                                                params.node_id,
+                                                peer_node,
+                                                LinkMetrics::direct(1),
+                                            );
+                                            if let Ok(mut ds) = params.discovery_state.lock() {
+                                                ds.discovered_peers = peer_x25519_by_node.len();
+                                            }
+                                            let local_idx = session_table.allocate_index();
+                                            if let Ok((init, msg1)) = InitiatorHandshake::initiate(
+                                                obf_cfg.clone(),
+                                                params.psk,
+                                                params.x25519_secret,
+                                                peer_x25519,
+                                                local_idx,
+                                            ) {
+                                                pending_handshakes.insert(
+                                                    src_addr,
+                                                    (peer_node, peer_x25519, init),
+                                                );
+                                                let _ = socket.send_to(&msg1, src_addr).await;
+                                            }
                                         }
                                     }
                                 } else {
@@ -364,6 +952,13 @@ impl EngineRuntime {
                         }
                     }
 
+                    if let Some(h) = discovery_handle.take() {
+                        h.abort();
+                    }
+                    if let Ok(mut ds) = params.discovery_state.lock() {
+                        ds.auto_punch_active = false;
+                        ds.rendezvous_connected = false;
+                    }
                     // Drain any remaining outbound counters on shutdown.
                     while outbound_rx.try_recv().is_ok() {
                         params.in_flight_outbound.fetch_sub(1, Ordering::Release);
@@ -429,6 +1024,10 @@ struct EngineConfig {
     #[serde(default)]
     listen_addr: Option<String>,
     #[serde(default)]
+    join_uri: Option<String>,
+    #[serde(default)]
+    stun_server: Option<String>,
+    #[serde(default)]
     packet_pool_capacity: Option<usize>,
 }
 
@@ -444,6 +1043,10 @@ struct EngineStatus {
     exit_node: Option<String>,
     node_name: String,
     rendezvous_addr: Option<String>,
+    rendezvous_connected: bool,
+    discovered_peers: usize,
+    auto_punch_active: bool,
+    nat_type: String,
     join_uri: Option<String>,
     tun_fd: Option<i32>,
     policy_epoch: u64,
@@ -536,11 +1139,34 @@ impl BoundedPacketPool {
 struct ParsedJoinUri {
     rendezvous_addr: Option<String>,
     network_id: Option<NetworkId>,
+    network_key: Option<[u8; 32]>,
+    server_pubkey: Option<[u8; 32]>,
+    short_id: Option<[u8; 8]>,
+    sni: Option<String>,
+    stun_server: Option<String>,
 }
 
-/// Validates and parses `veilmesh://join?<k>=<v>&...` without external URL crate bloat.
+/// Validates and parses `veilmesh://join?<k>=<v>&...` supporting both full signed
+/// `InviteUri` format (`net=`, `rk=`, `rdv=`, `sid=`, `spk=`, `sni=`, `nk=`, `sig=`)
+/// and legacy lightweight key=value format (`rendezvous=`, `network=`, `root=`, `token=`).
 fn parse_join_uri(raw: &str) -> Result<ParsedJoinUri, i32> {
     let trimmed = raw.trim();
+    if let Ok(invite) = InviteUri::from_uri(trimmed) {
+        return Ok(ParsedJoinUri {
+            rendezvous_addr: if invite.rendezvous_addr.is_empty() {
+                None
+            } else {
+                Some(invite.rendezvous_addr)
+            },
+            network_id: Some(invite.network_id),
+            network_key: invite.network_key,
+            server_pubkey: invite.server_pubkey,
+            short_id: Some(invite.short_id),
+            sni: invite.sni,
+            stun_server: None,
+        });
+    }
+
     let Some(query) = trimmed.strip_prefix("veilmesh://join?") else {
         return Err(VM_ERR_INVALID_ARG);
     };
@@ -550,6 +1176,11 @@ fn parse_join_uri(raw: &str) -> Result<ParsedJoinUri, i32> {
 
     let mut rendezvous_addr = None;
     let mut network_id = None;
+    let mut network_key = None;
+    let mut server_pubkey = None;
+    let mut short_id = None;
+    let mut sni = None;
+    let mut stun_server = None;
     let mut has_known_param = false;
 
     for pair in query.split('&') {
@@ -560,21 +1191,46 @@ fn parse_join_uri(raw: &str) -> Result<ParsedJoinUri, i32> {
             return Err(VM_ERR_INVALID_ARG);
         }
         match key {
-            "rendezvous" | "relay" | "server" => {
+            "rendezvous" | "relay" | "server" | "rdv" => {
                 rendezvous_addr = Some(value.to_string());
                 has_known_param = true;
             }
-            "network" | "network_id" => {
+            "network" | "network_id" | "net" => {
                 network_id = Some(NetworkId::from_hex(value).map_err(|_| VM_ERR_INVALID_ARG)?);
                 has_known_param = true;
             }
-            "root" => {
-                // Validate 32-byte hex root public key when present.
+            "root" | "rk" => {
                 let bytes = hex::decode(value).map_err(|_| VM_ERR_INVALID_ARG)?;
                 let root_pub: [u8; 32] = bytes.try_into().map_err(|_| VM_ERR_INVALID_ARG)?;
                 if network_id.is_none() {
                     network_id = Some(NetworkId::from_root_public_key(&root_pub));
                 }
+                has_known_param = true;
+            }
+            "nk" => {
+                let bytes = hex::decode(value).map_err(|_| VM_ERR_INVALID_ARG)?;
+                let nk: [u8; 32] = bytes.try_into().map_err(|_| VM_ERR_INVALID_ARG)?;
+                network_key = Some(nk);
+                has_known_param = true;
+            }
+            "spk" => {
+                let bytes = hex::decode(value).map_err(|_| VM_ERR_INVALID_ARG)?;
+                let spk: [u8; 32] = bytes.try_into().map_err(|_| VM_ERR_INVALID_ARG)?;
+                server_pubkey = Some(spk);
+                has_known_param = true;
+            }
+            "sid" => {
+                let bytes = hex::decode(value).map_err(|_| VM_ERR_INVALID_ARG)?;
+                let sid: [u8; 8] = bytes.try_into().map_err(|_| VM_ERR_INVALID_ARG)?;
+                short_id = Some(sid);
+                has_known_param = true;
+            }
+            "sni" => {
+                sni = Some(value.to_string());
+                has_known_param = true;
+            }
+            "stun" => {
+                stun_server = Some(value.to_string());
                 has_known_param = true;
             }
             "token" => {
@@ -591,11 +1247,21 @@ fn parse_join_uri(raw: &str) -> Result<ParsedJoinUri, i32> {
     Ok(ParsedJoinUri {
         rendezvous_addr,
         network_id,
+        network_key,
+        server_pubkey,
+        short_id,
+        sni,
+        stun_server,
     })
 }
 
 struct EngineState {
     network_id: NetworkId,
+    network_key: Option<[u8; 32]>,
+    server_pubkey: Option<[u8; 32]>,
+    short_id: Option<[u8; 8]>,
+    sni: Option<String>,
+    stun_server: Option<String>,
     node_keys: NodeKeyPair,
     virtual_addrs: VirtualAddrs,
     node_name: String,
@@ -607,6 +1273,8 @@ struct EngineState {
     protect_cb: Option<ProtectCallback>,
     packet_flow_cb: Option<PacketFlowCallback>,
     has_active_peer: bool,
+    has_active_peer_flag: Arc<AtomicBool>,
+    discovery_state: Arc<Mutex<DiscoveryState>>,
     policy_epoch: u64,
     running: bool,
     started_at_sec: Option<u64>,
@@ -617,12 +1285,39 @@ struct EngineState {
 
 impl EngineState {
     fn new(cfg: EngineConfig) -> Result<Self, i32> {
-        let network_id = match cfg.network_id_hex.as_deref() {
+        let mut network_id = match cfg.network_id_hex.as_deref() {
             Some(s) if !s.trim().is_empty() => {
                 NetworkId::from_hex(s.trim()).map_err(|_| VM_ERR_INVALID_ARG)?
             }
             _ => RootKeyPair::generate().network_id(),
         };
+        let mut network_key = None;
+        let mut server_pubkey = None;
+        let mut short_id = None;
+        let mut sni = None;
+        let mut stun_server = cfg.stun_server.filter(|s| !s.trim().is_empty());
+        let mut rendezvous_addr = cfg.rendezvous_addr.filter(|s| !s.trim().is_empty());
+        let mut join_uri = None;
+
+        if let Some(raw_uri) = cfg.join_uri.filter(|s| !s.trim().is_empty()) {
+            let trimmed = raw_uri.trim();
+            let parsed = parse_join_uri(trimmed)?;
+            if let Some(addr) = parsed.rendezvous_addr {
+                rendezvous_addr = Some(addr);
+            }
+            if let Some(net_id) = parsed.network_id {
+                network_id = net_id;
+            }
+            network_key = parsed.network_key;
+            server_pubkey = parsed.server_pubkey;
+            short_id = parsed.short_id;
+            sni = parsed.sni;
+            if parsed.stun_server.is_some() {
+                stun_server = parsed.stun_server;
+            }
+            join_uri = Some(trimmed.to_string());
+        }
+
         let node_keys = NodeKeyPair::generate();
         let virtual_addrs = VirtualAddrs::derive(&network_id, &node_keys.node_id());
         let capacity = cfg
@@ -632,7 +1327,6 @@ impl EngineState {
             .node_name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "veilmesh-client".to_string());
-        let rendezvous_addr = cfg.rendezvous_addr.filter(|s| !s.trim().is_empty());
         let listen_addr = cfg
             .listen_addr
             .filter(|s| !s.trim().is_empty())
@@ -640,23 +1334,45 @@ impl EngineState {
 
         Ok(Self {
             network_id,
+            network_key,
+            server_pubkey,
+            short_id,
+            sni,
+            stun_server,
             node_keys,
             virtual_addrs,
             node_name,
             rendezvous_addr,
             listen_addr,
-            join_uri: None,
+            join_uri,
             exit_node: None,
             tun_fd: None,
             protect_cb: None,
             packet_flow_cb: None,
             has_active_peer: false,
+            has_active_peer_flag: Arc::new(AtomicBool::new(false)),
+            discovery_state: Arc::new(Mutex::new(DiscoveryState::default())),
             policy_epoch: 0,
             running: false,
             started_at_sec: None,
             runtime: None,
             in_flight_outbound: Arc::new(AtomicUsize::new(0)),
             packet_pool: BoundedPacketPool::new(capacity),
+        })
+    }
+
+    fn build_discovery_config(&self) -> Option<DiscoveryConfig> {
+        if self.join_uri.is_none() {
+            return None;
+        }
+        Some(DiscoveryConfig {
+            rendezvous_addr: self.rendezvous_addr.clone(),
+            network_id: self.network_id,
+            network_key: self.network_key,
+            server_pubkey: self.server_pubkey,
+            short_id: self.short_id,
+            sni: self.sni.clone(),
+            stun_server: self.stun_server.clone(),
         })
     }
 
@@ -672,6 +1388,11 @@ impl EngineState {
         let stats = self.memory_stats();
         let runtime_active = self.runtime.as_ref().is_some_and(EngineRuntime::is_alive);
         let udp_listen_addr = self.runtime.as_ref().map(|rt| rt.listen_addr.to_string());
+        let ds = self
+            .discovery_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         EngineStatus {
             state: if self.running { "running" } else { "stopped" },
             runtime_active,
@@ -683,6 +1404,10 @@ impl EngineState {
             exit_node: self.exit_node.map(|id| id.to_hex()),
             node_name: self.node_name.clone(),
             rendezvous_addr: self.rendezvous_addr.clone(),
+            rendezvous_connected: ds.rendezvous_connected,
+            discovered_peers: ds.discovered_peers,
+            auto_punch_active: ds.auto_punch_active,
+            nat_type: ds.nat_type,
             join_uri: self.join_uri.clone(),
             tun_fd: self.tun_fd,
             policy_epoch: self.policy_epoch,
@@ -820,6 +1545,7 @@ pub unsafe extern "C" fn vm_engine_start(engine: *mut VmEngine) -> i32 {
             }
             RuntimeStartParams {
                 node_id: state.node_keys.node_id(),
+                ed25519_secret: *state.node_keys.ed25519_secret_bytes(),
                 x25519_secret: *state.node_keys.x25519_secret_bytes(),
                 psk: derive_network_psk(&state.network_id),
                 listen_addr: state.listen_addr.clone(),
@@ -827,6 +1553,9 @@ pub unsafe extern "C" fn vm_engine_start(engine: *mut VmEngine) -> i32 {
                 protect_cb: state.protect_cb,
                 packet_flow_cb: state.packet_flow_cb,
                 exit_node: state.exit_node,
+                discovery_cfg: state.build_discovery_config(),
+                discovery_state: Arc::clone(&state.discovery_state),
+                has_active_peer: Arc::clone(&state.has_active_peer_flag),
                 in_flight_outbound: Arc::clone(&state.in_flight_outbound),
             }
         };
@@ -881,6 +1610,11 @@ pub unsafe extern "C" fn vm_engine_stop(engine: *mut VmEngine) -> i32 {
             }
             state.running = false;
             state.has_active_peer = false;
+            state.has_active_peer_flag.store(false, Ordering::Release);
+            if let Ok(mut ds) = state.discovery_state.lock() {
+                ds.auto_punch_active = false;
+                ds.rendezvous_connected = false;
+            }
             state.started_at_sec = None;
             state.packet_pool.release_all();
             state.runtime.take()
@@ -1021,7 +1755,9 @@ pub unsafe extern "C" fn vm_engine_push_inbound_packet(
             let Some(state) = map.get_mut(&key) else {
                 return VM_ERR_INVALID_HANDLE;
             };
-            if state.running && state.has_active_peer {
+            if state.running
+                && (state.has_active_peer || state.has_active_peer_flag.load(Ordering::Acquire))
+            {
                 if let Some(ref rt) = state.runtime {
                     let in_flight = state.in_flight_outbound.load(Ordering::Acquire);
                     if state.packet_pool.in_use.saturating_add(in_flight)
@@ -1173,7 +1909,17 @@ pub unsafe extern "C" fn vm_engine_set_join_uri(
             state.virtual_addrs =
                 VirtualAddrs::derive(&state.network_id, &state.node_keys.node_id());
         }
+        state.network_key = parsed.network_key;
+        state.server_pubkey = parsed.server_pubkey;
+        state.short_id = parsed.short_id;
+        state.sni = parsed.sni;
+        if parsed.stun_server.is_some() {
+            state.stun_server = parsed.stun_server;
+        }
         state.join_uri = Some(uri_str.to_string());
+        if let (Some(ref rt), Some(dcfg)) = (&state.runtime, state.build_discovery_config()) {
+            let _ = rt.try_send_control(RuntimeControl::UpdateJoinUri(dcfg));
+        }
         VM_OK
     }))
     .unwrap_or(VM_ERR_INTERNAL)
@@ -1924,6 +2670,194 @@ mod tests {
                 vm_engine_free(engine);
                 assert!(!registry().lock().unwrap().contains_key(&key));
             }
+        }
+    }
+
+    #[test]
+    fn join_uri_auto_punch_and_obfudp_loopback() {
+        use std::sync::mpsc;
+
+        struct RxChannel {
+            tx: Mutex<mpsc::Sender<Vec<u8>>>,
+        }
+
+        unsafe extern "C" fn on_decrypted(data: *const u8, len: usize, user_data: *mut c_void) {
+            let ch = &*(user_data as *const RxChannel);
+            let bytes = std::slice::from_raw_parts(data, len).to_vec();
+            if let Ok(tx) = ch.tx.lock() {
+                let _ = tx.send(bytes);
+            }
+        }
+
+        let root = RootKeyPair::generate();
+        let net_id = root.network_id();
+        let nk = [0x42u8; 32];
+        let spk = [0x11u8; 32];
+        let sid = *b"vmsid001";
+        let join_uri = format!(
+            "veilmesh://join?net={}&rdv=127.0.0.1:1&sid={}&spk={}&nk={}&sni=example.com&token=loop",
+            net_id.to_hex(),
+            hex::encode(sid),
+            hex::encode(spk),
+            hex::encode(nk),
+        );
+        let join_c = CString::new(join_uri).unwrap();
+        let cfg = serde_json::json!({
+            "network_id_hex": net_id.to_hex(),
+            "node_name": "autopunch-node",
+            "listen_addr": "127.0.0.1:0",
+            "packet_pool_capacity": 64
+        });
+        let cfg_c = CString::new(cfg.to_string()).unwrap();
+
+        let (tx_a, rx_a) = mpsc::channel::<Vec<u8>>();
+        let (tx_b, rx_b) = mpsc::channel::<Vec<u8>>();
+        let ch_a = RxChannel { tx: Mutex::new(tx_a) };
+        let ch_b = RxChannel { tx: Mutex::new(tx_b) };
+
+        unsafe {
+            let eng_a = vm_engine_create(cfg_c.as_ptr());
+            let eng_b = vm_engine_create(cfg_c.as_ptr());
+            assert!(!eng_a.is_null() && !eng_b.is_null());
+
+            assert_eq!(
+                vm_engine_set_packet_flow_callback(
+                    eng_a,
+                    Some(on_decrypted),
+                    (&ch_a as *const RxChannel) as *mut c_void,
+                ),
+                VM_OK
+            );
+            assert_eq!(
+                vm_engine_set_packet_flow_callback(
+                    eng_b,
+                    Some(on_decrypted),
+                    (&ch_b as *const RxChannel) as *mut c_void,
+                ),
+                VM_OK
+            );
+
+            // Set join URI before start on A, and while running on B (UpdateJoinUri).
+            assert_eq!(vm_engine_set_join_uri(eng_a, join_c.as_ptr()), VM_OK);
+            assert_eq!(vm_engine_start(eng_a), VM_OK);
+            assert_eq!(vm_engine_start(eng_b), VM_OK);
+            assert_eq!(vm_engine_set_join_uri(eng_b, join_c.as_ptr()), VM_OK);
+
+            // Wait briefly for auto_discovery_task to activate on both engines.
+            let mut active_a = false;
+            let mut active_b = false;
+            for _ in 0..40 {
+                let sa = take_status_json(eng_a);
+                let sb = take_status_json(eng_b);
+                active_a = sa["auto_punch_active"].as_bool().unwrap_or(false);
+                active_b = sb["auto_punch_active"].as_bool().unwrap_or(false);
+                if active_a && active_b {
+                    assert!(sa["virtual_ipv4"].as_str().unwrap().starts_with("100."));
+                    assert!(sa["virtual_ipv6"].as_str().unwrap().starts_with("fd"));
+                    assert!(sa["nat_type"].as_str().is_some());
+                    assert_eq!(sa["rendezvous_connected"], false);
+                    assert!(sa["pool_budget_bytes"].as_u64().unwrap() < TARGET_RSS_LIMIT_BYTES as u64);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(active_a, "engine A auto_punch_active should be true");
+            assert!(active_b, "engine B auto_punch_active should be true");
+
+            // Confirm obf-punch wire format carries zero plaintext VMP1 magic.
+            let punch_key = derive_punch_probe_key(net_id.as_bytes(), Some(&nk));
+            let sample_token = [0x99u8; 16];
+            let wire_probe = build_obf_punch_probe(&punch_key, PROBE_KIND_SYN, &sample_token);
+            assert!(
+                !wire_probe.windows(4).any(|w| w == b"VMP1"),
+                "obf-punch probe must not contain plaintext VMP1"
+            );
+            assert_eq!(
+                decode_obf_punch_probe(&punch_key, &wire_probe),
+                Some((PROBE_KIND_SYN, sample_token))
+            );
+
+            // Trigger obf-punch SYN from A -> B; B replies with obfuscated ACK,
+            // A automatically initiates ObfUDP v3 Noise_IK handshake on ACK receipt.
+            let (node_b, xpub_b, addr_b) = {
+                let map = registry().lock().unwrap();
+                let sb = map.get(&(eng_b as usize)).unwrap();
+                (
+                    sb.node_keys.node_id(),
+                    sb.node_keys.x25519_public(),
+                    sb.runtime.as_ref().unwrap().listen_addr,
+                )
+            };
+            {
+                let map = registry().lock().unwrap();
+                let sa = map.get(&(eng_a as usize)).unwrap();
+                assert!(sa.runtime.as_ref().unwrap().try_send_control(
+                    RuntimeControl::SendObfPunch {
+                        node_id: node_b,
+                        x25519_pub: xpub_b,
+                        addr: addr_b,
+                    }
+                ));
+            }
+
+            // Wait for obf-punch SYN/ACK + Noise_IK handshake completion over loopback.
+            std::thread::sleep(Duration::from_millis(120));
+
+            let pkt_ab = b"\x45\x00\x00\x24veilmesh-autopunch-a-to-b";
+            assert_eq!(
+                vm_engine_push_inbound_packet(eng_a, pkt_ab.as_ptr(), pkt_ab.len()),
+                VM_OK
+            );
+            let got_b = rx_b
+                .recv_timeout(Duration::from_secs(2))
+                .expect("B must receive encrypted IP packet after obf-punch handshake");
+            assert_eq!(got_b, pkt_ab);
+
+            // Verify reverse direction B -> A also works cleanly.
+            let (node_a, xpub_a, addr_a) = {
+                let map = registry().lock().unwrap();
+                let sa = map.get(&(eng_a as usize)).unwrap();
+                (
+                    sa.node_keys.node_id(),
+                    sa.node_keys.x25519_public(),
+                    sa.runtime.as_ref().unwrap().listen_addr,
+                )
+            };
+            {
+                let map = registry().lock().unwrap();
+                let sb = map.get(&(eng_b as usize)).unwrap();
+                assert!(sb.runtime.as_ref().unwrap().try_send_control(
+                    RuntimeControl::RegisterPeer {
+                        node_id: node_a,
+                        x25519_pub: xpub_a,
+                        addr: addr_a,
+                        initiate_handshake: false,
+                    }
+                ));
+            }
+            let pkt_ba = b"\x45\x00\x00\x24veilmesh-autopunch-b-to-a";
+            assert_eq!(
+                vm_engine_push_inbound_packet(eng_b, pkt_ba.as_ptr(), pkt_ba.len()),
+                VM_OK
+            );
+            let got_a = rx_a
+                .recv_timeout(Duration::from_secs(2))
+                .expect("A must receive encrypted reply from B over loopback");
+            assert_eq!(got_a, pkt_ba);
+
+            // Check memory budget and clean pool counters.
+            std::thread::sleep(Duration::from_millis(30));
+            let mut stats_a = VmMemoryStats::default();
+            let mut stats_b = VmMemoryStats::default();
+            assert_eq!(vm_engine_memory_stats(eng_a, &mut stats_a), VM_OK);
+            assert_eq!(vm_engine_memory_stats(eng_b, &mut stats_b), VM_OK);
+            assert!(stats_a.pool_budget_bytes < TARGET_RSS_LIMIT_BYTES);
+            assert!(stats_b.pool_budget_bytes < TARGET_RSS_LIMIT_BYTES);
+            assert_eq!(stats_a.pool_in_use_slots, 0);
+            assert_eq!(stats_b.pool_in_use_slots, 0);
+
+            vm_engine_free(eng_a);
+            vm_engine_free(eng_b);
         }
     }
 }

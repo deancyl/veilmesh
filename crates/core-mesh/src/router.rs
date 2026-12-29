@@ -205,6 +205,8 @@ pub struct MeshRouter {
     link_stats: HashMap<(NodeId, NodeId), LinkStats>,
     revoked: BTreeSet<NodeId>,
     allow_overseas_relay: bool,
+    dynamic_peer_relay_enabled: bool,
+    dynamic_relays: BTreeSet<NodeId>,
 }
 
 impl MeshRouter {
@@ -218,6 +220,8 @@ impl MeshRouter {
             link_stats: HashMap::new(),
             revoked: BTreeSet::new(),
             allow_overseas_relay: false,
+            dynamic_peer_relay_enabled: true,
+            dynamic_relays: BTreeSet::new(),
         }
     }
 
@@ -235,6 +239,51 @@ impl MeshRouter {
 
     pub fn set_allow_overseas_relay(&mut self, allow: bool) {
         self.allow_overseas_relay = allow;
+    }
+
+    pub fn set_dynamic_peer_relay(&mut self, enabled: bool) {
+        self.dynamic_peer_relay_enabled = enabled;
+    }
+
+    pub fn is_dynamic_peer_relay_enabled(&self) -> bool {
+        self.dynamic_peer_relay_enabled
+    }
+
+    /// Inspects connected `DomesticPeer` neighbors (never `OverseasRendezvous`, never `revoked`)
+    /// with healthy `LinkStats` (`rtt_ewma_ms <= max_rtt_ms` and `loss_pct <= max_loss_pct`),
+    /// updates `dynamic_relays`, and returns the sorted active list.
+    pub fn promote_dynamic_relays(&mut self, max_rtt_ms: u32, max_loss_pct: f32) -> Vec<NodeId> {
+        let mut promoted = BTreeSet::new();
+        if let Some(neighbors) = self.adj.get(&self.local_node) {
+            for &peer in neighbors.keys() {
+                if peer == self.local_node || self.revoked.contains(&peer) {
+                    continue;
+                }
+                if self.node_class(&peer) != NodeClass::DomesticPeer {
+                    continue;
+                }
+                let stats = self
+                    .link_stats
+                    .get(&(self.local_node, peer))
+                    .or_else(|| self.link_stats.get(&(peer, self.local_node)));
+                let Some(stats) = stats else {
+                    continue;
+                };
+                let loss_pct = stats.loss_ratio() * 100.0;
+                if stats.rtt_ewma_ms() <= max_rtt_ms && loss_pct <= f64::from(max_loss_pct) {
+                    promoted.insert(peer);
+                }
+            }
+        }
+        self.dynamic_relays = promoted;
+        self.active_dynamic_relays()
+    }
+
+    pub fn active_dynamic_relays(&self) -> Vec<NodeId> {
+        if !self.dynamic_peer_relay_enabled {
+            return Vec::new();
+        }
+        self.dynamic_relays.iter().copied().collect()
     }
 
     pub fn upsert_link(&mut self, from: NodeId, to: NodeId, metrics: LinkMetrics) {
@@ -334,7 +383,9 @@ impl MeshRouter {
         }
         match self.node_class(node) {
             NodeClass::DomesticRelay => true,
-            NodeClass::DomesticPeer => false,
+            NodeClass::DomesticPeer => {
+                self.dynamic_peer_relay_enabled && self.dynamic_relays.contains(node)
+            }
             NodeClass::OverseasRendezvous => self.allow_overseas_relay,
         }
     }

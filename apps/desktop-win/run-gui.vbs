@@ -1,21 +1,33 @@
 ' VeilMesh Desktop Launcher (Pure ASCII, No UTF-8 BOM)
-' Launches run.ps1 hidden via 8.3 ShortPath to avoid space/Unicode path issues.
+' Launches native PySide6 GUI via pythonw.exe (zero console window) with 8.3 ShortPath.
+' Falls back to run.ps1 if the isolated .venv or veilmesh_qt.py is unavailable.
 Option Explicit
 
-Dim fso, shell, scriptDir, psScript, psShort, cmd
+Dim fso, shell, scriptDir, pythonwPath, qtScript, psScript
+Dim pythonwShort, qtShort, psShort, cmd
+
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 
 scriptDir = fso.GetParentFolderName(WScript.ScriptFullName)
+pythonwPath = fso.BuildPath(scriptDir, ".venv\Scripts\pythonw.exe")
+qtScript = fso.BuildPath(scriptDir, "veilmesh_qt.py")
 psScript = fso.BuildPath(scriptDir, "run.ps1")
 
-If Not fso.FileExists(psScript) Then
-    MsgBox "VeilMesh launcher could not find run.ps1.", 16, "VeilMesh"
-    WScript.Quit 1
+If fso.FileExists(pythonwPath) And fso.FileExists(qtScript) Then
+    pythonwShort = fso.GetFile(pythonwPath).ShortPath
+    qtShort = fso.GetFile(qtScript).ShortPath
+    cmd = """" & pythonwShort & """ """ & qtShort & """"
+    shell.Run cmd, 0, False
+    WScript.Quit 0
 End If
 
-psShort = fso.GetFile(psScript).ShortPath
-cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psShort & """"
+If fso.FileExists(psScript) Then
+    psShort = fso.GetFile(psScript).ShortPath
+    cmd = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File """ & psShort & """"
+    shell.Run cmd, 0, False
+    WScript.Quit 0
+End If
 
-' WindowStyle 0 = hidden for PowerShell launcher; run.ps1 opens browser with SW_SHOWNORMAL.
-shell.Run cmd, 0, False
+MsgBox "VeilMesh launcher could not find veilmesh_qt.py or run.ps1.", 16, "VeilMesh"
+WScript.Quit 1

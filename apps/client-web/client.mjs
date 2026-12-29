@@ -2,10 +2,183 @@
 // Pure ES module (zero build step, zero npm dependencies).
 
 export const JOIN_URI_PREFIX = "veilmesh://join?";
+export const SHORT_CODE_PREFIX = "VM1-";
 const REQUIRED_JOIN_PARAMS = Object.freeze(["net", "rk", "rdv", "sid", "exp", "sig"]);
+const ALLOWED_JOIN_PARAMS = new Set([...REQUIRED_JOIN_PARAMS, "name", "spk", "sni", "nk"]);
+const SHORT_KEY_TO_URI = Object.freeze({
+  n: "net",
+  k: "rk",
+  r: "rdv",
+  s: "sid",
+  e: "exp",
+  m: "name",
+  p: "spk",
+  i: "sni",
+  z: "nk",
+  g: "sig",
+});
+const URI_KEY_TO_SHORT = Object.freeze(
+  Object.fromEntries(Object.entries(SHORT_KEY_TO_URI).map(([s, u]) => [u, s]))
+);
 const HEX16_RE = /^[0-9a-fA-F]{16}$/;
 const HEX64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX128_RE = /^[0-9a-fA-F]{128}$/;
+
+function crc16Ccitt(bytes) {
+  let crc = 0xffff;
+  for (let i = 0; i < bytes.length; i += 1) {
+    crc ^= (bytes[i] & 0xff) << 8;
+    for (let bit = 0; bit < 8; bit += 1) {
+      if ((crc & 0x8000) !== 0) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc & 0xffff;
+}
+
+function bytesToBase64Url(bytes) {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  const base64 = typeof btoa === "function" ? btoa(binary) : Buffer.from(bytes).toString("base64");
+  return base64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function base64UrlToBytes(str) {
+  if (typeof str !== "string" || !/^[A-Za-z0-9_-]+$/.test(str)) {
+    throw new Error("短邀请码 Base64URL 字符无效");
+  }
+  const padLen = (4 - (str.length % 4)) % 4;
+  if (padLen === 3) {
+    throw new Error("短邀请码 Base64URL 长度非法");
+  }
+  const base64 = str.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat(padLen);
+  if (typeof atob === "function") {
+    const binary = atob(base64);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+    return out;
+  }
+  return new Uint8Array(Buffer.from(base64, "base64"));
+}
+
+/**
+ * Encode a `veilmesh://join?...` URI into a reversible short code:
+ * `VM1-<base64url>-<4-hex-crc16>`.
+ */
+export function encodeShortInviteCode(joinUri) {
+  if (typeof joinUri !== "string") {
+    throw new Error("邀请链接必须是字符串");
+  }
+  const trimmed = joinUri.trim();
+  if (!trimmed.startsWith(JOIN_URI_PREFIX)) {
+    throw new Error("仅支持将 veilmesh://join?... 邀请链接编码为短码");
+  }
+  const query = trimmed.slice(JOIN_URI_PREFIX.length);
+  if (!query) throw new Error("邀请链接缺少查询参数");
+
+  const compact = {};
+  for (const part of query.split("&")) {
+    if (!part) throw new Error("邀请链接包含空参数");
+    const eq = part.indexOf("=");
+    if (eq === -1) throw new Error(`邀请链接参数缺少 '=': ${part}`);
+    const key = part.slice(0, eq);
+    const rawVal = part.slice(eq + 1);
+    if (!ALLOWED_JOIN_PARAMS.has(key)) throw new Error(`邀请链接包含未知参数: ${key}`);
+    const shortKey = URI_KEY_TO_SHORT[key];
+    if (Object.prototype.hasOwnProperty.call(compact, shortKey)) {
+      throw new Error(`邀请链接包含重复参数: ${key}`);
+    }
+    compact[shortKey] = rawVal;
+  }
+  for (const req of REQUIRED_JOIN_PARAMS) {
+    const shortKey = URI_KEY_TO_SHORT[req];
+    if (!Object.prototype.hasOwnProperty.call(compact, shortKey) || !compact[shortKey]) {
+      throw new Error(`邀请链接缺少必需参数: ${req}`);
+    }
+  }
+
+  const payloadBytes = new TextEncoder().encode(JSON.stringify(compact));
+  const payloadB64 = bytesToBase64Url(payloadBytes);
+  const crcHex = crc16Ccitt(payloadBytes).toString(16).padStart(4, "0");
+  return `${SHORT_CODE_PREFIX}${payloadB64}-${crcHex}`;
+}
+
+/**
+ * Decode a `VM1-<base64url>-<4-hex-crc16>` short code back into the exact
+ * `veilmesh://join?...` URI string. Rejects malformed or tampered codes with
+ * plain-Chinese Error messages.
+ */
+export function decodeShortInviteCode(code) {
+  if (typeof code !== "string") {
+    throw new Error("短邀请码必须是字符串");
+  }
+  const trimmed = code.trim();
+  if (!trimmed.startsWith(SHORT_CODE_PREFIX)) {
+    throw new Error("短邀请码必须以 VM1- 开头");
+  }
+  const body = trimmed.slice(SHORT_CODE_PREFIX.length);
+  const dashIdx = body.lastIndexOf("-");
+  if (dashIdx <= 0 || dashIdx !== body.length - 5) {
+    throw new Error("短邀请码格式错误（应为 VM1-<内容>-<4位校验码>）");
+  }
+  const payloadB64 = body.slice(0, dashIdx);
+  const crcHex = body.slice(dashIdx + 1).toLowerCase();
+  if (!/^[0-9a-f]{4}$/.test(crcHex)) {
+    throw new Error("短邀请码校验位格式无效（应为 4 位十六进制）");
+  }
+
+  const payloadBytes = base64UrlToBytes(payloadB64);
+  const actualCrc = crc16Ccitt(payloadBytes).toString(16).padStart(4, "0");
+  if (actualCrc !== crcHex) {
+    throw new Error(`短邀请码校验失败：内容可能被截断或篡改（期望 ${crcHex}，实际 ${actualCrc}）`);
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(payloadBytes));
+  } catch {
+    throw new Error("短邀请码内容无法解析为有效 JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("短邀请码内部结构无效");
+  }
+
+  const pairs = [];
+  const seen = new Set();
+  for (const [shortKey, rawVal] of Object.entries(parsed)) {
+    const uriKey = SHORT_KEY_TO_URI[shortKey];
+    if (!uriKey) throw new Error(`短邀请码包含未知字段: ${shortKey}`);
+    if (typeof rawVal !== "string") throw new Error(`短邀请码字段值必须是字符串: ${uriKey}`);
+    if (seen.has(uriKey)) throw new Error(`短邀请码包含重复字段: ${uriKey}`);
+    seen.add(uriKey);
+    pairs.push(`${uriKey}=${rawVal}`);
+  }
+  for (const req of REQUIRED_JOIN_PARAMS) {
+    if (!seen.has(req)) throw new Error(`短邀请码缺少必需参数: ${req}`);
+  }
+  return `${JOIN_URI_PREFIX}${pairs.join("&")}`;
+}
+
+/**
+ * Resolve user input that may be EITHER a full `veilmesh://join?...` URI
+ * or a `VM1-...` short code into a validated join object.
+ */
+export function resolveJoinInput(rawInput) {
+  if (typeof rawInput !== "string") {
+    throw new Error("邀请链接或短邀请码必须是字符串");
+  }
+  const trimmed = rawInput.trim();
+  if (trimmed.startsWith(SHORT_CODE_PREFIX)) {
+    const decodedUri = decodeShortInviteCode(trimmed);
+    return { ...validateJoinUri(decodedUri), fromShortCode: true };
+  }
+  return { ...validateJoinUri(trimmed), fromShortCode: false };
+}
 
 const DEFAULT_COMPETING_TUN_HINT =
   "检测到本机正在运行其他代理软件的虚拟网卡（如 Clash / Mihomo / sing-box 的 FakeIP TUN）。① 仅组网和平共存：只用内网互访时无需动原有代理；② 全流量走路由器出口：对方更精细路由（/3~/10 或 198.18.0.x）会覆盖 VeilMesh 出口路由，如需走家里路由器上网请先暂停其他代理的 TUN 模式。";
@@ -176,6 +349,151 @@ export function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
+/**
+ * Format plain-Chinese path diagnosis verdict and feature status pills from
+ * raw or normalized `/api/status` data. Gracefully handles older daemons
+ * that omit optional `obf_genome`, `udp_hop`, `obf_mode`, or `pq_kem` fields.
+ */
+export function formatPathDiagnosticVerdict(statusInput) {
+  const raw = statusInput && typeof statusInput === "object" ? statusInput : {};
+  const peers = Array.isArray(raw.peers) ? raw.peers : [];
+  const activePeer = peers.find((p) => p?.online) ?? peers[0] ?? null;
+  const endpoints = Array.isArray(raw.active_peer_endpoints) ? raw.active_peer_endpoints : [];
+  const primaryEp = endpoints[0] ?? null;
+
+  const rttMs =
+    typeof raw.rttMs === "number"
+      ? raw.rttMs
+      : typeof raw.rtt_ms === "number"
+        ? raw.rtt_ms
+        : typeof primaryEp?.rtt_ms === "number"
+          ? primaryEp.rtt_ms
+          : typeof raw.rtt_ewma_ms === "number" && raw.rtt_ewma_ms > 0
+            ? raw.rtt_ewma_ms
+            : typeof activePeer?.rtt_ms === "number"
+              ? activePeer.rtt_ms
+              : null;
+
+  const relayHops =
+    typeof raw.relayHops === "number"
+      ? raw.relayHops
+      : typeof raw.relay_hops === "number"
+        ? raw.relay_hops
+        : typeof activePeer?.relay_hops === "number"
+          ? activePeer.relay_hops
+          : typeof activePeer?.hops === "number"
+            ? activePeer.hops
+            : 0;
+
+  const rttText = rttMs !== null ? `${Math.round(rttMs)}ms` : "测速中";
+
+  const tierLabel =
+    mapPathTierLabel(primaryEp?.path_tier || raw.path_tier, relayHops) ||
+    (typeof raw.pathTierLabel === "string" && raw.pathTierLabel !== "待探测" ? raw.pathTierLabel : null);
+
+  let verdict = "尚未发现对端，请先粘贴邀请码入网或检查打洞服务";
+  let verdictVariant = "neutral";
+
+  if (!activePeer && !primaryEp && rttMs === null) {
+    verdict = "尚未发现对端，请先粘贴邀请码入网或检查打洞服务";
+    verdictVariant = "neutral";
+  } else if (relayHops > 0 || tierLabel === "国内中继") {
+    const hopText = relayHops > 0 ? `${relayHops} 跳` : "中继";
+    verdict = `当前通过国内中继转发（${rttText} · ${hopText}），等待直连打洞升级`;
+    verdictVariant = "warn";
+  } else if (tierLabel === "局域网直连") {
+    verdict = `当前通过局域网直连（${rttText}），流量不出境`;
+    verdictVariant = "ok";
+  } else if (tierLabel === "覆盖网") {
+    verdict = `当前通过覆盖网直连（${rttText}），已避开公网中继`;
+    verdictVariant = "ok";
+  } else {
+    verdict = `当前通过公网直连（${rttText}），点对点加密直连`;
+    verdictVariant = "ok";
+  }
+
+  // Optional status pills
+  const obfMode = typeof raw.obf_mode === "string" ? raw.obf_mode : null;
+  const obfPill = {
+    id: "obf_udp",
+    label: obfMode ? `ObfUDP v3 掩码 · ${obfMode}` : "ObfUDP v3 掩码 · 已启用",
+    variant: "ok",
+  };
+
+  const pqKem = raw.pq_kem;
+  const pqPill =
+    pqKem === false
+      ? { id: "pq_kem", label: "ML-KEM-768 抗量子 · 未启用", variant: "neutral" }
+      : {
+          id: "pq_kem",
+          label: typeof pqKem === "string" && pqKem ? `ML-KEM-768 抗量子 · ${pqKem}` : "ML-KEM-768 抗量子 · 已就绪",
+          variant: "info",
+        };
+
+  const genome = raw.obf_genome && typeof raw.obf_genome === "object" ? raw.obf_genome : null;
+  let genomeLabel = "基因引擎 · 待探测";
+  let genomeVariant = "neutral";
+  if (genome) {
+    const genNum =
+      typeof genome.generation === "number"
+        ? genome.generation
+        : typeof genome.gen === "number"
+          ? genome.gen
+          : null;
+    const actionTree = genome.action_tree ?? genome.actionTree ?? null;
+    const hasTree =
+      Boolean(actionTree) &&
+      (typeof actionTree === "string"
+        ? actionTree.trim().length > 0
+        : Array.isArray(actionTree)
+          ? actionTree.length > 0
+          : typeof actionTree === "object"
+            ? Object.keys(actionTree).length > 0
+            : true);
+    const treeText = hasTree
+      ? typeof actionTree === "string"
+        ? ` + ActionTree(${actionTree})`
+        : Array.isArray(actionTree)
+          ? ` + ActionTree(${actionTree.length})`
+          : " + ActionTree"
+      : "";
+    if (genNum !== null) {
+      genomeLabel = `基因引擎 · Gen ${genNum}${treeText}`;
+      genomeVariant = "ok";
+    } else if (hasTree) {
+      genomeLabel = `基因引擎${treeText}`;
+      genomeVariant = "ok";
+    } else {
+      genomeLabel = "基因引擎 · 已加载";
+      genomeVariant = "info";
+    }
+  }
+  const genomePill = { id: "obf_genome", label: genomeLabel, variant: genomeVariant };
+
+  const udpHop = raw.udp_hop && typeof raw.udp_hop === "object" ? raw.udp_hop : null;
+  let hopLabel = "udphop 端口跳跃 · 未开启";
+  let hopVariant = "neutral";
+  if (udpHop && udpHop.enabled !== false) {
+    const port = typeof udpHop.current_port === "number" ? `:${udpHop.current_port}` : "";
+    const interval = typeof udpHop.interval_sec === "number" ? `${udpHop.interval_sec}s` : "";
+    const detail = [port, interval].filter(Boolean).join(" / ");
+    hopLabel = detail ? `udphop 端口跳跃 · 已开启 (${detail})` : "udphop 端口跳跃 · 已开启";
+    hopVariant = "ok";
+  } else if (raw.udp_hop === true) {
+    hopLabel = "udphop 端口跳跃 · 已开启";
+    hopVariant = "ok";
+  }
+  const hopPill = { id: "udp_hop", label: hopLabel, variant: hopVariant };
+
+  return {
+    verdict,
+    verdictVariant,
+    rttMs,
+    relayHops,
+    pills: [obfPill, pqPill, genomePill, hopPill],
+  };
+}
+
 export function normalizeClientStatus(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const peers = Array.isArray(src.peers) ? src.peers : [];
@@ -302,6 +620,11 @@ export function normalizeClientStatus(raw) {
     rendezvousConnected,
     activePeerEndpoints,
     peers,
+    obf_mode: typeof src.obf_mode === "string" ? src.obf_mode : null,
+    pq_kem: src.pq_kem !== undefined ? src.pq_kem : null,
+    obf_genome: src.obf_genome && typeof src.obf_genome === "object" ? src.obf_genome : null,
+    udp_hop: src.udp_hop !== undefined ? src.udp_hop : null,
+    diagnostics: formatPathDiagnosticVerdict(src),
   };
 }
 
@@ -480,12 +803,12 @@ function bootstrapClientUi() {
 
     let parsed;
     try {
-      parsed = validateJoinUri(trimmed);
+      parsed = resolveJoinInput(trimmed);
     } catch (err) {
       card.className = "preview-card preview-warn";
       const title = document.createElement("div");
       title.className = "preview-title";
-      title.textContent = "邀请链接格式尚未完整或有误";
+      title.textContent = "邀请链接或短邀请码格式尚未完整或有误";
       const detail = document.createElement("div");
       detail.className = "preview-sub";
       detail.textContent = err.message;
@@ -501,7 +824,9 @@ function bootstrapClientUi() {
     head.className = "preview-head";
     const title = document.createElement("span");
     title.className = "preview-title";
-    title.textContent = "入网邀请预览（确认信息无误后再点击加入）";
+    title.textContent = parsed.fromShortCode
+      ? "短邀请码已解析（确认信息无误后再点击加入）"
+      : "入网邀请预览（确认信息无误后再点击加入）";
     const zkBadge = document.createElement("span");
     zkBadge.className = info.hasZeroKnowledgeKey ? "badge badge-ok" : "badge badge-warn";
     zkBadge.textContent = info.hasZeroKnowledgeKey ? "真零知识 (含 nk)" : "未含 nk 密钥";
@@ -623,6 +948,28 @@ function bootstrapClientUi() {
       el("valCoexistence").title = st.coexistenceAdvice;
     }
 
+    const diag = st.diagnostics || formatPathDiagnosticVerdict(st);
+    const verdictBox = el("pathVerdictBox");
+    if (verdictBox) {
+      verdictBox.textContent = diag.verdict;
+      verdictBox.className = `verdict-box ${diag.verdictVariant}`;
+    }
+    const pillsRow = el("diagPillsRow");
+    if (pillsRow) {
+      pillsRow.textContent = "";
+      for (const pill of diag.pills) {
+        const span = document.createElement("span");
+        span.className = `diag-pill ${pill.variant}`;
+        const dot = document.createElement("span");
+        dot.className = "pill-dot";
+        const txt = document.createElement("span");
+        txt.textContent = pill.label;
+        span.appendChild(dot);
+        span.appendChild(txt);
+        pillsRow.appendChild(span);
+      }
+    }
+
     el("valIpv4").textContent = st.ipv4;
     el("valIpv6").textContent = st.ipv6;
     el("valTun").textContent = `${st.tun_mode} / ${st.tun_active ? "已激活" : "未激活"}`;
@@ -736,7 +1083,7 @@ function bootstrapClientUi() {
     const badge = el("joinStatusBadge");
     let parsed;
     try {
-      parsed = validateJoinUri(raw);
+      parsed = resolveJoinInput(raw);
     } catch (err) {
       badge.textContent = "格式无效";
       badge.className = "badge badge-danger";

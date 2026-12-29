@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
     [ValidateSet("admin", "client")]
-    [string]$Mode = "admin",
+    [string]$Mode = "client",
     [int]$Port = 18920,
     [int]$ProbeTimeoutSec = 3,
     [string]$DataDir = "",
@@ -40,15 +40,16 @@ if ([string]::IsNullOrWhiteSpace($ClientDir)) {
 }
 $ProfileDir = Join-Path $DataDir "browser-profile"
 $HealthUrl = "http://127.0.0.1:$Port/api/health"
-$AppUrl = if ($Mode -eq "client") {
-    "http://127.0.0.1:$Port/client/"
+$AppUrl = if ($Mode -eq "admin") {
+    "http://127.0.0.1:$Port/#admin"
 } else {
-    "http://127.0.0.1:$Port/"
+    "http://127.0.0.1:$Port/#client"
 }
 
 # Align strictly with crates/node-daemon/src/config.rs CLI flags.
 $DaemonArgs = @(
     "--api-listen", "127.0.0.1:$Port",
+    "--data-dir", $DataDir,
     "--tun-mode", $TunMode,
     "--mesh-cidr-v4", $MeshCidrV4,
     "--exit-mode", $ExitMode,
@@ -124,6 +125,20 @@ function Test-VeilMeshHealth {
     }
 }
 
+function Find-DaemonExe {
+    $candidates = @(
+        (Join-Path $ScriptDir "veilmesh-daemon.exe"),
+        (Join-Path $env:LOCALAPPDATA "veilmesh-runtime\veilmesh-daemon.exe"),
+        (Join-Path $env:LOCALAPPDATA "veilmesh-target\release\veilmesh-daemon.exe")
+    )
+    foreach ($path in $candidates) {
+        if (-not [string]::IsNullOrWhiteSpace($path) -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $path).Path
+        }
+    }
+    return $null
+}
+
 function Find-AppBrowser {
     $candidates = @(
         (Join-Path ${env:ProgramFiles(x86)} "Microsoft\Edge\Application\msedge.exe"),
@@ -167,6 +182,7 @@ try {
         }
     }
 
+    $daemonExe = Find-DaemonExe
     $browserExe = Find-AppBrowser
     $browserArgs = @(
         "--app=$AppUrl",
@@ -194,6 +210,7 @@ try {
             profile_dir            = $ProfileDir
             health_url             = $HealthUrl
             app_url                = $AppUrl
+            daemon_exe             = if ($daemonExe) { $daemonExe } else { "" }
             daemon_args            = $DaemonArgs
             browser_exe            = if ($browserExe) { $browserExe } else { "<default-browser-fallback>" }
             browser_args           = $browserArgs
@@ -216,11 +233,14 @@ try {
 
     $probe = Test-VeilMeshHealth -Url $HealthUrl -TimeoutSec $ProbeTimeoutSec
     if (-not $probe.Healthy -and -not $NoLaunchDaemon) {
-        $daemonExe = Join-Path $ScriptDir "veilmesh-daemon.exe"
-        if (Test-Path -LiteralPath $daemonExe -PathType Leaf) {
+        if ($daemonExe -and (Test-Path -LiteralPath $daemonExe -PathType Leaf)) {
+            $daemonArgsQuoted = $DaemonArgs | ForEach-Object {
+                if ($_ -match '\s') { "`"$_`"" } else { $_ }
+            }
             # Start console daemon without a visible window; record PID for stop.ps1.
             $dProc = Start-Process -FilePath $daemonExe `
-                -ArgumentList $DaemonArgs `
+                -ArgumentList $daemonArgsQuoted `
+                -WorkingDirectory (Split-Path -Parent $daemonExe) `
                 -WindowStyle Hidden `
                 -PassThru
             $pidFile = Join-Path $DataDir "daemon.pid"
