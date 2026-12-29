@@ -13,7 +13,7 @@ permissions:
 
 concurrency:
   group: "veilmesh-ci-${{ github.ref }}"
-  cancel-in-progress: false
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -28,7 +28,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -44,10 +44,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
 
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install musl cross-compilers
         run: |
@@ -114,7 +114,7 @@ jobs:
           sh openwrt/build-openwrt-ipk.sh --version "$PKG_VER" --arch aarch64_generic --bin dist/openwrt/veilmesh-daemon-aarch64-unknown-linux-musl
 
       - name: Upload OpenWrt artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: veilmesh-openwrt-ipk
           path: dist/openwrt/*
@@ -124,7 +124,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable with Android arm64 target
         uses: dtolnay/rust-toolchain@stable
@@ -151,41 +151,17 @@ jobs:
           cargo build --manifest-path crates/core-ffi/Cargo.toml --target aarch64-linux-android --release
 
       - name: Upload Android native library
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: veilmesh-android-arm64
           path: target/aarch64-linux-android/release/libveilmesh_ffi.so
-
-  build-ios:
-    name: Build iOS XCFramework (unsigned)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable with iOS targets
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
-
-      - name: Cache Cargo registry and target
-        uses: Swatinem/rust-cache@v2
-
-      - name: Build unsigned VeilMeshFFI.xcframework
-        run: sh apps/ios/scripts/build-xcframework.sh
-
-      - name: Upload unsigned XCFramework artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: veilmesh-ios-xcframework-unsigned
-          path: apps/ios/Frameworks/VeilMeshFFI.xcframework
 
   privacy-gate:
     name: Privacy & Secret Leak Gate
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Run automated privacy scan
         shell: bash

@@ -1,0 +1,49 @@
+name: Build iOS XCFramework
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+    paths:
+      - "apps/ios/**"
+      - "crates/core-ffi/**"
+      - ".github/workflows/ios-xcframework.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: "veilmesh-ios-xcframework"
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-ios:
+    name: Build iOS XCFramework (unsigned)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable with iOS targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build unsigned VeilMeshFFI.xcframework
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+        run: sh apps/ios/scripts/build-xcframework.sh
+
+      - name: Upload unsigned XCFramework artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: veilmesh-ios-xcframework-unsigned
+          path: apps/ios/Frameworks/VeilMeshFFI.xcframework
