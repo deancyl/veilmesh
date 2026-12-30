@@ -307,6 +307,91 @@
         </div>
       </section>
 
+      <!-- Device Groups, Group ACLs & Sub-CA Revocation -->
+      <section class="card span-12">
+        <div class="card-header">
+          <div>
+            <h2 class="card-title">设备分组与组级 ACL 权限管控</h2>
+            <p class="card-desc">为设备分配分组标签（如 <span class="mono">guest</span>、<span class="mono">nas</span>、<span class="mono">office</span>），并按优先级（数字越小越优先）配置组间端口放行/拦截；留空时保持与旧版签名摘要 100% 兼容</p>
+          </div>
+          <span id="groupAclCountBadge" class="badge badge-neutral">0 条</span>
+        </div>
+
+        <div class="routing-grid">
+          <div class="routing-pane">
+            <div class="pane-header">
+              <h3>设备分组分配（node_groups）</h3>
+              <span id="nodeGroupCountBadge" class="badge badge-neutral">0 台已分组</span>
+            </div>
+            <p class="field-help">支持逗号或空格分隔多个分组标签；清空并保存即可移除该设备分组。</p>
+            <div class="inline-form inline-form-groups">
+              <select id="selectGroupNode"></select>
+              <input id="inputNodeGroups" type="text" class="mono" placeholder="例：office, trusted" />
+              <button id="btnSaveNodeGroups" type="button" class="btn btn-primary btn-sm">保存分组</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>设备名称</th>
+                    <th>所属分组</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="nodeGroupsBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="routing-pane">
+            <div class="pane-header">
+              <h3>组级访问控制规则（group_acls）</h3>
+              <span class="badge badge-info">未命中默认允许</span>
+            </div>
+            <p class="field-help">源/目标分组填 <span class="mono">*</span> 表示匹配全部设备；端口留空表示任意端口，多个端口用逗号分隔（如 <span class="mono">22,443</span>）。</p>
+            <div class="inline-form inline-form-acl">
+              <input id="inputAclName" type="text" placeholder="规则名称" />
+              <input id="inputAclSrcGroup" type="text" class="mono" placeholder="源组 (*)" />
+              <input id="inputAclDstGroup" type="text" class="mono" placeholder="目标组 (*)" />
+              <input id="inputAclPorts" type="text" class="mono" placeholder="端口(空=任意)" />
+              <select id="selectAclAction">
+                <option value="deny">拒绝 (deny)</option>
+                <option value="allow">允许 (allow)</option>
+              </select>
+              <input id="inputAclPriority" type="number" min="0" max="65535" value="100" title="优先级（数字越小越优先）" />
+              <button id="btnAddGroupAcl" type="button" class="btn btn-primary btn-sm">添加 ACL</button>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>优先级</th>
+                    <th>名称</th>
+                    <th>源 → 目标</th>
+                    <th>端口</th>
+                    <th>动作</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="groupAclsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="sub-ca-revoke-bar">
+          <div class="pane-header">
+            <h3>子 CA 吊销列表（revoked_sub_cas）</h3>
+            <span id="revokedSubCaCountBadge" class="badge badge-neutral">已吊销: 0</span>
+          </div>
+          <div class="inline-form inline-form-subca">
+            <input id="inputRevokedSubCa" type="text" class="mono" placeholder="输入子 CA ID（如 sub-ca-branch-1）后点击吊销" />
+            <button id="btnAddRevokedSubCa" type="button" class="btn btn-danger btn-sm">吊销子 CA</button>
+          </div>
+          <div id="revokedSubCasList" class="pills-row"></div>
+        </div>
+      </section>
+
       <!-- Home Router Exit Node Control -->
       <section class="card span-5">
         <div class="card-header">

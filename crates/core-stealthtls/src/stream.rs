@@ -16,7 +16,7 @@ use crate::auth::{
     build_auth_session_id, derive_session_keys_hybrid, now_unix_sec, verify_auth_session_id,
     ReplayCache, DEFAULT_TIME_WINDOW_SEC,
 };
-use crate::padding::{MimicProfile, PaddingScheme};
+use crate::padding::{MimicProfile, PaddingScheme, FIRST_FLIGHT_JITTER_FRAMES};
 use crate::tls_frame::{
     build_chrome_client_hello_with_ek, build_server_hello, extract_key_share_mlkem768,
     generate_mlkem768_keypair, mlkem768_decaps, mlkem768_encaps, parse_client_hello,
@@ -323,6 +323,12 @@ impl StealthWriter {
             return Err(StealthTlsError::FrameTooLarge);
         }
         let seq = self.send_seq;
+        if kind != KIND_CLOSE && seq < FIRST_FLIGHT_JITTER_FRAMES as u64 {
+            let delay = self.padding.sample_iat_jitter();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+        }
         self.send_seq = self
             .send_seq
             .checked_add(1)

@@ -931,3 +931,261 @@ class DaemonManager:
         self.stop_managed_daemon(log_fn=log_fn)
         time.sleep(0.3)
         return self.start_daemon(log_fn=log_fn)
+
+
+# ---------------------------------------------------------------------------
+# Atomic UI settings persistence (data/ui_settings.json)
+# ---------------------------------------------------------------------------
+
+UI_SETTINGS_FILENAME = "ui_settings.json"
+DEFAULT_UI_SETTINGS: Dict[str, Any] = {
+    "last_network_name": "",
+    "last_exit_node": "direct",
+    "apply_routes": False,
+    "window_geometry": "",
+}
+
+
+def _atomic_write_utf8(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def load_ui_settings(data_dir: Path) -> Dict[str, Any]:
+    """Load ui_settings.json safely with BOM handling and corrupted backup."""
+    settings = dict(DEFAULT_UI_SETTINGS)
+    path = Path(data_dir) / UI_SETTINGS_FILENAME
+    if not path.is_file():
+        return settings
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("ui_settings.json 根节点不是对象")
+        for key in DEFAULT_UI_SETTINGS:
+            if key in parsed:
+                settings[key] = parsed[key]
+        settings["last_network_name"] = str(settings.get("last_network_name") or "")
+        settings["last_exit_node"] = str(settings.get("last_exit_node") or "direct")
+        settings["apply_routes"] = bool(settings.get("apply_routes", False))
+        settings["window_geometry"] = str(settings.get("window_geometry") or "")
+        return settings
+    except (OSError, json.JSONDecodeError, ValueError):
+        try:
+            corrupted = path.with_suffix(".json.corrupted")
+            os.replace(path, corrupted)
+        except OSError:
+            pass
+        return dict(DEFAULT_UI_SETTINGS)
+
+
+def save_ui_settings(data_dir: Path, settings: Dict[str, Any]) -> Path:
+    """Atomically persist ui_settings.json via .tmp + fsync + os.replace."""
+    merged = dict(DEFAULT_UI_SETTINGS)
+    for key in DEFAULT_UI_SETTINGS:
+        if key in settings:
+            merged[key] = settings[key]
+    merged["last_network_name"] = str(merged.get("last_network_name") or "")
+    merged["last_exit_node"] = str(merged.get("last_exit_node") or "direct")
+    merged["apply_routes"] = bool(merged.get("apply_routes", False))
+    merged["window_geometry"] = str(merged.get("window_geometry") or "")
+    path = Path(data_dir) / UI_SETTINGS_FILENAME
+    _atomic_write_utf8(path, json.dumps(merged, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# UAC Elevation helper
+# ---------------------------------------------------------------------------
+
+
+def _find_pythonw_exe(app_dir: Path) -> str:
+    candidates = [
+        app_dir / ".venv" / "Scripts" / "pythonw.exe",
+        Path(sys.executable).with_name("pythonw.exe"),
+        Path(sys.executable),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand.resolve())
+    return sys.executable
+
+
+def relaunch_as_admin(
+    app_dir: Optional[Path] = None,
+    daemon_manager: Optional[DaemonManager] = None,
+) -> Tuple[bool, str]:
+    """Stop managed daemon (force_all=True) and relaunch veilmesh_qt.py elevated via UAC."""
+    resolved_app_dir = Path(app_dir or Path(__file__).resolve().parent).resolve()
+    qt_script = resolved_app_dir / "veilmesh_qt.py"
+    if daemon_manager is not None:
+        daemon_manager.stop_managed_daemon(force_all=True)
+    else:
+        DaemonManager(app_dir=resolved_app_dir).stop_managed_daemon(force_all=True)
+
+    if sys.platform != "win32":
+        return False, "仅 Windows 支持 UAC 提权重启"
+
+    pythonw_exe = _find_pythonw_exe(resolved_app_dir)
+    params = f'"{qt_script}"'
+    try:
+        ret = ctypes.windll.shell32.ShellExecuteW(
+            None,
+            "runas",
+            pythonw_exe,
+            params,
+            str(resolved_app_dir),
+            1,
+        )
+    except Exception as exc:
+        return False, f"调用 UAC 提权失败：{exc}"
+
+    if int(ret) > 32:
+        return True, "已发起管理员权限重启请求"
+    return False, f"用户取消或 UAC 提权失败（返回值 {ret}）"
+
+
+# ---------------------------------------------------------------------------
+# Peer utilities: *.vm.local domain & non-blocking ping helper
+# ---------------------------------------------------------------------------
+
+_DOMAIN_INVALID_RE = re.compile(r"[^a-z0-9-]+")
+_PING_RTT_RE = re.compile(r"(?:平均|Average)\s*=\s*(\d+\s*ms)", re.IGNORECASE)
+_PING_SINGLE_RTT_RE = re.compile(r"(?:时间|time)[=<]\s*(\d+\s*ms)", re.IGNORECASE)
+
+
+def format_peer_vm_local_domain(peer: Dict[str, Any]) -> str:
+    """Return a clean `<name>.vm.local` hostname for a peer dict."""
+    raw_name = str(peer.get("name") or "").strip().lower()
+    slug = _DOMAIN_INVALID_RE.sub("-", raw_name).strip("-")
+    if not slug:
+        nid = str(peer.get("node_id") or "").strip().lower()
+        slug = nid[:8] if nid else "peer"
+    return f"{slug}.vm.local"
+
+
+def ping_peer_host(ip: str, count: int = 2, timeout_ms: int = 1500) -> Tuple[bool, str]:
+    """Run `ping -n <count> -w <timeout_ms> <ip>` without console window and decode safely."""
+    target = str(ip or "").strip()
+    if not target or target == "—":
+        return False, "该设备暂无可用虚拟 IP"
+    if re.search(r"[\s;&|`$]", target):
+        return False, f"无效的 IP 地址：{target}"
+
+    if sys.platform == "win32":
+        cmd = ["ping", "-n", str(int(count)), "-w", str(int(timeout_ms)), target]
+        kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "timeout": max(4, int(count) * 2 + 2),
+            "creationflags": CREATE_NO_WINDOW,
+        }
+    else:
+        cmd = ["ping", "-c", str(int(count)), "-W", str(max(1, int(timeout_ms) // 1000)), target]
+        kwargs = {"capture_output": True, "timeout": max(4, int(count) * 2 + 2)}
+
+    try:
+        res = subprocess.run(cmd, **kwargs)
+    except Exception as exc:
+        return False, f"Ping 异常：{exc}"
+
+    out = _decode_bytes(res.stdout or b"") + "\n" + _decode_bytes(res.stderr or b"")
+    if res.returncode == 0:
+        m = _PING_RTT_RE.search(out)
+        if m:
+            return True, f"Ping {target} 通畅 · 平均延迟 {m.group(1)}"
+        m_single = _PING_SINGLE_RTT_RE.search(out)
+        if m_single:
+            return True, f"Ping {target} 通畅 · 延迟 {m_single.group(1)}"
+        return True, f"Ping {target} 通畅"
+    return False, f"Ping {target} 超时或不可达"
+
+
+# ---------------------------------------------------------------------------
+# Sanitized diagnostics bundle exporter
+# ---------------------------------------------------------------------------
+
+_SCRUB_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"([?&;\s\"']?)(nk|sig|spk)\s*=\s*[^&\s\"',;]+", re.IGNORECASE), r"\1\2=[REDACTED]"),
+    (
+        re.compile(
+            r'("(?:nk|sig|spk|network_key|private_key|root_privkey|token|auth_token|access_token|secret|password)"\s*:\s*")([^"]*)(")',
+            re.IGNORECASE,
+        ),
+        r"\1[REDACTED]\3",
+    ),
+    (re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE), r"\1[REDACTED]"),
+    (re.compile(r"([A-Za-z]:\\Users\\)[^\\/\s\"']+"), r"\1<USER>"),
+    (re.compile(r"([A-Za-z]:/Users/)[^\\/\s\"']+"), r"\1<USER>"),
+    (re.compile(r"(/home/)[^/\s\"']+"), r"\1<USER>"),
+    (re.compile(r"(/Users/)[^/\s\"']+"), r"\1<USER>"),
+)
+
+_SENSITIVE_JSON_KEYS = frozenset(
+    {"nk", "sig", "spk", "network_key", "private_key", "root_privkey", "token", "auth_token", "access_token", "secret", "password"}
+)
+
+
+def sanitize_text(text: str) -> str:
+    """Scrub secrets (`nk=`, `sig=`, `spk=`, tokens) and user home paths from text."""
+    out = str(text)
+    try:
+        home_str = str(Path.home())
+        if home_str:
+            out = out.replace(home_str, "<HOME>")
+            out = out.replace(home_str.replace("\\", "/"), "<HOME>")
+    except Exception:
+        pass
+    for pattern, repl in _SCRUB_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+def _sanitize_obj(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        cleaned: Dict[str, Any] = {}
+        for k, v in obj.items():
+            if str(k).strip().lower() in _SENSITIVE_JSON_KEYS:
+                cleaned[k] = "[REDACTED]"
+            else:
+                cleaned[k] = _sanitize_obj(v)
+        return cleaned
+    if isinstance(obj, list):
+        return [_sanitize_obj(item) for item in obj]
+    if isinstance(obj, str):
+        return sanitize_text(obj)
+    return obj
+
+
+def export_sanitized_diagnostics(
+    status: Any,
+    routes: Any,
+    logs: Any,
+    out_dir: Path,
+) -> Path:
+    """Scrub sensitive fields & user home paths and atomically write diag-<timestamp>.txt."""
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    target = Path(out_dir) / f"diag-{ts}.txt"
+
+    status_json = json.dumps(_sanitize_obj(status if status is not None else {}), ensure_ascii=False, indent=2)
+    routes_json = json.dumps(_sanitize_obj(routes if routes is not None else []), ensure_ascii=False, indent=2)
+    if isinstance(logs, (list, tuple)):
+        logs_text = "\n".join(sanitize_text(str(line)) for line in logs)
+    else:
+        logs_text = sanitize_text(str(logs or ""))
+
+    content = (
+        f"VeilMesh 脱敏诊断包\n"
+        f"生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+        f"平台：{sys.platform}\n"
+        f"管理员权限：{'是' if is_admin() else '否'}\n"
+        f"\n=== 状态摘要 (/api/status，已脱敏) ===\n{status_json}\n"
+        f"\n=== 路由摘要 (/api/routes，已脱敏) ===\n{routes_json}\n"
+        f"\n=== 运行日志（已脱敏） ===\n{logs_text}\n"
+    )
+    _atomic_write_utf8(target, content)
+    return target

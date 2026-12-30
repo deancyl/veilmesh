@@ -244,6 +244,7 @@ pub struct StatusResponse {
     pub relayed_packets: u64,
     pub roamed_events: u64,
     pub relay_refused: u64,
+    pub acl_denied_packets: u64,
     pub lan_discovered_peers: u64,
     pub node_class: NodeClass,
     pub port_mapping: Option<PortMapping>,
@@ -419,6 +420,9 @@ fn sync_policy_to_plane_sync(
     doc: &PolicyDocument,
     revoked_ids: BTreeSet<NodeId>,
 ) {
+    if let Ok(mut pol) = plane.current_policy.try_write() {
+        *pol = Some(doc.clone());
+    }
     if let Ok(mut resolver) = plane.exit_resolver.try_write() {
         *resolver = build_exit_resolver(doc);
     }
@@ -468,6 +472,10 @@ async fn sync_policy_to_plane(
     doc: &PolicyDocument,
     revoked_ids: BTreeSet<NodeId>,
 ) {
+    {
+        let mut pol = plane.current_policy.write().await;
+        *pol = Some(doc.clone());
+    }
     {
         let mut resolver = plane.exit_resolver.write().await;
         *resolver = build_exit_resolver(doc);
@@ -1333,6 +1341,7 @@ impl DaemonState {
             relayed_packets: m.relayed_packets,
             roamed_events: m.roamed_events,
             relay_refused: m.relay_refused,
+            acl_denied_packets: m.acl_denied_packets,
             lan_discovered_peers: m.lan_discovered_peers,
             node_class,
             port_mapping,

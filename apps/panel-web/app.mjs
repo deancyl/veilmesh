@@ -1,4 +1,6 @@
 import {
+  addGroupAclRule,
+  addRevokedSubCa,
   addSplitRule,
   addSubnetRoute,
   buildPolicyDocument,
@@ -13,12 +15,15 @@ import {
   importRootKeyPairFromPkcs8,
   isEd25519Supported,
   parseInviteUri,
+  removeGroupAclRule,
+  removeRevokedSubCa,
   removeSplitRule,
   removeSubnetRoute,
   revokeNode,
   authorizeNode,
   setDefaultExit,
   setDnsPolicy,
+  setNodeGroups,
   setPerNodeExit,
   signInvite,
   signPolicyDocument,
@@ -1400,10 +1405,166 @@ function renderRoutingSection() {
   }
 }
 
+function renderGroupAclSection() {
+  const policy = state.policy;
+  if (!policy) return;
+  const groupSel = el("selectGroupNode");
+  if (groupSel) {
+    const prevVal = groupSel.value;
+    groupSel.textContent = "";
+    const revokedSet = new Set(policy.revoked_nodes);
+    for (const node of policy.nodes) {
+      if (revokedSet.has(node.node_id)) continue;
+      const opt = document.createElement("option");
+      opt.value = node.node_id;
+      opt.textContent = node.name;
+      groupSel.appendChild(opt);
+    }
+    if (prevVal && Array.from(groupSel.options).some((o) => o.value === prevVal)) {
+      groupSel.value = prevVal;
+    }
+  }
+
+  const nodeGroups = policy.node_groups && typeof policy.node_groups === "object" ? policy.node_groups : {};
+  const groupEntries = Object.entries(nodeGroups).filter(([, gs]) => Array.isArray(gs) && gs.length > 0);
+  const ngBadge = el("nodeGroupCountBadge");
+  if (ngBadge) ngBadge.textContent = `${groupEntries.length} 台已分组`;
+  const ngBody = el("nodeGroupsBody");
+  if (ngBody) {
+    ngBody.textContent = "";
+    if (groupEntries.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 3;
+      td.className = "node-sub";
+      td.textContent = "暂无设备分组，可在上方选择设备并保存标签。";
+      tr.appendChild(td);
+      ngBody.appendChild(tr);
+    } else {
+      for (const [nodeId, groups] of groupEntries) {
+        const tr = document.createElement("tr");
+        const tdName = document.createElement("td");
+        tdName.textContent = getNodeName(nodeId);
+        tdName.title = nodeId;
+        const tdGroups = document.createElement("td");
+        const wrap = document.createElement("div");
+        wrap.className = "roles-cell";
+        for (const g of groups) {
+          wrap.appendChild(makeBadge(g, "info"));
+        }
+        tdGroups.appendChild(wrap);
+        const tdAct = document.createElement("td");
+        const btnClear = document.createElement("button");
+        btnClear.type = "button";
+        btnClear.className = "btn btn-danger btn-sm";
+        btnClear.textContent = "清空";
+        btnClear.addEventListener("click", () => {
+          const next = setNodeGroups(state.policy, nodeId, []);
+          persistPolicy(next, `清空设备 ${getNodeName(nodeId)} 的分组标签`);
+        });
+        tdAct.appendChild(btnClear);
+        tr.appendChild(tdName);
+        tr.appendChild(tdGroups);
+        tr.appendChild(tdAct);
+        ngBody.appendChild(tr);
+      }
+    }
+  }
+
+  const groupAcls = Array.isArray(policy.group_acls) ? policy.group_acls : [];
+  const aclBadge = el("groupAclCountBadge");
+  if (aclBadge) aclBadge.textContent = `${groupAcls.length} 条`;
+  const aclBody = el("groupAclsBody");
+  if (aclBody) {
+    aclBody.textContent = "";
+    if (groupAcls.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "node-sub";
+      td.textContent = "暂无组级 ACL 规则（默认全部允许，且不改变旧版策略摘要）。";
+      tr.appendChild(td);
+      aclBody.appendChild(tr);
+    } else {
+      groupAcls.forEach((rule, idx) => {
+        const tr = document.createElement("tr");
+        const tdPri = document.createElement("td");
+        tdPri.className = "mono";
+        tdPri.textContent = String(rule.priority);
+        const tdName = document.createElement("td");
+        tdName.textContent = rule.name;
+        const tdPair = document.createElement("td");
+        tdPair.className = "mono";
+        tdPair.textContent = `${rule.src_group} → ${rule.dst_group}`;
+        const tdPorts = document.createElement("td");
+        tdPorts.className = "mono";
+        tdPorts.textContent = Array.isArray(rule.ports) && rule.ports.length > 0 ? rule.ports.join(",") : "任意";
+        const tdAction = document.createElement("td");
+        tdAction.appendChild(
+          makeBadge(rule.action === "deny" ? "拒绝" : "允许", rule.action === "deny" ? "danger" : "ok")
+        );
+        const tdAct = document.createElement("td");
+        const btnDel = document.createElement("button");
+        btnDel.type = "button";
+        btnDel.className = "btn btn-danger btn-sm";
+        btnDel.textContent = "删除";
+        btnDel.addEventListener("click", () => {
+          const next = removeGroupAclRule(state.policy, idx);
+          persistPolicy(next, `删除组级 ACL 规则 ${rule.name}`);
+        });
+        tdAct.appendChild(btnDel);
+        tr.appendChild(tdPri);
+        tr.appendChild(tdName);
+        tr.appendChild(tdPair);
+        tr.appendChild(tdPorts);
+        tr.appendChild(tdAction);
+        tr.appendChild(tdAct);
+        aclBody.appendChild(tr);
+      });
+    }
+  }
+
+  const revokedSubCas = Array.isArray(policy.revoked_sub_cas) ? policy.revoked_sub_cas : [];
+  const subBadge = el("revokedSubCaCountBadge");
+  if (subBadge) subBadge.textContent = `已吊销: ${revokedSubCas.length}`;
+  const subList = el("revokedSubCasList");
+  if (subList) {
+    subList.textContent = "";
+    if (revokedSubCas.length === 0) {
+      const hint = document.createElement("span");
+      hint.className = "field-help";
+      hint.textContent = "当前无已吊销子 CA。";
+      subList.appendChild(hint);
+    } else {
+      for (const id of revokedSubCas) {
+        const pill = document.createElement("span");
+        pill.className = "diag-pill warn";
+        const txt = document.createElement("span");
+        txt.className = "mono";
+        txt.textContent = id;
+        const btnRm = document.createElement("button");
+        btnRm.type = "button";
+        btnRm.className = "btn btn-sm";
+        btnRm.textContent = "移除";
+        btnRm.style.marginLeft = "6px";
+        btnRm.style.padding = "1px 6px";
+        btnRm.addEventListener("click", () => {
+          const next = removeRevokedSubCa(state.policy, id);
+          persistPolicy(next, `从吊销列表移除子 CA ${id}`);
+        });
+        pill.appendChild(txt);
+        pill.appendChild(btnRm);
+        subList.appendChild(pill);
+      }
+    }
+  }
+}
+
 function renderAll() {
   renderOverview();
   renderNodesTable();
   renderRoutingSection();
+  renderGroupAclSection();
   renderExitControls();
   renderCryptoPreview();
   renderDoctorReport();
@@ -1455,6 +1616,61 @@ function wireEvents() {
     } catch (err) {
       appendLog("error", `添加分流规则失败：${err.message}`);
       showBanner(`添加分流规则失败：${err.message}`, true);
+    }
+  });
+
+  el("btnSaveNodeGroups")?.addEventListener("click", () => {
+    if (!state.policy) return;
+    const nodeId = el("selectGroupNode")?.value;
+    const rawGroups = el("inputNodeGroups")?.value || "";
+    if (!nodeId) return;
+    try {
+      const next = setNodeGroups(state.policy, nodeId, rawGroups);
+      el("inputNodeGroups").value = "";
+      persistPolicy(next, `更新设备 ${getNodeName(nodeId)} 分组为「${rawGroups.trim() || "无"}」`);
+    } catch (err) {
+      appendLog("error", `保存设备分组失败：${err.message}`);
+      showBanner(`保存设备分组失败：${err.message}`, true);
+    }
+  });
+
+  el("btnAddGroupAcl")?.addEventListener("click", () => {
+    if (!state.policy) return;
+    const name = el("inputAclName").value.trim();
+    const src_group = el("inputAclSrcGroup").value.trim();
+    const dst_group = el("inputAclDstGroup").value.trim();
+    const portsRaw = el("inputAclPorts").value.trim();
+    const ports = portsRaw
+      ? portsRaw
+          .split(/[,，\s]+/)
+          .filter(Boolean)
+          .map((p) => Number(p))
+      : [];
+    const action = el("selectAclAction").value;
+    const priority = Number(el("inputAclPriority").value);
+    try {
+      const next = addGroupAclRule(state.policy, { name, src_group, dst_group, ports, action, priority });
+      el("inputAclName").value = "";
+      el("inputAclSrcGroup").value = "";
+      el("inputAclDstGroup").value = "";
+      el("inputAclPorts").value = "";
+      persistPolicy(next, `添加组级 ACL 规则 ${name} (${src_group} → ${dst_group}, ${action})`);
+    } catch (err) {
+      appendLog("error", `添加组级 ACL 规则失败：${err.message}`);
+      showBanner(`添加组级 ACL 规则失败：${err.message}`, true);
+    }
+  });
+
+  el("btnAddRevokedSubCa")?.addEventListener("click", () => {
+    if (!state.policy) return;
+    const subCaId = el("inputRevokedSubCa").value.trim();
+    try {
+      const next = addRevokedSubCa(state.policy, subCaId);
+      el("inputRevokedSubCa").value = "";
+      persistPolicy(next, `将子 CA ${subCaId} 加入吊销列表`);
+    } catch (err) {
+      appendLog("error", `吊销子 CA 失败：${err.message}`);
+      showBanner(`吊销子 CA 失败：${err.message}`, true);
     }
   });
 

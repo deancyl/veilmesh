@@ -6,7 +6,7 @@ pub mod tls_frame;
 pub use auth::{
     build_auth_session_id, derive_session_keys_hybrid, verify_auth_session_id, ReplayCache,
 };
-pub use padding::{MimicProfile, PaddingScheme};
+pub use padding::{MimicProfile, PaddingScheme, FIRST_FLIGHT_JITTER_FRAMES, MAX_IAT_JITTER_MS};
 pub use stream::{
     AcceptOutcome, StealthClientConfig, StealthReader, StealthServerConfig, StealthStream,
     StealthWriter, KIND_CLOSE, KIND_DATA, KIND_HANDSHAKE_MIMIC, KIND_PADDING,
@@ -532,6 +532,151 @@ mod tests {
         assert_eq!(
             fallback.server_flight_ranges,
             MimicProfile::default().server_flight_ranges
+        );
+    }
+
+    #[test]
+    fn iat_jitter_default_zero_and_clamped_to_40ms() {
+        let default_scheme = PaddingScheme::default();
+        assert_eq!(default_scheme.iat_jitter_ms, 0);
+        assert_eq!(default_scheme.clamped_iat_jitter_ms(), 0);
+        for _ in 0..32 {
+            assert_eq!(default_scheme.sample_iat_jitter(), std::time::Duration::ZERO);
+        }
+
+        let valid = PaddingScheme::default().with_iat_jitter_ms(15);
+        assert_eq!(valid.iat_jitter_ms, 15);
+        assert_eq!(valid.clamped_iat_jitter_ms(), 15);
+        for _ in 0..64 {
+            assert!(valid.sample_iat_jitter() <= std::time::Duration::from_millis(15));
+        }
+
+        let over_builder = PaddingScheme::default().with_iat_jitter_ms(250);
+        assert_eq!(over_builder.iat_jitter_ms, MAX_IAT_JITTER_MS);
+        assert_eq!(over_builder.clamped_iat_jitter_ms(), 40);
+
+        let over_raw = PaddingScheme {
+            iat_jitter_ms: 999,
+            ..PaddingScheme::default()
+        };
+        assert_eq!(over_raw.clamped_iat_jitter_ms(), 40);
+        for _ in 0..64 {
+            assert!(over_raw.sample_iat_jitter() <= std::time::Duration::from_millis(40));
+        }
+    }
+
+    #[tokio::test]
+    async fn first_flight_iat_jitter_preserves_data_integrity() {
+        let fallback = spawn_mock_real_site().await;
+        let (sk, pk) = gen_server_key();
+        let short_id = *b"vmjit001";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_cfg = StealthServerConfig::new(sk, short_id, fallback)
+            .with_mimic(MimicProfile::disabled());
+
+        let mut payload = vec![0u8; 2048];
+        OsRng.fill_bytes(&mut payload);
+        let expected = payload.clone();
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            match StealthStream::accept_or_fallback(tcp, &srv_cfg)
+                .await
+                .unwrap()
+            {
+                AcceptOutcome::Authenticated(mut s) => {
+                    let mut got = Vec::with_capacity(expected.len());
+                    while let Some(chunk) = s.recv_data().await.unwrap() {
+                        got.extend_from_slice(&chunk);
+                    }
+                    assert_eq!(got, expected);
+                }
+                AcceptOutcome::FallbackCompleted => panic!("expected authenticated stream"),
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let cli_cfg = StealthClientConfig {
+            server_name: "www.example.com".into(),
+            server_public_key: pk,
+            short_id,
+            padding: PaddingScheme {
+                initial_packets: 6,
+                min_chunk: 64,
+                max_chunk: 128,
+                pad_min: 16,
+                pad_max: 64,
+                iat_jitter_ms: 8,
+            },
+        };
+        let mut cli = StealthStream::connect_with_mimic(
+            client_tcp,
+            &cli_cfg,
+            &MimicProfile::disabled(),
+        )
+        .await
+        .unwrap();
+        // Multi-chunk first flight (>6 frames total) plus follow-up writes.
+        cli.send_data(&payload[..600]).await.unwrap();
+        cli.send_data(&payload[600..]).await.unwrap();
+        cli.send_close().await.unwrap();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn default_zero_iat_jitter_has_no_delay() {
+        let fallback = spawn_mock_real_site().await;
+        let (sk, pk) = gen_server_key();
+        let short_id = *b"vmjit000";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_cfg = StealthServerConfig::new(sk, short_id, fallback)
+            .with_mimic(MimicProfile::disabled());
+
+        let srv = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            match StealthStream::accept_or_fallback(tcp, &srv_cfg)
+                .await
+                .unwrap()
+            {
+                AcceptOutcome::Authenticated(mut s) => {
+                    let mut total = 0usize;
+                    while let Some(chunk) = s.recv_data().await.unwrap() {
+                        total += chunk.len();
+                    }
+                    assert_eq!(total, 6 * 128);
+                }
+                AcceptOutcome::FallbackCompleted => panic!("expected authenticated stream"),
+            }
+        });
+
+        let client_tcp = TcpStream::connect(addr).await.unwrap();
+        let cli_cfg = StealthClientConfig {
+            server_name: "www.example.com".into(),
+            server_public_key: pk,
+            short_id,
+            padding: PaddingScheme::default(),
+        };
+        let mut cli = StealthStream::connect_with_mimic(
+            client_tcp,
+            &cli_cfg,
+            &MimicProfile::disabled(),
+        )
+        .await
+        .unwrap();
+        let start = std::time::Instant::now();
+        for i in 0..6u8 {
+            cli.send_data(&vec![i; 128]).await.unwrap();
+        }
+        let elapsed = start.elapsed();
+        cli.send_close().await.unwrap();
+        srv.await.unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "default 0ms jitter unexpectedly slow: {elapsed:?}"
         );
     }
 }

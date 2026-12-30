@@ -21,6 +21,7 @@ import webbrowser
 from typing import Any, Callable, Dict, List, Optional
 
 from PySide6.QtCore import (
+    QByteArray,
     QObject,
     Qt,
     QTimer,
@@ -67,21 +68,39 @@ try:
         ApiError,
         DaemonManager,
         VeilMeshApiClient,
+        encode_short_invite_code,
+        export_sanitized_diagnostics,
         format_bytes,
         format_path_verdict,
+        format_peer_vm_local_domain,
         is_admin,
+        load_ui_settings,
+        ping_peer_host,
+        relaunch_as_admin,
         resolve_join_input,
+        save_ui_settings,
     )
+    from .qr_widget import QrCodeWidget
+    from .topology_widget import MetricsSparklineWidget, TopologyCanvas
 except ImportError:
     from client_api import (
         ApiError,
         DaemonManager,
         VeilMeshApiClient,
+        encode_short_invite_code,
+        export_sanitized_diagnostics,
         format_bytes,
         format_path_verdict,
+        format_peer_vm_local_domain,
         is_admin,
+        load_ui_settings,
+        ping_peer_host,
+        relaunch_as_admin,
         resolve_join_input,
+        save_ui_settings,
     )
+    from qr_widget import QrCodeWidget
+    from topology_widget import MetricsSparklineWidget, TopologyCanvas
 
 SINGLE_INSTANCE_KEY = "veilmesh-qt-client-v1"
 DEFAULT_API_PORT = 18920
@@ -324,8 +343,13 @@ class VeilMeshMainWindow(QMainWindow):
         self._raw_log_mode = False
         self._last_status: Dict[str, Any] = {}
         self._last_routes: Any = None
+        self._peers_snapshot: List[Dict[str, Any]] = []
         self._log_entries: List[str] = []
         self._exit_user_touched = False
+        self._ui_settings: Dict[str, Any] = load_ui_settings(self.daemon.data_dir)
+        self._saved_exit_node: str = str(self._ui_settings.get("last_exit_node") or "direct")
+        self._saved_apply_routes: bool = bool(self._ui_settings.get("apply_routes", False))
+        self._last_network_name: str = str(self._ui_settings.get("last_network_name") or "")
 
         self._signals = _WorkerSignals()
         self._signals.poll_done.connect(self._on_poll_done)
@@ -333,6 +357,7 @@ class VeilMeshMainWindow(QMainWindow):
         self._signals.log_line.connect(self.append_log)
 
         self._build_ui()
+        self._restore_ui_settings()
         self._tray: Optional[QSystemTrayIcon] = None
         if enable_tray and QSystemTrayIcon.isSystemTrayAvailable():
             self._build_tray()
@@ -420,6 +445,13 @@ class VeilMeshMainWindow(QMainWindow):
         hl.addWidget(self.badge_conn)
         hl.addWidget(self.badge_admin)
 
+        self.btn_elevate = QPushButton("启用虚拟网卡（提权重启）")
+        self.btn_elevate.setObjectName("WarnButton")
+        self.btn_elevate.setToolTip("以管理员权限重启客户端，以创建 WinTUN 虚拟网卡与系统路由")
+        self.btn_elevate.clicked.connect(self._on_elevate_clicked)
+        self.btn_elevate.setVisible(not self._admin_mode)
+        hl.addWidget(self.btn_elevate)
+
         self.btn_refresh = QPushButton("刷新")
         self.btn_refresh.clicked.connect(self._trigger_poll)
         hl.addWidget(self.btn_refresh)
@@ -494,6 +526,7 @@ class VeilMeshMainWindow(QMainWindow):
         # Tabs
         self.tabs = QTabWidget()
         self.tabs.addTab(self._build_join_tab(), "连接与入网")
+        self.tabs.addTab(self._build_topology_tab(), "拓扑与监控")
         self.tabs.addTab(self._build_peers_tab(), "设备与路由")
         self.tabs.addTab(self._build_logs_tab(), "实时日志")
         root.addWidget(self.tabs, 1)
@@ -514,13 +547,35 @@ class VeilMeshMainWindow(QMainWindow):
         self.input_join.textChanged.connect(self._on_join_text_changed)
         jl.addWidget(self.input_join)
 
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(10)
+
+        preview_text_col = QVBoxLayout()
+        preview_text_col.setSpacing(6)
         self.lbl_join_preview = QLabel("粘贴邀请码后将在此处实时解析并显示预览信息。")
         self.lbl_join_preview.setWordWrap(True)
         self.lbl_join_preview.setMinimumHeight(40)
         self.lbl_join_preview.setStyleSheet(
             "background-color: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 8px; color: #cbd5e1;"
         )
-        jl.addWidget(self.lbl_join_preview)
+        preview_text_col.addWidget(self.lbl_join_preview, 1)
+
+        self.lbl_short_code_preview = QLabel("")
+        self.lbl_short_code_preview.setWordWrap(True)
+        self.lbl_short_code_preview.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_short_code_preview.setVisible(False)
+        self.lbl_short_code_preview.setStyleSheet(
+            "background-color: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 6px 8px; "
+            "color: #7dd3fc; font-family: Consolas, monospace; font-size: 11px;"
+        )
+        preview_text_col.addWidget(self.lbl_short_code_preview)
+
+        self.qr_widget = QrCodeWidget(target_size=148)
+        self.qr_widget.setVisible(False)
+
+        preview_row.addLayout(preview_text_col, 1)
+        preview_row.addWidget(self.qr_widget, 0, Qt.AlignmentFlag.AlignTop)
+        jl.addLayout(preview_row)
 
         jbtn_row = QHBoxLayout()
         self.btn_join_submit = QPushButton("确认并加入网络")
@@ -572,11 +627,34 @@ class VeilMeshMainWindow(QMainWindow):
         scroll.setWidget(page)
         return scroll
 
+    def _build_topology_tab(self) -> QWidget:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(10)
+
+        self.topology_canvas = TopologyCanvas()
+        self.metrics_sparkline = MetricsSparklineWidget()
+        layout.addWidget(self.topology_canvas, 3)
+        layout.addWidget(self.metrics_sparkline, 2)
+        return page
+
     def _build_peers_tab(self) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(10)
+
+        peer_ctrl = QHBoxLayout()
+        self.btn_copy_domain = QPushButton("复制 *.vm.local 域名")
+        self.btn_copy_domain.clicked.connect(self._on_copy_peer_domain)
+        self.btn_ping_peer = QPushButton("一键 Ping 测速")
+        self.btn_ping_peer.clicked.connect(self._on_ping_selected_peer)
+        self.lbl_peer_action_status = QLabel("选中上方设备后可复制内网域名或执行 Ping 测速")
+        self.lbl_peer_action_status.setStyleSheet("color: #94a3b8;")
+        peer_ctrl.addWidget(self.btn_copy_domain)
+        peer_ctrl.addWidget(self.btn_ping_peer)
+        peer_ctrl.addWidget(self.lbl_peer_action_status, 1)
 
         self.table_peers = QTableWidget(0, 6)
         self.table_peers.setHorizontalHeaderLabels(["设备名称", "节点 ID", "虚拟 IPv4", "角色", "延迟 (RTT)", "状态"])
@@ -584,6 +662,7 @@ class VeilMeshMainWindow(QMainWindow):
         self.table_peers.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.table_peers.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         layout.addWidget(self.table_peers, 2)
+        layout.addLayout(peer_ctrl)
 
         route_box = QGroupBox("当前路由表摘要（只读）")
         rl = QVBoxLayout(route_box)
@@ -614,11 +693,21 @@ class VeilMeshMainWindow(QMainWindow):
         self.btn_copy_logs.clicked.connect(self._copy_all_logs)
         self.btn_toggle_raw = QPushButton("切换：原始状态 JSON")
         self.btn_toggle_raw.clicked.connect(self._toggle_log_mode)
+        self.btn_export_diag = QPushButton("导出脱敏诊断包")
+        self.btn_export_diag.clicked.connect(self._on_export_diagnostics)
         ctrl.addWidget(self.chk_pause_scroll)
         ctrl.addWidget(self.btn_copy_logs)
         ctrl.addWidget(self.btn_toggle_raw)
+        ctrl.addWidget(self.btn_export_diag)
         ctrl.addStretch(1)
         layout.addLayout(ctrl)
+
+        self.lbl_diag_path = QLabel("")
+        self.lbl_diag_path.setWordWrap(True)
+        self.lbl_diag_path.setVisible(False)
+        self.lbl_diag_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.lbl_diag_path.setStyleSheet("color: #6ee7b7; font-size: 11px;")
+        layout.addWidget(self.lbl_diag_path)
 
         self.txt_logs = QPlainTextEdit()
         self.txt_logs.setReadOnly(True)
@@ -671,7 +760,37 @@ class VeilMeshMainWindow(QMainWindow):
         ):
             self.bring_to_front()
 
+    def _restore_ui_settings(self) -> None:
+        geom_b64 = str(self._ui_settings.get("window_geometry") or "")
+        if geom_b64:
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(geom_b64.encode("ascii")))
+            except Exception:
+                pass
+        if self._saved_apply_routes:
+            self.chk_apply_routes.setChecked(True)
+        if self._last_network_name:
+            self.lbl_join_status.setText(f"上次加入：{self._last_network_name}")
+            self.lbl_join_status.setStyleSheet("color: #94a3b8;")
+
+    def _persist_ui_settings(self) -> None:
+        try:
+            geom_b64 = bytes(self.saveGeometry().toBase64()).decode("ascii")
+        except Exception:
+            geom_b64 = str(self._ui_settings.get("window_geometry") or "")
+        self._ui_settings = {
+            "last_network_name": self._last_network_name,
+            "last_exit_node": str(self.combo_exit.currentData() or self._saved_exit_node or "direct"),
+            "apply_routes": bool(self.chk_apply_routes.isChecked()),
+            "window_geometry": geom_b64,
+        }
+        try:
+            save_ui_settings(self.daemon.data_dir, self._ui_settings)
+        except OSError:
+            pass
+
     def closeEvent(self, event: Any) -> None:
+        self._persist_ui_settings()
         if not self._allow_quit and self._tray is not None and self._tray.isVisible():
             event.ignore()
             self.hide()
@@ -687,6 +806,7 @@ class VeilMeshMainWindow(QMainWindow):
 
     @Slot()
     def quit_with_daemon(self) -> None:
+        self._persist_ui_settings()
         self._allow_quit = True
         self._poll_timer.stop()
         self.append_log("正在彻底退出 VeilMesh 并强制停止后台服务…")
@@ -896,6 +1016,7 @@ class VeilMeshMainWindow(QMainWindow):
             self.lbl_exit_status.setText("当前：仅设备互通（直连）")
 
         # Update peers table
+        self._peers_snapshot = [p for p in peers if isinstance(p, dict)]
         self.table_peers.setRowCount(len(peers))
         for row, p in enumerate(peers):
             if not isinstance(p, dict):
@@ -909,6 +1030,14 @@ class VeilMeshMainWindow(QMainWindow):
             online_str = "在线" if p.get("online") else "离线"
             for col, val in enumerate((name, nid[:16] + ("…" if len(nid) > 16 else ""), pv4, roles, rtt_str, online_str)):
                 self.table_peers.setItem(row, col, QTableWidgetItem(val))
+
+        # Update topology & sparkline charts
+        self.topology_canvas.update_topology(status)
+        self.metrics_sparkline.push_sample(
+            diag["rtt_ms"],
+            status.get("tx_bytes"),
+            status.get("rx_bytes"),
+        )
 
         # Routes summary
         if routes is not None:
@@ -928,6 +1057,9 @@ class VeilMeshMainWindow(QMainWindow):
             self.lbl_join_preview.setStyleSheet(
                 "background-color: #0b1220; border: 1px solid #334155; border-radius: 6px; padding: 8px; color: #cbd5e1;"
             )
+            self.lbl_short_code_preview.setVisible(False)
+            self.qr_widget.clear_qr()
+            self.qr_widget.setVisible(False)
             return
         try:
             parsed = resolve_join_input(raw)
@@ -945,11 +1077,19 @@ class VeilMeshMainWindow(QMainWindow):
             self.lbl_join_preview.setStyleSheet(
                 f"background-color: #0b1220; border: 1px solid {border}; border-radius: 6px; padding: 8px; color: {color};"
             )
+            short_code = raw if parsed.get("from_short_code") else encode_short_invite_code(parsed["uri"])
+            self.lbl_short_code_preview.setText(f"短码 (VM1-)：{short_code}")
+            self.lbl_short_code_preview.setVisible(True)
+            self.qr_widget.setVisible(True)
+            self.qr_widget.set_content(short_code)
         except ValueError as exc:
             self.lbl_join_preview.setText(f"格式有误：{exc}")
             self.lbl_join_preview.setStyleSheet(
                 "background-color: #0b1220; border: 1px solid #d97706; border-radius: 6px; padding: 8px; color: #fcd34d;"
             )
+            self.lbl_short_code_preview.setVisible(False)
+            self.qr_widget.clear_qr()
+            self.qr_widget.setVisible(False)
 
     def _on_join_clear(self) -> None:
         self.input_join.clear()
@@ -972,6 +1112,7 @@ class VeilMeshMainWindow(QMainWindow):
             try:
                 resp = self.api.post_join(parsed["uri"])
                 net_label = resp.get("network_name") or parsed["preview"]["network_name"]
+                self._last_network_name = str(net_label)
                 self._signals.action_done.emit("join", True, f"已成功加入网络：{net_label}")
             except ApiError as exc:
                 self._signals.action_done.emit("join", False, f"入网失败：{exc}")
@@ -1036,6 +1177,91 @@ class VeilMeshMainWindow(QMainWindow):
         webbrowser.open(f"{self.api.base_url}/#admin")
         self.append_log(f"已在浏览器打开高级管理台：{self.api.base_url}/#admin")
 
+    @Slot()
+    def _on_elevate_clicked(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "提权重启",
+            "将以管理员权限重启 VeilMesh 客户端，并先停止当前托管的后台服务。\n\n确定继续吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self._persist_ui_settings()
+        ok, msg = relaunch_as_admin(app_dir=self.daemon.app_dir, daemon_manager=self.daemon)
+        self.append_log(msg)
+        if ok:
+            self._allow_quit = True
+            self._poll_timer.stop()
+            if self._tray is not None:
+                self._tray.hide()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+        else:
+            QMessageBox.warning(self, "提权重启未完成", msg)
+
+    def _selected_peer(self) -> Optional[Dict[str, Any]]:
+        row = self.table_peers.currentRow()
+        if 0 <= row < len(self._peers_snapshot):
+            return self._peers_snapshot[row]
+        if self._peers_snapshot:
+            return self._peers_snapshot[0]
+        return None
+
+    @Slot()
+    def _on_copy_peer_domain(self) -> None:
+        peer = self._selected_peer()
+        if peer is None:
+            self.lbl_peer_action_status.setText("请先在列表中选择一台设备")
+            return
+        domain = format_peer_vm_local_domain(peer)
+        QApplication.clipboard().setText(domain)
+        self.lbl_peer_action_status.setText(f"已复制内网域名：{domain}")
+        self.lbl_peer_action_status.setStyleSheet("color: #6ee7b7;")
+        self.append_log(f"已复制设备域名：{domain}")
+
+    @Slot()
+    def _on_ping_selected_peer(self) -> None:
+        peer = self._selected_peer()
+        if peer is None:
+            self.lbl_peer_action_status.setText("请先在列表中选择一台设备")
+            return
+        ip = str(peer.get("virtual_ipv4") or peer.get("ipv4") or "").strip()
+        if not ip or ip == "—":
+            self.lbl_peer_action_status.setText("该设备暂无虚拟 IPv4 地址")
+            return
+        self.btn_ping_peer.setEnabled(False)
+        self.lbl_peer_action_status.setText(f"正在 Ping {ip} …")
+        self.lbl_peer_action_status.setStyleSheet("color: #7dd3fc;")
+
+        def job() -> None:
+            ok, msg = ping_peer_host(ip, count=2, timeout_ms=1500)
+            self._signals.action_done.emit("ping", ok, msg)
+
+        self._run_bg(job)
+
+    @Slot()
+    def _on_export_diagnostics(self) -> None:
+        try:
+            saved = export_sanitized_diagnostics(
+                self._last_status,
+                self._last_routes,
+                self._log_entries,
+                self.daemon.data_dir,
+            )
+            msg = f"已导出脱敏诊断包：{saved}"
+            self.lbl_diag_path.setText(msg)
+            self.lbl_diag_path.setVisible(True)
+            self.append_log(msg)
+        except OSError as exc:
+            msg = f"导出脱敏诊断包失败：{exc}"
+            self.lbl_diag_path.setText(msg)
+            self.lbl_diag_path.setStyleSheet("color: #fca5a5; font-size: 11px;")
+            self.lbl_diag_path.setVisible(True)
+            self.append_log(msg)
+
     @Slot(str, bool, str)
     def _on_action_done(self, action: str, ok: bool, message: str) -> None:
         self.append_log(message)
@@ -1043,9 +1269,18 @@ class VeilMeshMainWindow(QMainWindow):
             self.btn_join_submit.setEnabled(True)
             self.lbl_join_status.setText(message)
             self.lbl_join_status.setStyleSheet("color: #6ee7b7;" if ok else "color: #fca5a5;")
+            if ok:
+                self._persist_ui_settings()
         elif action == "exit":
             self.btn_apply_exit.setEnabled(True)
             self.lbl_exit_status.setText(message)
+            if ok:
+                self._persist_ui_settings()
+        elif action == "ping":
+            self.btn_ping_peer.setEnabled(True)
+            self.lbl_peer_action_status.setText(message)
+            self.lbl_peer_action_status.setStyleSheet("color: #6ee7b7;" if ok else "color: #fca5a5;")
+            return
         if ok:
             self._trigger_poll()
 

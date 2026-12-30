@@ -4,6 +4,45 @@
 
 ---
 
+## v0.1.10（2026-12-30）—— PySide6 原生客户端 Beta、子 CA/组级 ACL、OpenWrt 体检与对抗混沌验证
+
+> **一句话总结**：Windows 原生 Python/Qt 客户端正式从 Alpha 雏形迈入 **Beta 实用版**（一键 UAC 提权、拓扑画布、延迟折线图、纯 Python QR 码、Ping 测速与脱敏排障包）；同步补齐 **子 CA 委托/吊销与组级 ACL**、**OpenWrt `wan-recheck` 与 LuCI 一键体检**、**StealthTLS 首 6 帧微抖动**、**`VMTOP1` 防伪与 TTL 钳制**，并通过 **WSL2 4 项极端对抗混沌测试（4/4 PASS）**，且完整重写了 `README.md`。
+
+### 一、大白话解读：这版升级了什么？背后的技术怎么做？
+
+1. **Windows PySide6 原生桌面客户端升级 Beta**
+   - **白话**：不用再每次手动右键「以管理员身份运行」了——顶部直接给了 **「启用虚拟网卡（提权重启）」** 按钮（点一下弹 UAC 切管理员模式）；新增 **「拓扑与监控」** 页，直接看绿实线直连、黄虚线国内中继、灰虚线境外打洞服以及最近 60 个采样点的延迟/速率曲线；自动记住上次出口偏好和窗口位置，设备列表可一键复制 `*.vm.local` 或异步 Ping 测速，日志页支持一键导出自动脱敏的排障包。
+   - **技术细节**：新增 `apps/desktop-win/{topology_widget.py, qr_widget.py}`，升级 `client_api.py` 与 `veilmesh_qt.py`（零新增第三方依赖）；原子持久化 `data/ui_settings.json`（`.tmp` + `fsync` + `os.replace` + `.corrupted` 保护）；纯 Python ISO/IEC 18004 QR 生成器与 `apps/panel-web/qrcode.mjs` 逐比特对齐；`export_sanitized_diagnostics` 自动抹除 `nk=`、`sig=`、`spk=`、Token 与用户路径。
+2. **P2P 安全漏洞加固与运行时 `udphop` 目标端口**
+   - **白话**：修掉了三个可能被恶意节点钻空子的口子：一是防止伪造拓扑广播欺骗路由或塞入海量假邻居，二是把中继转发的最大跳数锁死在 4 跳防放大成环，三是让组级 ACL 真的在收发包时生效拦下禁止访问的端口。
+   - **技术细节**：`crates/node-daemon/src/{runtime.rs, state.rs}` 新增 `MAX_TOPOLOGY_NEIGHBORS = 32` 与 `VMTOP1` 源身份防伪（拒绝 `origin == local_node_id`、拒绝 1-hop `origin != sender_node`、拒绝覆盖已直连活跃邻居）；新增 `MAX_RELAY_TTL = 4`（超限丢弃并计入 `relay_refused`）；新增 `extract_ipv4_dst_port`、`current_policy` 同步与 `acl_denied_packets`（在 `handle_tun_outbound` 与 `handle_udp_inbound` 执行 `evaluate_group_acl`）；`resolve_peer_send_addr` 接入 `active_hop_target`。
+3. **StealthTLS v2 首 6 帧有界 IAT 微抖动**
+   - **白话**：在连接刚建立的前 6 个数据包里加一点随机微停顿，打乱固定发包时间间隔特征，稳态传大文件完全不减速。
+   - **技术细节**：`crates/core-stealthtls/src/{padding.rs, stream.rs, lib.rs}` 新增 `MAX_IAT_JITTER_MS = 40`、`FIRST_FLIGHT_JITTER_FRAMES = 6` 与 `PaddingScheme::iat_jitter_ms`（默认 `0ms` 向后兼容）。
+4. **境内管理面板：子 CA 授权/吊销与组级 ACL**
+   - **白话**：管理员现在可以把设备分组（例如「家里」「手机」「办公」），按优先级设置哪组能访问哪组的哪些端口；同时支持签发带有效期的子 CA 和单独吊销子 CA，不用为了一个小权限变更重建根密钥。
+   - **技术细节**：`crates/core-identity/src/{keys.rs, policy.rs, lib.rs}` 新增 `SubCaCert`（`issue_sub_ca` / `verify`，校验有效期与 `veilmesh-sub-ca-v1` 域签名）、`GroupAclRule` 与 `PolicyDocument::evaluate_group_acl`；新字段均采用 `skip_serializing_if` 空省略，100% 兼容旧版策略 Ed25519 签名摘要；`apps/panel-web/` 新增分组/ACL/子 CA 吊销管理卡片。
+5. **OpenWrt 透明出口打磨与 LuCI 一键体检**
+   - **白话**：宽带重拨（WAN 重连）后防火墙规则万一被冲掉，可以幂等自愈补回且绝不碰 OpenClash / Tailscale 的规则；LuCI 概览页现在也能直接看节点角色、中继转发、局域网自发现、拒转计数、UPnP 映射、基因动作树和端口跳跃状态，并点一下做共存体检。
+   - **技术细节**：`openwrt/veilmesh-fw4.sh` 新增幂等 `wan-recheck`（支持 `--dry-run`）与 `--exclude-lan-cidr`；`openwrt/luci-app-veilmesh/root/www/luci-static/resources/view/veilmesh/overview.js` 补全 `v0.1.9+` 状态展示与「一键体检 fw4 / OpenClash 共存」RPC 按钮。
+6. **完整重写 `README.md`**
+   - 同步至最新架构、10 个 Rust Crate、PySide6 客户端、OpenWrt `.ipk` 安装、VPS 部署与诚实验证矩阵总览。
+
+### 二、实测验证汇总
+
+- **Rust Workspace (`cargo test --workspace`)**：**186 passed, 0 failed, 1 ignored**，0 Rust warnings（含 `core-identity` 13/13、`core-stealthtls` 13/13、`node-daemon` 19+28）。
+- **Web 前端 (`node --test`)**：**26/26 passed, 0 failed**。
+- **Windows PySide6 Beta 客户端 (`QT_QPA_PLATFORM=offscreen`)**：**21/21 passed, 0 failed**（含与 JS `qrcode.mjs` 逐比特二维码互操作）。
+- **WSL2 4 项极端对抗与混沌测试 (`sandbox/test-adversarial-p2p-dpi.sh`)**：**PASS=4 FAIL=0**
+  - Adv-1 双中继 `kill -9` 故障切换：自动切换至存活中继，稳态 `10/10` ICMP `0%` 丢包（`avg=0.902ms`）
+  - Adv-2 极端弱网（`150ms ±40ms / 8% 丢包 / 5% 乱序`）：`128 KiB` TCP 校验一致（`FNV=d3549dc5`），`8/10` ICMP
+  - Adv-3 伪造信标注入与零中转硬约束：64 个篡改/截断/重放 `LanBeacon` 全拒收（`lan_discovered_peers=0`、`health=200`）
+  - Adv-4 严格统计 DPI 审计：**PASS=14 FAIL=0**（`TCP_HITS=0`、`UDP_HITS=0`、香农熵 `7.9803`、`distinct=79`）
+- **WSL2 OpenWrt `nftables` / OpenClash 共存 (`sandbox/test-nftables-openclash.sh`)**：**PASS=22 FAIL=0**。
+- **隐私脱敏门禁 (`scripts/privacy-scan.ps1`)**：已清理 `test_qt_client.py` 中 3 处模拟用户路径，干净暂存仓 **`PRIVACY_HITS=0`**。
+
+---
+
 ## v0.1.9（2026-12-29）—— 去中心化 P2P 全角度闭环（离线局域网自发现、UPnP/NAT-PMP、真实多跳国内中继、快连后升与漫游根治）
 
 > **一句话总结**：把「去中心化、境外节点仅协助打洞」从进程内单测彻底推进到 **WSL2 6 场景真实多进程内核沙箱 6/6 全绿**——断掉境外服务器同局域网也能 1 秒自发现直连、双硬随机对称 NAT 经 `VMTOP1` Gossip 自动借道国内普通节点（**境外 VPS 数据面增量 `0B`**）、离线 VPS 下直连恢复自动无感升回直连，并抓出且根治了 **4 个 Linux `nf_conntrack` / 切网漫游真 Bug**。

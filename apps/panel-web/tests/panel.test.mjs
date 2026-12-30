@@ -5,6 +5,8 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  addGroupAclRule,
+  addRevokedSubCa,
   addSplitRule,
   addSubnetRoute,
   authorizeNode,
@@ -26,12 +28,15 @@ import {
   importRootKeyPairFromPkcs8,
   isEd25519Supported,
   parseInviteUri,
+  removeGroupAclRule,
+  removeRevokedSubCa,
   removeSplitRule,
   removeSubnetRoute,
   resolveExitFor,
   revokeNode,
   setDefaultExit,
   setDnsPolicy,
+  setNodeGroups,
   setPerNodeExit,
   signInvite,
   signPolicyDocument,
@@ -771,4 +776,134 @@ test("VM1 short invite code round-trip preserves exact veilmesh://join URI and r
   assert.throws(() => decodeShortInviteCode(badCrc), /校验失败|篡改/);
   // Reject truncated
   assert.throws(() => decodeShortInviteCode(shortCode.slice(0, 20)), /格式错误/);
+});
+
+test("node_groups, group_acls, and revoked_sub_cas CRUD, digest compat, and UI hooks", async (t) => {
+  let doc = buildPolicyDocument({
+    network_id: NET_ID,
+    epoch: 1,
+    issued_at: 1700000000,
+    nodes: [{ node_id: NODE_OPENWRT, x25519_pub: X_PUB_1, name: "openwrt", roles: ["exit_node"] }],
+  });
+
+  // Empty extension fields must be omitted for backward-compatible signing digest.
+  assert.equal("node_groups" in doc, false);
+  assert.equal("group_acls" in doc, false);
+  assert.equal("revoked_sub_cas" in doc, false);
+  const emptyJson = canonicalPolicyJson(doc);
+  assert.ok(!emptyJson.includes("node_groups"));
+  assert.ok(!emptyJson.includes("group_acls"));
+  assert.ok(!emptyJson.includes("revoked_sub_cas"));
+
+  // Node groups assign/dedupe/clear
+  doc = setNodeGroups(doc, NODE_OPENWRT.toUpperCase(), "home-lan, nas, home-lan");
+  assert.deepEqual(doc.node_groups, { [NODE_OPENWRT]: ["home-lan", "nas"] });
+  doc = setNodeGroups(doc, NODE_OPENWRT, "");
+  assert.equal("node_groups" in doc, false);
+  doc = setNodeGroups(doc, NODE_OPENWRT, ["home-lan", "nas"]);
+
+  // Group ACL CRUD, priority sorting & validation
+  doc = addGroupAclRule(doc, {
+    name: "deny-guest-home",
+    src_group: "guest",
+    dst_group: "home-lan",
+    ports: [],
+    action: "deny",
+    priority: 100,
+  });
+  doc = addGroupAclRule(doc, {
+    name: "allow-guest-https",
+    src_group: "guest",
+    dst_group: "nas",
+    ports: [443, 8443, 443],
+    action: "allow",
+    priority: 10,
+  });
+  assert.deepEqual(
+    doc.group_acls.map((r) => r.priority),
+    [10, 100]
+  );
+  assert.deepEqual(doc.group_acls[0].ports, [443, 8443]);
+  assert.throws(
+    () =>
+      addGroupAclRule(doc, {
+        name: "bad-action",
+        src_group: "*",
+        dst_group: "*",
+        ports: [],
+        action: "drop",
+        priority: 1,
+      }),
+    /action/
+  );
+  assert.throws(
+    () =>
+      addGroupAclRule(doc, {
+        name: "bad-port",
+        src_group: "*",
+        dst_group: "*",
+        ports: [70000],
+        action: "deny",
+        priority: 1,
+      }),
+    /ports/
+  );
+
+  doc = removeGroupAclRule(doc, 1);
+  assert.equal(doc.group_acls.length, 1);
+
+  // Revoked sub-CAs add/sort/remove
+  doc = addRevokedSubCa(doc, "sub-ca-z");
+  doc = addRevokedSubCa(doc, "sub-ca-a");
+  doc = addRevokedSubCa(doc, "sub-ca-z");
+  assert.deepEqual(doc.revoked_sub_cas, ["sub-ca-a", "sub-ca-z"]);
+  assert.throws(() => addRevokedSubCa(doc, "   "), /不能为空/);
+  doc = removeRevokedSubCa(doc, "sub-ca-a");
+  assert.deepEqual(doc.revoked_sub_cas, ["sub-ca-z"]);
+
+  // UI hooks exist in index.html & app.mjs
+  const html = fs.readFileSync(path.join(PANEL_ROOT, "index.html"), "utf8");
+  const app = fs.readFileSync(path.join(PANEL_ROOT, "app.mjs"), "utf8");
+  assert.ok(html.includes("设备分组与组级 ACL 权限管控"));
+  assert.ok(html.includes("子 CA 吊销列表"));
+  for (const id of [
+    "selectGroupNode",
+    "inputNodeGroups",
+    "btnSaveNodeGroups",
+    "nodeGroupsBody",
+    "inputAclName",
+    "inputAclSrcGroup",
+    "inputAclDstGroup",
+    "inputAclPorts",
+    "selectAclAction",
+    "inputAclPriority",
+    "btnAddGroupAcl",
+    "groupAclsBody",
+    "inputRevokedSubCa",
+    "btnAddRevokedSubCa",
+    "revokedSubCasList",
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `Missing group ACL / sub-CA DOM id: ${id}`);
+  }
+  assert.ok(app.includes("setNodeGroups"));
+  assert.ok(app.includes("addGroupAclRule"));
+  assert.ok(app.includes("addRevokedSubCa"));
+
+  // Signing covers populated fields
+  const supported = await isEd25519Supported();
+  if (!supported) {
+    t.skip("Current Node.js WebCrypto runtime does not support Ed25519");
+    return;
+  }
+  const root = await generateRootKeyPair({ extractable: true });
+  const signed = await signPolicyDocument(root, doc);
+  assert.equal(await verifySignedPolicyDocument(root.publicKeyHex, signed, { minEpochExclusive: 0 }), true);
+  const tampered = {
+    ...signed,
+    document: { ...signed.document, revoked_sub_cas: [] },
+  };
+  await assert.rejects(
+    () => verifySignedPolicyDocument(root.publicKeyHex, tampered, { minEpochExclusive: 0 }),
+    /签名验证失败/
+  );
 });

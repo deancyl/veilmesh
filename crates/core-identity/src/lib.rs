@@ -5,10 +5,10 @@ pub mod policy;
 
 pub use invite::{sign_invite, InviteUri};
 pub use ip::{Ipv4Cidr, VirtualAddrs};
-pub use keys::{verify_ed25519, NetworkId, NodeId, NodeKeyPair, RootKeyPair};
+pub use keys::{verify_ed25519, NetworkId, NodeId, NodeKeyPair, RootKeyPair, SubCaCert};
 pub use policy::{
-    DnsPolicy, ExitMode, ExitPolicy, NodeEntry, NodeRole, PolicyDocument, SignedPolicyDocument,
-    SplitRouteRule, SubnetRouteRule,
+    DnsPolicy, ExitMode, ExitPolicy, GroupAclRule, NodeEntry, NodeRole, PolicyDocument,
+    SignedPolicyDocument, SplitRouteRule, SubnetRouteRule,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -27,6 +27,10 @@ pub enum IdentityError {
     StaleEpoch { got: u64, min_exclusive: u64 },
     #[error("invite expired at {expiry_sec} (now {now_sec})")]
     InviteExpired { expiry_sec: u64, now_sec: u64 },
+    #[error("sub-CA certificate expired at {expires_at} (now {now_sec})")]
+    SubCaExpired { expires_at: u64, now_sec: u64 },
+    #[error("invalid sub-CA validity window: expires_at ({expires_at}) must be > issued_at ({issued_at})")]
+    InvalidSubCaValidity { issued_at: u64, expires_at: u64 },
     #[error("invalid invite URI: {0}")]
     InvalidInviteUri(String),
     #[error("serialization error: {0}")]
@@ -212,6 +216,177 @@ mod tests {
         tampered_split.document.split_rules[0].priority = 1;
         assert!(matches!(
             tampered_split.verify(&root.public_key(), 1),
+            Err(IdentityError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn sub_ca_sign_verify_expiry_and_tamper() {
+        let root = RootKeyPair::generate();
+        let wrong_root = RootKeyPair::generate();
+        let sub_key = NodeKeyPair::generate();
+
+        // Invalid validity window must be rejected on issue.
+        assert!(matches!(
+            root.issue_sub_ca("branch-bad", sub_key.ed25519_public(), 1000, 1000, vec!["office".into()]),
+            Err(IdentityError::InvalidSubCaValidity {
+                issued_at: 1000,
+                expires_at: 1000
+            })
+        ));
+        assert!(matches!(
+            root.issue_sub_ca("branch-bad", sub_key.ed25519_public(), 2000, 1000, vec!["office".into()]),
+            Err(IdentityError::InvalidSubCaValidity {
+                issued_at: 2000,
+                expires_at: 1000
+            })
+        ));
+
+        let cert = root
+            .issue_sub_ca(
+                "sub-ca-branch-1",
+                sub_key.ed25519_public(),
+                1_700_000_000,
+                1_700_003_600,
+                vec!["branch".into(), "guest".into()],
+            )
+            .expect("issue sub-ca");
+
+        assert!(cert.verify(&root.public_key(), 1_700_000_000).is_ok());
+        assert!(cert.verify(&root.public_key(), 1_700_003_600).is_ok());
+
+        // Expiry check (now_sec > expires_at).
+        assert!(matches!(
+            cert.verify(&root.public_key(), 1_700_003_601),
+            Err(IdentityError::SubCaExpired {
+                expires_at: 1_700_003_600,
+                now_sec: 1_700_003_601
+            })
+        ));
+
+        // Wrong root public key must fail verification.
+        assert!(matches!(
+            cert.verify(&wrong_root.public_key(), 1_700_000_100),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        // Tampering any field must fail signature verification.
+        let mut tampered_id = cert.clone();
+        tampered_id.sub_ca_id = "sub-ca-evil".into();
+        assert!(matches!(
+            tampered_id.verify(&root.public_key(), 1_700_000_100),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut tampered_groups = cert.clone();
+        tampered_groups.allowed_groups.push("admin".into());
+        assert!(matches!(
+            tampered_groups.verify(&root.public_key(), 1_700_000_100),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut tampered_expiry = cert.clone();
+        tampered_expiry.expires_at += 100;
+        assert!(matches!(
+            tampered_expiry.verify(&root.public_key(), 1_700_000_100),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        // Invalid validity window directly on deserialized/tampered cert.
+        let mut invalid_window = cert.clone();
+        invalid_window.issued_at = invalid_window.expires_at;
+        assert!(matches!(
+            invalid_window.verify(&root.public_key(), 1_700_000_100),
+            Err(IdentityError::InvalidSubCaValidity { .. })
+        ));
+    }
+
+    #[test]
+    fn group_acl_priority_wildcard_ports_and_backward_compat_json() {
+        let root = RootKeyPair::generate();
+        let net_id = root.network_id();
+        let guest = NodeKeyPair::generate();
+        let nas = NodeKeyPair::generate();
+        let admin = NodeKeyPair::generate();
+
+        // Empty extension fields must be omitted from canonical JSON for digest compatibility.
+        let empty_doc = PolicyDocument::new(net_id, 1, 1_700_000_000);
+        let empty_json = String::from_utf8(empty_doc.canonical_bytes().expect("canonical bytes"))
+            .expect("utf8");
+        assert!(!empty_json.contains("node_groups"));
+        assert!(!empty_json.contains("group_acls"));
+        assert!(!empty_json.contains("revoked_sub_cas"));
+        assert_eq!(empty_doc.evaluate_group_acl(&guest.node_id(), &nas.node_id(), 443), "allow");
+
+        // Legacy JSON without new fields still deserializes cleanly.
+        let decoded_empty: PolicyDocument =
+            serde_json::from_str(&empty_json).expect("deserialize legacy");
+        assert!(decoded_empty.node_groups.is_empty());
+        assert!(decoded_empty.group_acls.is_empty());
+        assert!(decoded_empty.revoked_sub_cas.is_empty());
+
+        // Populate groups, ACL rules (intentionally unsorted), and revoked sub-CAs.
+        let mut doc = PolicyDocument::new(net_id, 2, 1_700_000_010);
+        doc.node_groups.insert(guest.node_id().to_hex(), vec!["guest".into()]);
+        doc.node_groups.insert(nas.node_id().to_hex(), vec!["nas".into(), "home-lan".into()]);
+        doc.node_groups.insert(admin.node_id().to_hex(), vec!["admin".into()]);
+        doc.revoked_sub_cas.insert("sub-ca-old".into());
+        doc.group_acls.push(GroupAclRule {
+            name: "deny-guest-all-to-home".into(),
+            src_group: "guest".into(),
+            dst_group: "home-lan".into(),
+            ports: vec![],
+            action: "deny".into(),
+            priority: 100,
+        });
+        doc.group_acls.push(GroupAclRule {
+            name: "allow-guest-https-to-nas".into(),
+            src_group: "guest".into(),
+            dst_group: "nas".into(),
+            ports: vec![443, 8443],
+            action: "allow".into(),
+            priority: 10,
+        });
+        doc.group_acls.push(GroupAclRule {
+            name: "deny-wildcard-ssh".into(),
+            src_group: "*".into(),
+            dst_group: "*".into(),
+            ports: vec![22],
+            action: "deny".into(),
+            priority: 50,
+        });
+
+        // Priority 10 allow overrides priority 100 deny for guest -> nas:443.
+        assert_eq!(doc.evaluate_group_acl(&guest.node_id(), &nas.node_id(), 443), "allow");
+        assert_eq!(doc.evaluate_group_acl(&guest.node_id(), &nas.node_id(), 8443), "allow");
+        // Priority 50 wildcard deny blocks SSH for everyone.
+        assert_eq!(doc.evaluate_group_acl(&guest.node_id(), &nas.node_id(), 22), "deny");
+        assert_eq!(doc.evaluate_group_acl(&admin.node_id(), &nas.node_id(), 22), "deny");
+        // Priority 100 deny blocks guest -> nas:80 (home-lan group).
+        assert_eq!(doc.evaluate_group_acl(&guest.node_id(), &nas.node_id(), 80), "deny");
+        // Unmatched admin -> nas:80 defaults to allow.
+        assert_eq!(doc.evaluate_group_acl(&admin.node_id(), &nas.node_id(), 80), "allow");
+
+        // Signed round-trip covers new fields.
+        let signed = doc.sign(&root).expect("sign policy with group ACLs");
+        let wire = serde_json::to_vec(&signed).expect("serialize");
+        let decoded: SignedPolicyDocument = serde_json::from_slice(&wire).expect("deserialize");
+        assert_eq!(decoded.document.node_groups, doc.node_groups);
+        assert_eq!(decoded.document.group_acls, doc.group_acls);
+        assert_eq!(decoded.document.revoked_sub_cas, doc.revoked_sub_cas);
+        assert!(decoded.verify(&root.public_key(), 1).is_ok());
+
+        let mut tampered_acl = decoded.clone();
+        tampered_acl.document.group_acls[0].action = "allow".into();
+        assert!(matches!(
+            tampered_acl.verify(&root.public_key(), 1),
+            Err(IdentityError::InvalidSignature)
+        ));
+
+        let mut tampered_revoked = decoded.clone();
+        tampered_revoked.document.revoked_sub_cas.clear();
+        assert!(matches!(
+            tampered_revoked.verify(&root.public_key(), 1),
             Err(IdentityError::InvalidSignature)
         ));
     }

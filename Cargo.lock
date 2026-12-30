@@ -237,7 +237,7 @@ dependencies = [
 
 [[package]]
 name = "core-ffi"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "core-identity"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "ed25519-dalek",
@@ -270,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "core-mesh"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "core-identity",
  "serde",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "core-nat"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -293,7 +293,7 @@ dependencies = [
 
 [[package]]
 name = "core-netstack"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "smoltcp",
  "thiserror",
@@ -303,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "core-obfudp"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -318,7 +318,7 @@ dependencies = [
 
 [[package]]
 name = "core-stealthtls"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "chacha20poly1305",
  "fips203",
@@ -333,7 +333,7 @@ dependencies = [
 
 [[package]]
 name = "core-tun"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "libc",
  "libloading",
@@ -681,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "node-daemon"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "chacha20poly1305",
@@ -836,7 +836,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rendezvous-server"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "blake3",
  "clap",

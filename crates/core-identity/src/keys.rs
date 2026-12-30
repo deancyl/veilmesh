@@ -7,6 +7,7 @@ use zeroize::ZeroizeOnDrop;
 use crate::IdentityError;
 
 const NETWORK_ID_DOMAIN: &[u8] = b"veilmesh-network-id-v1";
+const SUB_CA_DOMAIN: &[u8] = b"veilmesh-sub-ca-v1";
 
 /// 32-byte network identifier derived deterministically from a root Ed25519 public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -119,6 +120,103 @@ impl RootKeyPair {
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let signing = SigningKey::from_bytes(&self.secret);
         signing.sign(message).to_bytes()
+    }
+
+    pub fn issue_sub_ca(
+        &self,
+        sub_ca_id: impl Into<String>,
+        sub_pubkey: [u8; 32],
+        issued_at: u64,
+        expires_at: u64,
+        allowed_groups: Vec<String>,
+    ) -> Result<SubCaCert, IdentityError> {
+        if expires_at <= issued_at {
+            return Err(IdentityError::InvalidSubCaValidity {
+                issued_at,
+                expires_at,
+            });
+        }
+        let sub_ca_id = sub_ca_id.into();
+        let digest = sub_ca_signing_digest(&sub_ca_id, &sub_pubkey, issued_at, expires_at, &allowed_groups)?;
+        let root_signature = self.sign(&digest);
+        Ok(SubCaCert {
+            sub_ca_id,
+            sub_pubkey,
+            issued_at,
+            expires_at,
+            allowed_groups,
+            root_signature,
+        })
+    }
+}
+
+/// Delegated Sub-CA certificate signed by the offline Ed25519 root keypair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubCaCert {
+    pub sub_ca_id: String,
+    #[serde(with = "hex32")]
+    pub sub_pubkey: [u8; 32],
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub allowed_groups: Vec<String>,
+    #[serde(with = "hex64")]
+    pub root_signature: [u8; 64],
+}
+
+#[derive(Serialize)]
+struct SubCaSigningPayload<'a> {
+    sub_ca_id: &'a str,
+    #[serde(with = "hex32")]
+    sub_pubkey: &'a [u8; 32],
+    issued_at: u64,
+    expires_at: u64,
+    allowed_groups: &'a [String],
+}
+
+fn sub_ca_signing_digest(
+    sub_ca_id: &str,
+    sub_pubkey: &[u8; 32],
+    issued_at: u64,
+    expires_at: u64,
+    allowed_groups: &[String],
+) -> Result<[u8; 32], IdentityError> {
+    let payload = SubCaSigningPayload {
+        sub_ca_id,
+        sub_pubkey,
+        issued_at,
+        expires_at,
+        allowed_groups,
+    };
+    let bytes =
+        serde_json::to_vec(&payload).map_err(|e| IdentityError::Serialization(e.to_string()))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(SUB_CA_DOMAIN);
+    hasher.update(&bytes);
+    Ok(*hasher.finalize().as_bytes())
+}
+
+impl SubCaCert {
+    pub fn verify(&self, root_pubkey: &[u8; 32], now_sec: u64) -> Result<(), IdentityError> {
+        if self.expires_at <= self.issued_at {
+            return Err(IdentityError::InvalidSubCaValidity {
+                issued_at: self.issued_at,
+                expires_at: self.expires_at,
+            });
+        }
+        if now_sec > self.expires_at {
+            return Err(IdentityError::SubCaExpired {
+                expires_at: self.expires_at,
+                now_sec,
+            });
+        }
+        let digest = sub_ca_signing_digest(
+            &self.sub_ca_id,
+            &self.sub_pubkey,
+            self.issued_at,
+            self.expires_at,
+            &self.allowed_groups,
+        )?;
+        verify_ed25519(root_pubkey, &digest, &self.root_signature)
     }
 }
 

@@ -8,9 +8,10 @@
 # `routing_mark`.
 #
 # Usage:
-#   veilmesh-fw4.sh {up|setup} [tun_iface] [so_mark] [exit_mode] [--mesh-cidr-v4 <cidr>] [--dry-run]
+#   veilmesh-fw4.sh {up|setup} [tun_iface] [so_mark] [exit_mode] [--mesh-cidr-v4 <cidr>] [--exclude-lan-cidr <cidr>] [--dry-run]
 #   veilmesh-fw4.sh {down|teardown} [--dry-run]
 #   veilmesh-fw4.sh doctor [tun_iface] [so_mark] [--mesh-cidr-v4 <cidr>] [--dry-run]
+#   veilmesh-fw4.sh wan-recheck [tun_iface] [so_mark] [exit_mode] [--mesh-cidr-v4 <cidr>] [--exclude-lan-cidr <cidr>] [--dry-run]
 
 set -eu
 
@@ -19,6 +20,7 @@ ACTION="${1:-}"
 DRY_RUN=0
 TABLE="veilmesh"
 MESH_CIDR_V4="${MESH_CIDR_V4:-10.196.0.0/16}"
+EXCLUDE_LAN_CIDRS="${EXCLUDE_LAN_CIDRS:-}"
 POS1=""
 POS2=""
 POS3=""
@@ -36,6 +38,19 @@ while [ "$#" -gt 0 ]; do
             ;;
         --mesh-cidr-v4=*)
             MESH_CIDR_V4="${1#--mesh-cidr-v4=}"
+            shift
+            ;;
+        --exclude-lan-cidr)
+            if [ -n "${2:-}" ]; then
+                EXCLUDE_LAN_CIDRS="${EXCLUDE_LAN_CIDRS:+${EXCLUDE_LAN_CIDRS} }${2}"
+            fi
+            shift 2
+            ;;
+        --exclude-lan-cidr=*)
+            ex_val="${1#--exclude-lan-cidr=}"
+            if [ -n "$ex_val" ]; then
+                EXCLUDE_LAN_CIDRS="${EXCLUDE_LAN_CIDRS:+${EXCLUDE_LAN_CIDRS} }${ex_val}"
+            fi
             shift
             ;;
         *)
@@ -57,12 +72,29 @@ generate_ruleset() {
     mark="$2"
     mode="$3"
     cidr_v4="${4:-$MESH_CIDR_V4}"
+    exclude_cidrs="${5:-$EXCLUDE_LAN_CIDRS}"
+    exclude_rules=""
+    if [ -n "$exclude_cidrs" ]; then
+        for ex_cidr in $exclude_cidrs; do
+            case "$ex_cidr" in
+                *:*)
+                    exclude_rules="${exclude_rules}
+        ip6 daddr ${ex_cidr} return"
+                    ;;
+                *)
+                    exclude_rules="${exclude_rules}
+        ip daddr ${ex_cidr} return"
+                    ;;
+            esac
+        done
+    fi
     cat <<EOF
 #!/usr/sbin/nft -f
 # VeilMesh OpenWrt fw4 (nftables) coexistence ruleset
 # exit_mode:    ${mode}
 # so_mark:      ${mark}
 # mesh_cidr_v4: ${cidr_v4}
+# exclude_lan:  ${exclude_cidrs:-none}
 #
 # Cross-table note: install openclash-bypass-hook.sh into
 # /etc/openclash/custom/openclash_custom_firewall_rules.sh or align so_mark with
@@ -73,7 +105,7 @@ table inet ${TABLE} {
         meta mark ${mark} return
         meta pkttype { host, broadcast, multicast } return
         ip daddr { 10.0.0.0/8, 127.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } return
-        ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return
+        ip6 daddr { ::1/128, fe80::/10, fc00::/7 } return${exclude_rules}
     }
 
     chain output_bypass {
@@ -210,6 +242,114 @@ run_doctor() {
     fi
 }
 
+mark_hex_regex() {
+    m="$(printf '%s' "$1" | sed -e 's/^0[xX]//' -e 's/^0*//')"
+    [ -n "$m" ] || m="0"
+    printf 'meta mark 0x0*%s return' "$m"
+}
+
+check_and_reapply_oc_bypass() {
+    tun="$1"
+    mark="$2"
+    oc_regex="$(mark_hex_regex "$mark")"
+    hook_bin="${SCRIPT_DIR}/openclash-bypass-hook.sh"
+    comment="veilmesh-so-mark-bypass"
+    checked=0
+    missing=0
+
+    # Check inet fw4 openclash_output if present
+    if nft list chain inet fw4 openclash_output >/dev/null 2>&1; then
+        checked=$((checked + 1))
+        if nft list chain inet fw4 openclash_output 2>/dev/null | grep -qiE "$oc_regex"; then
+            echo "[ok] inet fw4 openclash_output bypass rule present (mark=${mark})"
+        else
+            missing=$((missing + 1))
+            if [ -x "$hook_bin" ]; then
+                "$hook_bin" "$mark" "$tun" >/dev/null 2>&1 || true
+            else
+                nft insert rule inet fw4 openclash_output meta mark "$mark" return comment "$comment" || true
+            fi
+            echo "[reapplied] inet fw4 openclash_output bypass rule inserted (mark=${mark})"
+        fi
+    fi
+
+    # Check standalone table inet openclash output chain if present
+    if nft list table inet openclash >/dev/null 2>&1; then
+        if nft list chain inet openclash output >/dev/null 2>&1; then
+            checked=$((checked + 1))
+            if nft list chain inet openclash output 2>/dev/null | grep -qiE "$oc_regex"; then
+                echo "[ok] inet openclash output bypass rule present (mark=${mark})"
+            else
+                missing=$((missing + 1))
+                if [ -x "$hook_bin" ]; then
+                    "$hook_bin" "$mark" "$tun" >/dev/null 2>&1 || true
+                else
+                    nft insert rule inet openclash output meta mark "$mark" return comment "$comment" || true
+                fi
+                echo "[reapplied] inet openclash output bypass rule inserted (mark=${mark})"
+            fi
+        fi
+    fi
+
+    if [ "$checked" -eq 0 ]; then
+        echo "[skipped] no OpenClash output chain detected (fw4 openclash_output / inet openclash)"
+    fi
+}
+
+run_wan_recheck() {
+    tun="$1"
+    mark="$2"
+    mode="$3"
+    rules="$(generate_ruleset "$tun" "$mark" "$mode" "$MESH_CIDR_V4" "$EXCLUDE_LAN_CIDRS")"
+
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '# [dry-run] wan-recheck (tun=%s, so_mark=%s, exit_mode=%s, mesh_cidr_v4=%s, exclude_lan=%s)\n' \
+            "$tun" "$mark" "$mode" "$MESH_CIDR_V4" "${EXCLUDE_LAN_CIDRS:-none}"
+        printf '# [dry-run] verify table inet %s exists (and exclude_lan rules present); atomically re-apply if missing\n' "$TABLE"
+        printf '# [dry-run] verify openclash_output bypass rule (meta mark %s return) if inet fw4 openclash_output or table inet openclash exists\n' "$mark"
+        printf '# [dry-run] unrelated chains, Tailscale, and OpenClash rules will NOT be flushed\n'
+        apply_sysctls "$tun"
+        printf '%s\n' "$rules"
+        return 0
+    fi
+
+    command -v nft >/dev/null 2>&1 || {
+        echo "error: nft command not found (requires OpenWrt fw4)" >&2
+        exit 1
+    }
+
+    need_reapply=0
+    table_exists=0
+    if nft list table inet "$TABLE" >/dev/null 2>&1; then
+        table_exists=1
+        if [ -n "$EXCLUDE_LAN_CIDRS" ]; then
+            bypass_dump="$(nft list chain inet "$TABLE" prerouting_bypass 2>/dev/null || true)"
+            for ex_cidr in $EXCLUDE_LAN_CIDRS; do
+                if ! printf '%s\n' "$bypass_dump" | grep -qF "$ex_cidr"; then
+                    need_reapply=1
+                    break
+                fi
+            done
+        fi
+    else
+        need_reapply=1
+    fi
+
+    if [ "$need_reapply" -eq 1 ]; then
+        apply_sysctls "$tun"
+        if [ "$table_exists" -eq 1 ]; then
+            printf 'delete table inet %s\n%s\n' "$TABLE" "$rules" | nft -f -
+        else
+            printf '%s\n' "$rules" | nft -f -
+        fi
+        echo "[reapplied] table inet ${TABLE} atomically restored (tun=${tun}, so_mark=${mark})"
+    else
+        echo "[ok] table inet ${TABLE} present and up to date"
+    fi
+
+    check_and_reapply_oc_bypass "$tun" "$mark"
+}
+
 case "$ACTION" in
     up|setup)
         TUN_IFACE="${POS1:-vm0}"
@@ -229,8 +369,11 @@ case "$ACTION" in
         apply_sysctls "$TUN_IFACE"
         check_lan_zone_reminder "$TUN_IFACE"
         check_openclash_alignment "$SO_MARK"
-        nft delete table inet "$TABLE" >/dev/null 2>&1 || true
-        printf '%s\n' "$RULES" | nft -f -
+        if nft list table inet "$TABLE" >/dev/null 2>&1; then
+            printf 'delete table inet %s\n%s\n' "$TABLE" "$RULES" | nft -f -
+        else
+            printf '%s\n' "$RULES" | nft -f -
+        fi
         ;;
     down|teardown)
         if [ "$DRY_RUN" -eq 1 ]; then
@@ -248,8 +391,14 @@ case "$ACTION" in
         SO_MARK="${POS2:-0x564D}"
         run_doctor "$TUN_IFACE" "$SO_MARK"
         ;;
+    wan-recheck)
+        TUN_IFACE="${POS1:-vm0}"
+        SO_MARK="${POS2:-0x564D}"
+        EXIT_MODE="${POS3:-openwrt-passthrough}"
+        run_wan_recheck "$TUN_IFACE" "$SO_MARK" "$EXIT_MODE"
+        ;;
     *)
-        echo "Usage: $0 {up|setup [tun_iface] [so_mark] [exit_mode] | down|teardown | doctor [tun_iface] [so_mark]} [--mesh-cidr-v4 <cidr>] [--dry-run]" >&2
+        echo "Usage: $0 {up|setup [tun_iface] [so_mark] [exit_mode] | down|teardown | doctor [tun_iface] [so_mark] | wan-recheck [tun_iface] [so_mark] [exit_mode]} [--mesh-cidr-v4 <cidr>] [--exclude-lan-cidr <cidr>] [--dry-run]" >&2
         exit 2
         ;;
 esac

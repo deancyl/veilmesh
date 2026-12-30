@@ -27,10 +27,11 @@ pub use rendezvous_client::{
 };
 pub use runtime::{
     broadcast_local_topology_lsa, decode_inband_punch_frame, decode_topology_lsa_frame,
-    encode_inband_punch_frame, encode_topology_lsa_frame, extract_destination_ip, DaemonRuntime,
-    InbandPunchCoord, PunchCoordCmd, RuntimeMetrics, RuntimeMetricsSnapshot, SharedDataPlane,
-    TopologyGossipState, UdpHopStatusSnapshot, DEFAULT_RELAY_TTL, INBAND_PUNCH_MAGIC,
-    KEEPALIVE_PING_TAG, KEEPALIVE_PONG_TAG, TOPOLOGY_GOSSIP_MAGIC,
+    encode_inband_punch_frame, encode_topology_lsa_frame, extract_destination_ip,
+    extract_ipv4_dst_port, extract_source_ip, DaemonRuntime, InbandPunchCoord, PunchCoordCmd,
+    RuntimeMetrics, RuntimeMetricsSnapshot, SharedDataPlane, TopologyGossipState,
+    UdpHopStatusSnapshot, DEFAULT_RELAY_TTL, INBAND_PUNCH_MAGIC, KEEPALIVE_PING_TAG,
+    KEEPALIVE_PONG_TAG, MAX_RELAY_TTL, MAX_TOPOLOGY_NEIGHBORS, TOPOLOGY_GOSSIP_MAGIC,
 };
 pub use state::{
     ApplyPolicyError, ClientExitError, ClientExitResponse, ClientJoinError, ClientJoinResponse,

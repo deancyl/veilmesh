@@ -10,6 +10,12 @@ use crate::tls_frame::{
     build_chrome_client_hello, TLS_CONTENT_APPDATA, TLS_CONTENT_CCS, TLS_CONTENT_HANDSHAKE,
 };
 
+/// Maximum allowed per-frame inter-arrival time (IAT) micro-jitter in milliseconds.
+pub const MAX_IAT_JITTER_MS: u16 = 40;
+
+/// Number of initial framed outbound writes eligible for IAT micro-jitter.
+pub const FIRST_FLIGHT_JITTER_FRAMES: usize = 6;
+
 /// AnyTLS-style initial record fragmentation and padding scheme to disrupt
 /// nested TLS-in-TLS handshake length fingerprints.
 #[derive(Debug, Clone)]
@@ -24,6 +30,9 @@ pub struct PaddingScheme {
     pub pad_min: usize,
     /// Maximum random padding frame/bytes added to initial outbound writes.
     pub pad_max: usize,
+    /// Upper bound (in ms, clamped to `0..=40`) for random micro-delay applied
+    /// to the first 6 framed outbound writes. Defaults to `0` (disabled).
+    pub iat_jitter_ms: u16,
 }
 
 impl Default for PaddingScheme {
@@ -34,6 +43,7 @@ impl Default for PaddingScheme {
             max_chunk: 256,
             pad_min: 32,
             pad_max: 240,
+            iat_jitter_ms: 0,
         }
     }
 }
@@ -67,6 +77,28 @@ impl PaddingScheme {
         }
         let min_p = self.pad_min.min(self.pad_max);
         OsRng.gen_range(min_p..=self.pad_max)
+    }
+
+    /// Return `iat_jitter_ms` clamped to `0..=MAX_IAT_JITTER_MS` (`0..=40`).
+    pub fn clamped_iat_jitter_ms(&self) -> u16 {
+        self.iat_jitter_ms.min(MAX_IAT_JITTER_MS)
+    }
+
+    /// Builder-style setter clamping `ms` to `0..=MAX_IAT_JITTER_MS`.
+    pub fn with_iat_jitter_ms(mut self, ms: u16) -> Self {
+        self.iat_jitter_ms = ms.min(MAX_IAT_JITTER_MS);
+        self
+    }
+
+    /// Sample a bounded random micro-delay in `0..=clamped_iat_jitter_ms()` ms.
+    /// Returns [`Duration::ZERO`] when `iat_jitter_ms` is `0`.
+    pub fn sample_iat_jitter(&self) -> Duration {
+        let max_ms = self.clamped_iat_jitter_ms();
+        if max_ms == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(OsRng.gen_range(0..=max_ms) as u64)
+        }
     }
 }
 

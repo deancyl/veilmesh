@@ -1040,6 +1040,7 @@ async fn loop6_live_daemon_runtime_roaming_rekey_and_relay() {
             peer_last_seen: Arc::new(RwLock::new(HashMap::new())),
             local_x25519_pub: Arc::new(RwLock::new([0u8; 32])),
             topology_gossip: Arc::new(Mutex::new(node_daemon::TopologyGossipState::default())),
+            current_policy: Arc::new(RwLock::new(None)),
         }
     };
 
@@ -3547,4 +3548,369 @@ async fn e2e_encrypted_lan_beacon_feeds_punch_coordinator_offline() {
 
     let _ = shutdown_tx.send(true);
     let _ = coord_task.await;
+}
+
+fn make_ipv4_udp_packet(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16, payload: &[u8]) -> Vec<u8> {
+    let udp_len = 8 + payload.len();
+    let total_len = 20 + udp_len;
+    let mut pkt = vec![0u8; total_len];
+    pkt[0] = 0x45; // IPv4, IHL=5 (20B)
+    pkt[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = 17; // UDP
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&(udp_len as u16).to_be_bytes());
+    pkt[28..].copy_from_slice(payload);
+    pkt
+}
+
+#[tokio::test]
+async fn e2e_vmtop1_spoofing_guard_and_neighbor_cap() {
+    use core_identity::NetworkId;
+    use core_mesh::{NeighborLink, TopologyLsa};
+    use node_daemon::runtime::DEFAULT_TOPOLOGY_LSA_HOP_TTL;
+    use node_daemon::{encode_topology_lsa_frame, MAX_TOPOLOGY_NEIGHBORS};
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let key_c = NodeKeyPair::generate();
+    let key_d = NodeKeyPair::generate();
+    let (id_a, id_b, id_c, id_d) = (key_a.node_id(), key_b.node_id(), key_c.node_id(), key_d.node_id());
+
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+    let vc = VirtualAddrs::derive_in_cidr(&net_id, &id_c, core_identity::Ipv4Cidr::CGNAT);
+
+    let sock_a = Arc::new(bind_test_udp_socket("bind top A"));
+    let sock_b = Arc::new(bind_test_udp_socket("bind top B"));
+    let sock_c = Arc::new(bind_test_udp_socket("bind top C"));
+    let (addr_a, addr_b, addr_c) = (
+        sock_a.local_addr().unwrap(),
+        sock_b.local_addr().unwrap(),
+        sock_c.local_addr().unwrap(),
+    );
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_b = SharedDataPlane::new_with_config(id_b, net_id, vb, *key_b.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_c = SharedDataPlane::new_with_config(id_c, net_id, vc, *key_c.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+
+    let (hs_ab, h1_ab) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, *key_a.x25519_secret_bytes(), key_b.x25519_public(), 1).unwrap();
+    let (h2_ab, s_b_from_a, _) = respond_handshake(obf_cfg.clone(), psk, *key_b.x25519_secret_bytes(), 2, &h1_ab).unwrap();
+    let s_a_to_b = hs_ab.finish(&h2_ab).unwrap();
+    plane_a.sessions.lock().await.insert_session(*id_b.as_bytes(), addr_b, s_a_to_b);
+    plane_b.sessions.lock().await.insert_session(*id_a.as_bytes(), addr_a, s_b_from_a);
+    plane_b.peer_last_seen.write().await.insert(id_a, std::time::Instant::now());
+
+    let (hs_cb, h1_cb) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, *key_c.x25519_secret_bytes(), key_b.x25519_public(), 3).unwrap();
+    let (h2_cb, s_b_from_c, _) = respond_handshake(obf_cfg, psk, *key_b.x25519_secret_bytes(), 4, &h1_cb).unwrap();
+    let s_c_to_b = hs_cb.finish(&h2_cb).unwrap();
+    plane_c.sessions.lock().await.insert_session(*id_b.as_bytes(), addr_b, s_c_to_b);
+    plane_b.sessions.lock().await.insert_session(*id_c.as_bytes(), addr_c, s_b_from_c);
+    plane_b.peer_last_seen.write().await.insert(id_c, std::time::Instant::now());
+
+    let (_app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-top-b", vb.ipv4, 10, vb.ipv6, 64),
+        TunConfig::with_dual_stack("rt-top-b", vb.ipv4, 10, vb.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    // 1. Spoofed origin == local_node_id (B) sent by C must be rejected.
+    let spoof_local = TopologyLsa {
+        origin: id_b,
+        origin_x25519_pub: key_c.x25519_public(),
+        seq: 99,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: true,
+        neighbors: vec![],
+    };
+    let (_, wire) = plane_c.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &encode_topology_lsa_frame(&spoof_local).unwrap()).unwrap();
+    sock_c.send_to(&wire, addr_b).await.unwrap();
+
+    // 2. Spoofed 1-hop LSA from C claiming direct neighbor A's origin (both full TTL and lower TTL override).
+    let spoof_direct_full_ttl = TopologyLsa {
+        origin: id_a,
+        origin_x25519_pub: key_c.x25519_public(),
+        seq: 50,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: false,
+        neighbors: vec![],
+    };
+    let (_, wire) = plane_c.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &encode_topology_lsa_frame(&spoof_direct_full_ttl).unwrap()).unwrap();
+    sock_c.send_to(&wire, addr_b).await.unwrap();
+
+    let spoof_direct_lower_ttl = TopologyLsa {
+        origin: id_a,
+        origin_x25519_pub: key_c.x25519_public(),
+        seq: 51,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL - 1,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: false,
+        neighbors: vec![],
+    };
+    let (_, wire) = plane_c.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &encode_topology_lsa_frame(&spoof_direct_lower_ttl).unwrap()).unwrap();
+    sock_c.send_to(&wire, addr_b).await.unwrap();
+
+    // 3. Spoofed 1-hop full-TTL LSA from C claiming unknown node D must be rejected.
+    let spoof_unknown_full_ttl = TopologyLsa {
+        origin: id_d,
+        origin_x25519_pub: key_d.x25519_public(),
+        seq: 1,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: false,
+        neighbors: vec![],
+    };
+    let (_, wire) = plane_c.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &encode_topology_lsa_frame(&spoof_unknown_full_ttl).unwrap()).unwrap();
+    sock_c.send_to(&wire, addr_b).await.unwrap();
+
+    // 4. Legitimate self-originated LSA from A with 40 neighbors must be accepted & truncated to MAX_TOPOLOGY_NEIGHBORS (32).
+    let neighbors_40: Vec<NeighborLink> = (0..40)
+        .map(|_| {
+            let k = NodeKeyPair::generate();
+            NeighborLink {
+                node_id: k.node_id(),
+                x25519_pub: k.x25519_public(),
+                rtt_ms: 10,
+                loss_bps: 0,
+            }
+        })
+        .collect();
+    let big_lsa = TopologyLsa {
+        origin: id_a,
+        origin_x25519_pub: key_a.x25519_public(),
+        seq: 1,
+        ttl: DEFAULT_TOPOLOGY_LSA_HOP_TTL,
+        node_class: NodeClass::DomesticPeer,
+        can_relay: true,
+        neighbors: neighbors_40,
+    };
+    let (_, wire) = plane_a.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::Control, &encode_topology_lsa_frame(&big_lsa).unwrap()).unwrap();
+    sock_a.send_to(&wire, addr_b).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let g = plane_b.topology_gossip.lock().await;
+            if g.last_lsa.contains_key(&id_a) {
+                break;
+            }
+            drop(g);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("legitimate LSA from A should be ingested");
+
+    let g = plane_b.topology_gossip.lock().await;
+    assert!(!g.last_lsa.contains_key(&id_b), "spoofed local origin must be rejected");
+    assert!(!g.last_lsa.contains_key(&id_d), "spoofed 1-hop unknown origin must be rejected");
+    let stored_a = g.last_lsa.get(&id_a).unwrap();
+    assert_eq!(stored_a.seq, 1, "direct neighbor A LSA must not be overridden by C");
+    assert_eq!(stored_a.neighbors.len(), MAX_TOPOLOGY_NEIGHBORS, "neighbors must be capped at 32");
+    drop(g);
+
+    rt_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_group_acl_enforce_deny_and_allow_ports() {
+    use core_identity::{GroupAclRule, NetworkId};
+    use node_daemon::extract_ipv4_dst_port;
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let (id_a, id_b) = (key_a.node_id(), key_b.node_id());
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+
+    // Build policy: group "clients" -> "servers" deny port 22, allow everything else.
+    let mut doc = PolicyDocument::new(net_id, 1, 1_700_000_001);
+    doc.node_groups.insert(id_a.to_hex(), vec!["clients".to_string()]);
+    doc.node_groups.insert(id_b.to_hex(), vec!["servers".to_string()]);
+    doc.group_acls.push(GroupAclRule {
+        name: "deny-ssh".to_string(),
+        src_group: "clients".to_string(),
+        dst_group: "servers".to_string(),
+        ports: vec![22],
+        action: "deny".to_string(),
+        priority: 10,
+    });
+
+    let sock_a = Arc::new(bind_test_udp_socket("bind acl A"));
+    let sock_b = Arc::new(bind_test_udp_socket("bind acl B"));
+    let (addr_a, addr_b) = (sock_a.local_addr().unwrap(), sock_b.local_addr().unwrap());
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_b = SharedDataPlane::new_with_config(id_b, net_id, vb, *key_b.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    *plane_b.current_policy.write().await = Some(doc);
+
+    let (hs, h1) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, *key_a.x25519_secret_bytes(), key_b.x25519_public(), 1).unwrap();
+    let (h2, s_b, _) = respond_handshake(obf_cfg, psk, *key_b.x25519_secret_bytes(), 2, &h1).unwrap();
+    let s_a = hs.finish(&h2).unwrap();
+    plane_a.sessions.lock().await.insert_session(*id_b.as_bytes(), addr_b, s_a);
+    plane_b.sessions.lock().await.insert_session(*id_a.as_bytes(), addr_a, s_b);
+
+    let (mut app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-acl-b", vb.ipv4, 10, vb.ipv6, 64),
+        TunConfig::with_dual_stack("rt-acl-b", vb.ipv4, 10, vb.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    let denied_pkt = make_ipv4_udp_packet(va.ipv4, vb.ipv4, 40000, 22, b"blocked-ssh");
+    let allowed_pkt = make_ipv4_udp_packet(va.ipv4, vb.ipv4, 40001, 443, b"allowed-https");
+    assert_eq!(extract_ipv4_dst_port(&denied_pkt), 22);
+    assert_eq!(extract_ipv4_dst_port(&allowed_pkt), 443);
+    assert_eq!(extract_ipv4_dst_port(&[0x45, 0x00]), 0); // malformed/truncated
+
+    // Send denied port 22 packet first, then allowed port 443 packet.
+    let (_, wire_deny) = plane_a.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::IpPacket, &denied_pkt).unwrap();
+    sock_a.send_to(&wire_deny, addr_b).await.unwrap();
+    let (_, wire_allow) = plane_a.sessions.lock().await.encrypt_for_peer(id_b.as_bytes(), FrameType::IpPacket, &allowed_pkt).unwrap();
+    sock_a.send_to(&wire_allow, addr_b).await.unwrap();
+
+    // The first packet arriving on app_b MUST be the allowed port 443 packet.
+    let mut rx_buf = vec![0u8; 2048];
+    let n = tokio::time::timeout(Duration::from_secs(2), app_b.read_packet(&mut rx_buf))
+        .await
+        .expect("allowed packet must be delivered to TUN")
+        .unwrap();
+    assert_eq!(&rx_buf[..n], allowed_pkt.as_slice());
+    assert!(
+        plane_b.metrics.snapshot().acl_denied_packets >= 1,
+        "denied packet must increment acl_denied_packets"
+    );
+
+    rt_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_relay_forward_high_ttl_dropped_and_refused() {
+    use core_identity::NetworkId;
+    use core_obfudp::RelayPacket;
+    use node_daemon::MAX_RELAY_TTL;
+    use std::sync::Arc;
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let psk = *net_id.as_bytes();
+    let obf_cfg = ObfConfig::derive_from_psk(&psk);
+
+    let key_a = NodeKeyPair::generate();
+    let key_b = NodeKeyPair::generate();
+    let (id_a, id_b) = (key_a.node_id(), key_b.node_id());
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let vb = VirtualAddrs::derive_in_cidr(&net_id, &id_b, core_identity::Ipv4Cidr::CGNAT);
+
+    let sock_a = Arc::new(bind_test_udp_socket("bind rttl A"));
+    let sock_b = Arc::new(bind_test_udp_socket("bind rttl B"));
+    let (addr_a, addr_b) = (sock_a.local_addr().unwrap(), sock_b.local_addr().unwrap());
+
+    let plane_a = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+    let plane_b = SharedDataPlane::new_with_config(id_b, net_id, vb, *key_b.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+
+    let (hs, h1) = InitiatorHandshake::initiate(obf_cfg.clone(), psk, *key_a.x25519_secret_bytes(), key_b.x25519_public(), 1).unwrap();
+    let (h2, s_b, _) = respond_handshake(obf_cfg, psk, *key_b.x25519_secret_bytes(), 2, &h1).unwrap();
+    let s_a = hs.finish(&h2).unwrap();
+    plane_a.sessions.lock().await.insert_session(*id_b.as_bytes(), addr_b, s_a);
+    plane_b.sessions.lock().await.insert_session(*id_a.as_bytes(), addr_a, s_b);
+
+    let (_app_b, tun_b) = mock_tun_pair(
+        TunConfig::with_dual_stack("app-rttl-b", vb.ipv4, 10, vb.ipv6, 64),
+        TunConfig::with_dual_stack("rt-rttl-b", vb.ipv4, 10, vb.ipv6, 64),
+        64,
+    )
+    .unwrap();
+    let mut rt_b = DaemonRuntime::start(tun_b, Arc::clone(&sock_b), id_b, plane_b.clone());
+
+    let pkt = make_ipv4_packet(va.ipv4, vb.ipv4, b"forged-high-ttl");
+    let relay_payload = RelayPacket::new(*id_b.as_bytes(), MAX_RELAY_TTL + 1, pkt)
+        .encode()
+        .unwrap();
+    let (_, wire) = plane_a
+        .sessions
+        .lock()
+        .await
+        .encrypt_for_peer(id_b.as_bytes(), FrameType::RelayForward, &relay_payload)
+        .unwrap();
+    sock_a.send_to(&wire, addr_b).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if plane_b.metrics.snapshot().relay_refused >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("forged high-TTL RelayForward must be dropped and increment relay_refused");
+
+    rt_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn udphop_epoch_boundary_grace_window_and_active_target() {
+    use core_identity::NetworkId;
+    use core_obfudp::{UdpHopConfig, UdpHopSchedule};
+
+    let root = RootKeyPair::generate();
+    let net_id = NetworkId::from_root_public_key(&root.public_key());
+    let key_a = NodeKeyPair::generate();
+    let id_a = key_a.node_id();
+    let va = VirtualAddrs::derive_in_cidr(&net_id, &id_a, core_identity::Ipv4Cidr::CGNAT);
+    let plane = SharedDataPlane::new_with_config(id_a, net_id, va, *key_a.x25519_secret_bytes(), core_identity::Ipv4Cidr::CGNAT);
+
+    let base: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    // Disabled by default -> returns base unchanged.
+    assert_eq!(plane.active_hop_target_at(base, 1_700_000_000).await, base);
+
+    let cfg = UdpHopConfig {
+        port_start: 20_000,
+        port_end: 20_500,
+        interval_secs: 60,
+        grace_secs: 10,
+    };
+    let sched = UdpHopSchedule::new(*net_id.as_bytes(), cfg.clone()).unwrap();
+    plane.configure_udp_hop(Some(cfg)).await.unwrap();
+
+    // Exact epoch boundary: t_prev = 1_700_000_039, t_next = 1_700_000_040 (interval 60s).
+    let t_boundary = (1_700_000_000 / 60 + 1) * 60;
+    let target_before = plane.active_hop_target_at(base, t_boundary - 1).await;
+    let target_after = plane.active_hop_target_at(base, t_boundary).await;
+    assert_eq!(target_before.ip(), base.ip());
+    assert_eq!(target_after.ip(), base.ip());
+    assert_eq!(target_before.port(), sched.active_port_at(t_boundary - 1));
+    assert_eq!(target_after.port(), sched.active_port_at(t_boundary));
+
+    // Grace window right at boundary must accept both adjacent epoch ports.
+    let valid_before = sched.valid_ports_at(t_boundary - 1);
+    let valid_after = sched.valid_ports_at(t_boundary);
+    assert!(valid_before.contains(&target_before.port()));
+    assert!(valid_before.contains(&target_after.port()));
+    assert!(valid_after.contains(&target_before.port()));
+    assert!(valid_after.contains(&target_after.port()));
+
+    // Disabling udphop restores original base_addr.
+    plane.configure_udp_hop(None).await.unwrap();
+    assert_eq!(plane.active_hop_target_at(base, t_boundary).await, base);
 }

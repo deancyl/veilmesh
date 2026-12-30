@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use core_identity::{ExitPolicy, Ipv4Cidr, NetworkId, NodeId, SignedPolicyDocument, VirtualAddrs};
+use core_identity::{
+    ExitPolicy, Ipv4Cidr, NetworkId, NodeId, PolicyDocument, SignedPolicyDocument, VirtualAddrs,
+};
 use core_mesh::{ExitResolver, LinkMetrics, MeshRouter, NeighborLink, NodeClass, TopologyLsa};
 use core_nat::{
     decode_obf_punch_probe, encode_obf_punch_probe, NatType, OBF_PUNCH_MAX_PAD, PROBE_KIND_ACK,
@@ -32,8 +34,14 @@ use crate::rendezvous_client::{
     EndpointTier, PathFitness,
 };
 
+/// Maximum accepted hop limit for inbound domestic `FrameType::RelayForward` packets.
+pub const MAX_RELAY_TTL: u8 = 4;
+
 /// Default hop limit for domestic `FrameType::RelayForward` packets.
-pub const DEFAULT_RELAY_TTL: u8 = 8;
+pub const DEFAULT_RELAY_TTL: u8 = MAX_RELAY_TTL;
+
+/// Maximum number of neighbor entries accepted from a single `VMTOP1` topology LSA.
+pub const MAX_TOPOLOGY_NEIGHBORS: usize = 32;
 
 /// Derive the domain-separated 32-byte key used to authenticate and mask obfuscated
 /// UDP hole-punch probes (zero plaintext `VMP1` magic on wire).
@@ -273,6 +281,7 @@ pub struct RuntimeMetricsSnapshot {
     pub relayed_packets: u64,
     pub roamed_events: u64,
     pub relay_refused: u64,
+    pub acl_denied_packets: u64,
     pub lan_discovered_peers: u64,
     pub active_sessions: usize,
     pub rtt_ewma_ms: u32,
@@ -286,6 +295,7 @@ pub struct RuntimeMetrics {
     pub relayed_packets: AtomicU64,
     pub roamed_events: AtomicU64,
     pub relay_refused: AtomicU64,
+    pub acl_denied_packets: AtomicU64,
     pub lan_discovered_peers: AtomicU64,
     pub active_sessions: AtomicUsize,
     pub rtt_ewma_ms: AtomicU32,
@@ -303,10 +313,52 @@ impl RuntimeMetrics {
             relayed_packets: self.relayed_packets.load(Ordering::Relaxed),
             roamed_events: self.roamed_events.load(Ordering::Relaxed),
             relay_refused: self.relay_refused.load(Ordering::Relaxed),
+            acl_denied_packets: self.acl_denied_packets.load(Ordering::Relaxed),
             lan_discovered_peers: self.lan_discovered_peers.load(Ordering::Relaxed),
             active_sessions: self.active_sessions.load(Ordering::Relaxed),
             rtt_ewma_ms: self.rtt_ewma_ms.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// Extract source IP address from a raw IPv4 or IPv6 L3 packet.
+pub fn extract_source_ip(packet: &[u8]) -> Option<IpAddr> {
+    let version = packet.first()? >> 4;
+    match version {
+        4 => {
+            if packet.len() < 20 {
+                return None;
+            }
+            Some(IpAddr::V4(Ipv4Addr::new(
+                packet[12], packet[13], packet[14], packet[15],
+            )))
+        }
+        6 => {
+            if packet.len() < 40 {
+                return None;
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[8..24]);
+            Some(IpAddr::V6(Ipv6Addr::from(octets)))
+        }
+        _ => None,
+    }
+}
+
+/// Extract TCP or UDP destination port from an IPv4 packet.
+/// Returns `0` for non-IPv4, ICMP/other protocols, or malformed/truncated packets.
+pub fn extract_ipv4_dst_port(pkt: &[u8]) -> u16 {
+    if pkt.len() < 20 || (pkt[0] >> 4) != 4 {
+        return 0;
+    }
+    let ihl = ((pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || pkt.len() < ihl + 4 {
+        return 0;
+    }
+    match pkt[9] {
+        // TCP (6) or UDP (17): dst port is bytes [2..4] of L4 header.
+        6 | 17 => u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
+        _ => 0,
     }
 }
 
@@ -397,6 +449,7 @@ pub struct SharedDataPlane {
     pub peer_last_seen: Arc<RwLock<HashMap<NodeId, Instant>>>,
     pub local_x25519_pub: Arc<RwLock<[u8; 32]>>,
     pub topology_gossip: Arc<Mutex<TopologyGossipState>>,
+    pub current_policy: Arc<RwLock<Option<PolicyDocument>>>,
 }
 
 impl SharedDataPlane {
@@ -480,6 +533,7 @@ impl SharedDataPlane {
             peer_last_seen: Arc::new(RwLock::new(HashMap::new())),
             local_x25519_pub: Arc::new(RwLock::new([0u8; 32])),
             topology_gossip: Arc::new(Mutex::new(TopologyGossipState::default())),
+            current_policy: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -569,6 +623,25 @@ impl SharedDataPlane {
                 }
             }
             None => UdpHopStatusSnapshot::default(),
+        }
+    }
+
+    /// Return the epoch-aware target `SocketAddr` when `udphop` is enabled.
+    /// Leaves `base_addr` unchanged when `udphop` is disabled.
+    pub async fn active_hop_target(&self, base_addr: SocketAddr) -> SocketAddr {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.active_hop_target_at(base_addr, now_secs).await
+    }
+
+    /// Deterministic variant of `active_hop_target` accepting an explicit Unix timestamp.
+    pub async fn active_hop_target_at(&self, base_addr: SocketAddr, unix_secs: u64) -> SocketAddr {
+        let guard = self.udp_hop.read().await;
+        match guard.as_ref() {
+            Some(sched) => SocketAddr::new(base_addr.ip(), sched.active_port_at(unix_secs)),
+            None => base_addr,
         }
     }
 
@@ -998,11 +1071,44 @@ async fn resolve_peer_send_addr(
     peer_id: NodeId,
     session_addr: SocketAddr,
 ) -> SocketAddr {
-    let endpoints = plane.peer_endpoints.read().await;
-    endpoints
-        .get(&peer_id)
-        .map(|pf| pf.endpoint)
-        .unwrap_or(session_addr)
+    let base = {
+        let endpoints = plane.peer_endpoints.read().await;
+        endpoints
+            .get(&peer_id)
+            .map(|pf| pf.endpoint)
+            .unwrap_or(session_addr)
+    };
+    plane.active_hop_target(base).await
+}
+
+async fn check_group_acl_allowed(
+    plane: &SharedDataPlane,
+    src: &NodeId,
+    dst: &NodeId,
+    pkt: &[u8],
+) -> bool {
+    let policy = plane.current_policy.read().await;
+    let Some(doc) = policy.as_ref() else {
+        return true;
+    };
+    if doc.group_acls.is_empty() {
+        return true;
+    }
+    let dst_port = extract_ipv4_dst_port(pkt);
+    if doc.evaluate_group_acl(src, dst, dst_port) == "deny" {
+        plane
+            .metrics
+            .acl_denied_packets
+            .fetch_add(1, Ordering::Relaxed);
+        debug!(
+            src = %src,
+            dst = %dst,
+            dst_port,
+            "Dropped packet denied by GroupAclRule"
+        );
+        return false;
+    }
+    true
 }
 
 async fn gossip_policy_to_active_peers(
@@ -1528,6 +1634,10 @@ async fn handle_tun_outbound(
         }
     };
 
+    if !check_group_acl_allowed(plane, &local_node_id, &dst_node, pkt).await {
+        return;
+    }
+
     let route = {
         let r = plane.router.read().await;
         r.select_domestic_path(&dst_node, false)
@@ -1778,6 +1888,9 @@ async fn handle_udp_inbound<T: TunDevice>(
 
     match pkt.frame_type {
         FrameType::IpPacket => {
+            if !check_group_acl_allowed(plane, &sender_node, &local_node_id, &pkt.payload).await {
+                return;
+            }
             if let Err(e) = tun.write_packet(&pkt.payload).await {
                 debug!(error = %e, "TUN write_packet failed");
             }
@@ -1791,8 +1904,30 @@ async fn handle_udp_inbound<T: TunDevice>(
                 }
             };
 
+            if relay.ttl > MAX_RELAY_TTL {
+                metrics.relay_refused.fetch_add(1, Ordering::Relaxed);
+                debug!(
+                    ttl = relay.ttl,
+                    max_ttl = MAX_RELAY_TTL,
+                    from = %sender_node,
+                    "Dropped RelayForward packet exceeding MAX_RELAY_TTL"
+                );
+                return;
+            }
+
             let target_node = NodeId::from_bytes(relay.target_node_id);
             if target_node == local_node_id {
+                let src_node = match extract_source_ip(&relay.payload) {
+                    Some(ip) => {
+                        let ip_map = plane.ip_to_node.read().await;
+                        ip_map.get(&ip).copied().unwrap_or(sender_node)
+                    }
+                    None => sender_node,
+                };
+                if !check_group_acl_allowed(plane, &src_node, &local_node_id, &relay.payload).await
+                {
+                    return;
+                }
                 if let Err(e) = tun.write_packet(&relay.payload).await {
                     debug!(error = %e, "TUN write_packet failed for delivered relay payload");
                 }
@@ -1864,9 +1999,36 @@ async fn handle_udp_inbound<T: TunDevice>(
                 let _ = plane
                     .inbound_policy_tx
                     .send((signed, "p2p_gossip".to_string()));
-            } else if let Some(lsa) = decode_topology_lsa_frame(&pkt.payload) {
+            } else if let Some(mut lsa) = decode_topology_lsa_frame(&pkt.payload) {
                 if lsa.origin == local_node_id {
+                    debug!(from = %sender_node, "Rejected spoofed VMTOP1 LSA claiming local_node_id origin");
                     return;
+                }
+                if lsa.origin != sender_node {
+                    if lsa.ttl == DEFAULT_TOPOLOGY_LSA_HOP_TTL {
+                        debug!(
+                            from = %sender_node,
+                            origin = %lsa.origin,
+                            ttl = lsa.ttl,
+                            "Rejected spoofed 1-hop VMTOP1 LSA with mismatched origin"
+                        );
+                        return;
+                    }
+                    let is_direct_neighbor = {
+                        let seen = plane.peer_last_seen.read().await;
+                        seen.contains_key(&lsa.origin)
+                    };
+                    if is_direct_neighbor {
+                        debug!(
+                            from = %sender_node,
+                            origin = %lsa.origin,
+                            "Rejected spoofed VMTOP1 LSA overriding direct neighbor"
+                        );
+                        return;
+                    }
+                }
+                if lsa.neighbors.len() > MAX_TOPOLOGY_NEIGHBORS {
+                    lsa.neighbors.truncate(MAX_TOPOLOGY_NEIGHBORS);
                 }
                 let origin_revoked = {
                     let r = plane.revoked_nodes.read().await;

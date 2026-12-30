@@ -13,6 +13,7 @@ export const EXIT_MODES = Object.freeze(["openwrt_passthrough", "builtin_split"]
 export const NODE_ROLES = Object.freeze(["client", "exit_node", "relay", "panel"]);
 export const SPLIT_MATCH_TYPES = Object.freeze(["exact_domain", "domain_suffix", "keyword", "cidr"]);
 export const SPLIT_ACTIONS = Object.freeze(["direct", "openwrt_exit", "stealth_outbound", "block"]);
+export const GROUP_ACL_ACTIONS = Object.freeze(["allow", "deny"]);
 
 const HEX8_RE = /^[0-9a-fA-F]{16}$/;
 const HEX32_RE = /^[0-9a-fA-F]{64}$/;
@@ -217,6 +218,68 @@ function normalizeSplitRule(rule, index = 0) {
   };
 }
 
+function normalizeGroupList(groups) {
+  const raw = Array.isArray(groups)
+    ? groups
+    : typeof groups === "string"
+      ? groups.split(/[,，\s]+/)
+      : [];
+  const out = [];
+  for (const g of raw) {
+    const trimmed = String(g ?? "").trim();
+    if (trimmed && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function normalizeGroupAclRule(rule, index = 0) {
+  if (!rule || typeof rule !== "object") {
+    throw new Error(`group_acls[${index}] 必须是对象`);
+  }
+  const name = String(rule.name ?? "").trim();
+  if (!name) {
+    throw new Error(`group_acls[${index}].name 不能为空`);
+  }
+  const src_group = String(rule.src_group ?? "").trim();
+  if (!src_group) {
+    throw new Error(`group_acls[${index}].src_group 不能为空（可用 * 表示全部）`);
+  }
+  const dst_group = String(rule.dst_group ?? "").trim();
+  if (!dst_group) {
+    throw new Error(`group_acls[${index}].dst_group 不能为空（可用 * 表示全部）`);
+  }
+  const rawPorts = Array.isArray(rule.ports) ? rule.ports : [];
+  const ports = [];
+  for (const p of rawPorts) {
+    const n = Number(p);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) {
+      throw new Error(`group_acls[${index}].ports 必须是 1..65535 的整数`);
+    }
+    if (!ports.includes(n)) {
+      ports.push(n);
+    }
+  }
+  const action = String(rule.action ?? "").trim();
+  if (!GROUP_ACL_ACTIONS.includes(action)) {
+    throw new Error(`group_acls[${index}].action 必须是 ${GROUP_ACL_ACTIONS.join(" / ")}`);
+  }
+  const priority = rule.priority ?? 100;
+  if (typeof priority !== "number" || !Number.isInteger(priority) || priority < 0 || priority > 65535) {
+    throw new Error(`group_acls[${index}].priority 必须是 0..65535 的整数`);
+  }
+  // Exact field order matching Rust `GroupAclRule`
+  return {
+    name,
+    src_group,
+    dst_group,
+    ports,
+    action,
+    priority,
+  };
+}
+
 /**
  * Validate and canonicalize a PolicyDocument so field order, BTreeSet sorting,
  * and BTreeMap key sorting match Rust `serde_json::to_vec(&PolicyDocument)`.
@@ -288,8 +351,42 @@ export function canonicalizePolicyDocument(doc) {
   }
   const split_rules = rawSplitRules.map((r, i) => normalizeSplitRule(r, i));
 
+  // Optional additive fields omitted when empty for 100% digest backward-compatibility.
+  const rawNodeGroups =
+    doc.node_groups && typeof doc.node_groups === "object" && !Array.isArray(doc.node_groups)
+      ? doc.node_groups
+      : {};
+  const node_groups = {};
+  const groupKeys = Object.keys(rawNodeGroups)
+    .map((k) => normalizeHex32(k, "node_groups key"))
+    .sort();
+  const groupLookup = new Map();
+  for (const [k, v] of Object.entries(rawNodeGroups)) {
+    groupLookup.set(k.toLowerCase(), v);
+  }
+  for (const k of groupKeys) {
+    const cleaned = normalizeGroupList(groupLookup.get(k));
+    if (cleaned.length > 0) {
+      node_groups[k] = cleaned;
+    }
+  }
+
+  const rawGroupAcls = doc.group_acls ?? [];
+  if (!Array.isArray(rawGroupAcls)) {
+    throw new Error("group_acls 必须是数组");
+  }
+  const group_acls = rawGroupAcls.map((r, i) => normalizeGroupAclRule(r, i));
+
+  const rawRevokedSubCas = doc.revoked_sub_cas ?? [];
+  if (!Array.isArray(rawRevokedSubCas)) {
+    throw new Error("revoked_sub_cas 必须是数组");
+  }
+  const revoked_sub_cas = Array.from(
+    new Set(rawRevokedSubCas.map((s) => String(s ?? "").trim()).filter(Boolean))
+  ).sort();
+
   // Exact top-level and nested field order matching Rust `policy.rs`
-  return {
+  const out = {
     network_id,
     epoch: doc.epoch,
     issued_at: doc.issued_at,
@@ -307,6 +404,16 @@ export function canonicalizePolicyDocument(doc) {
     subnet_routes,
     split_rules,
   };
+  if (Object.keys(node_groups).length > 0) {
+    out.node_groups = node_groups;
+  }
+  if (group_acls.length > 0) {
+    out.group_acls = group_acls;
+  }
+  if (revoked_sub_cas.length > 0) {
+    out.revoked_sub_cas = revoked_sub_cas;
+  }
+  return out;
 }
 
 export function validatePolicyDocument(doc) {
@@ -332,6 +439,9 @@ export function buildPolicyDocument({
   dns_policy = {},
   subnet_routes = [],
   split_rules = [],
+  node_groups = {},
+  group_acls = [],
+  revoked_sub_cas = [],
 } = {}) {
   return canonicalizePolicyDocument({
     network_id,
@@ -343,6 +453,9 @@ export function buildPolicyDocument({
     dns_policy,
     subnet_routes,
     split_rules,
+    node_groups,
+    group_acls,
+    revoked_sub_cas,
   });
 }
 
@@ -507,6 +620,76 @@ export function removeSplitRule(doc, index) {
   return canonicalizePolicyDocument({
     ...current,
     split_rules: nextRules,
+  });
+}
+
+export function setNodeGroups(doc, nodeId, groups) {
+  const current = canonicalizePolicyDocument(doc);
+  const key = normalizeHex32(nodeId, "nodeId");
+  const nextGroups = { ...(current.node_groups || {}) };
+  const cleaned = normalizeGroupList(groups);
+  if (cleaned.length > 0) {
+    nextGroups[key] = cleaned;
+  } else {
+    delete nextGroups[key];
+  }
+  return canonicalizePolicyDocument({
+    ...current,
+    node_groups: nextGroups,
+  });
+}
+
+export function addGroupAclRule(doc, rule) {
+  const current = canonicalizePolicyDocument(doc);
+  const prev = current.group_acls || [];
+  const normalized = normalizeGroupAclRule(rule, prev.length);
+  const nextAcls = prev.slice();
+  const idx = nextAcls.findIndex((r) => r.name === normalized.name);
+  if (idx >= 0) {
+    nextAcls[idx] = normalized;
+  } else {
+    nextAcls.push(normalized);
+  }
+  nextAcls.sort((a, b) => a.priority - b.priority || a.name.localeCompare(b.name));
+  return canonicalizePolicyDocument({
+    ...current,
+    group_acls: nextAcls,
+  });
+}
+
+export function removeGroupAclRule(doc, index) {
+  const current = canonicalizePolicyDocument(doc);
+  const prev = current.group_acls || [];
+  if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= prev.length) {
+    throw new Error(`无效的组 ACL 规则索引: ${String(index)}`);
+  }
+  const nextAcls = prev.filter((_, i) => i !== index);
+  return canonicalizePolicyDocument({
+    ...current,
+    group_acls: nextAcls,
+  });
+}
+
+export function addRevokedSubCa(doc, subCaId) {
+  const current = canonicalizePolicyDocument(doc);
+  const id = String(subCaId ?? "").trim();
+  if (!id) {
+    throw new Error("子 CA ID 不能为空");
+  }
+  const nextRevoked = Array.from(new Set([...(current.revoked_sub_cas || []), id])).sort();
+  return canonicalizePolicyDocument({
+    ...current,
+    revoked_sub_cas: nextRevoked,
+  });
+}
+
+export function removeRevokedSubCa(doc, subCaId) {
+  const current = canonicalizePolicyDocument(doc);
+  const id = String(subCaId ?? "").trim();
+  const nextRevoked = (current.revoked_sub_cas || []).filter((s) => s !== id);
+  return canonicalizePolicyDocument({
+    ...current,
+    revoked_sub_cas: nextRevoked,
   });
 }
 

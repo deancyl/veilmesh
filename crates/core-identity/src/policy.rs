@@ -82,6 +82,17 @@ pub struct SplitRouteRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAclRule {
+    pub name: String,
+    pub src_group: String,
+    pub dst_group: String,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    pub action: String,
+    pub priority: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyDocument {
     pub network_id: NetworkId,
     pub epoch: u64,
@@ -94,6 +105,12 @@ pub struct PolicyDocument {
     pub subnet_routes: Vec<SubnetRouteRule>,
     #[serde(default)]
     pub split_rules: Vec<SplitRouteRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_groups: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_acls: Vec<GroupAclRule>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub revoked_sub_cas: BTreeSet<String>,
 }
 
 impl PolicyDocument {
@@ -108,6 +125,9 @@ impl PolicyDocument {
             dns_policy: DnsPolicy::default(),
             subnet_routes: Vec::new(),
             split_rules: Vec::new(),
+            node_groups: BTreeMap::new(),
+            group_acls: Vec::new(),
+            revoked_sub_cas: BTreeSet::new(),
         }
     }
 
@@ -151,6 +171,35 @@ impl PolicyDocument {
             return None;
         }
         self.nodes.iter().find(|n| &n.node_id == node_id)
+    }
+
+    pub fn evaluate_group_acl(&self, src: &NodeId, dst: &NodeId, dst_port: u16) -> &'static str {
+        if self.group_acls.is_empty() {
+            return "allow";
+        }
+        let src_groups = self.node_groups.get(&src.to_hex());
+        let dst_groups = self.node_groups.get(&dst.to_hex());
+        let mut ordered: Vec<&GroupAclRule> = self.group_acls.iter().collect();
+        ordered.sort_by_key(|r| r.priority);
+
+        let group_matches = |rule_group: &str, groups: Option<&Vec<String>>| -> bool {
+            rule_group == "*" || groups.is_some_and(|gs| gs.iter().any(|g| g == rule_group))
+        };
+
+        for rule in ordered {
+            let port_ok = rule.ports.is_empty() || rule.ports.contains(&dst_port);
+            if group_matches(&rule.src_group, src_groups)
+                && group_matches(&rule.dst_group, dst_groups)
+                && port_ok
+            {
+                match rule.action.as_str() {
+                    "deny" => return "deny",
+                    "allow" => return "allow",
+                    _ => {}
+                }
+            }
+        }
+        "allow"
     }
 }
 
